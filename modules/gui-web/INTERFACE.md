@@ -73,11 +73,17 @@
 
 ## 聊天提交和重连
 
-- 发送、流式发送和接力发送可传 `client_message_id` 和 `expected_workspace_id`。工程 ID 取自 `GET /api/state`。页面在上传附件前固定工程、会话、房间、目标及引用。每次主动发送生成新编号，重试保留原编号。标识接受 1 至 128 个 ASCII 字母、数字、点、下划线或短横线，不能是单独的 `.` 或 `..`。
+- 发送、流式发送和接力发送可传 `client_message_id` 和 `expected_workspace_id`。工程 ID 取自 `GET /api/state` 或 `GET /api/chat/context`。页面在上传附件前固定工程、会话、房间、目标及引用。每次主动发送生成新编号，重试保留原编号。标识接受 1 至 128 个 ASCII 字母、数字、点、下划线或短横线，不能是单独的 `.` 或 `..`。
 - 同一工程、会话、房间和有序目标列表下，编号和请求内容相同时返回原 `run_id`、`turn_id` 和运行状态。正文、引用、附件、原生面板偏好或接力模式变化会返回 HTTP 409。未传编号的旧客户端仍按配置的时间窗去重。
-- 新运行与收据在同一事务登记。加入既有 Fusion 运行时，追问与收据在同一事务登记。普通 JSON 重试只返回收据与说明，消息和任务列表为空。流式重试仅发一条带 `replayed: true` 的 `done` 事件，不重新派发。实际完成状态看 `status`。
+- 新运行与收据在同一事务登记。加入既有 Fusion 运行时，追问与收据在同一事务登记。普通 JSON 重试在响应顶层返回 `run_id`、`turn_id` 和 `status`，消息、任务和接纳目标列表为空。流式重试仅发一条带 `replayed: true` 的 `done` 事件，不重新派发。实际完成状态看 `status`。
 - 连接中断后用 `GET /api/chat/submissions/{id}` 查询，传 `expected_workspace_id`、`session_id`、`chat_room_id` 和 URL 编码的 `target_agent_ids` JSON 数组。查无记录返回 404，不能据此推断之前的请求一定未送达。历史运行已清理时仍保留收据，状态返回 `commit_pending`。工程不匹配返回 409。
 - 浏览器在写入前选择流式或普通传输，不因断流、面板刷新失败或切换房间而重新发送。成员、交接和任务只接受当前工程和房间的最后一次刷新结果。
+
+## 数据库和调度
+
+- 会话库 v35 将 Fusion 工作项改为 `(task_id, id)` 联合主键。消费者应使用任务与工作项的组合来回查记录。恢复通知保留旧的 `work_items` 列表，并在新通知中附带 `work_item_refs`。
+- v36 在会话库中持久化聊天提交收据。升级、备份和回退见[架构优化计划](../../docs/plans/coolzhuagent-architecture-optimization.md)。
+- 服务端只对本轮成功完成的聊天启动来源唯一、角色就绪的目标。目标的领取事件为 `goal-chat-start-claimed`。收到该事件表示服务端已登记启动权，后台循环实际启动另记 `goal-loop-started`。房间切换、列表刷新和重连均不启动目标。
 
 ## 新增接口契约
 
