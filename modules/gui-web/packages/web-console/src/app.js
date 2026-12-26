@@ -10442,9 +10442,19 @@ function memoryWindowRenderContextPreview(response, fallback = "暂无上下文�
   const historyExcluded = Array.isArray(historySelection.excluded_ids) ? historySelection.excluded_ids : [];
   const runtime = response.runtime_snapshot || {};
   const compaction = response.compaction_item || null;
+  const rules = [];
+  const scopes = new Map([["project", "工程规则"], ["room", "栏目规则"], ["submission", "单次规则"]]);
+  for (const id of memorySelected) {
+    const ref = memorySelection.rule_sources?.[id];
+    if (!ref?.message_id || !scopes.has(ref.scope)) continue;
+    rules.push(`${scopes.get(ref.scope)} · ${ref.entity_key} v${ref.version} · 来源消息 ${ref.message_id}`);
+  }
   const systemSnippet = String(response.system_prompt || "").slice(0, 500);
   node.textContent = [
     `上下文快照：${response.context_snapshot_id || "-"}　记忆版本：${response.memory_revision || "-"}`,
+    window.CoolzhuWorkspacePanels?.policyLabel?.(runtime.harness_policy),
+    ...rules.slice(0, 5),
+    rules.length > 5 ? `另有 ${rules.length - 5} 条规则，详见已选记忆。` : "",
     `记忆选择：${memorySelection.strategy || "-"}　候选：${memoryCandidates.join("、") || "无"}　已选：${memorySelected.join("、") || "无"}`,
     `记忆词元：${memorySelection.used_tokens ?? 0}/${memorySelection.token_budget ?? 0}　已过期或无效：${(memorySelection.expired_or_invalid_ids || []).join("、") || "无"}　已取代：${(memorySelection.superseded_ids || []).join("、") || "无"}　因预算跳过：${(memorySelection.budget_skipped_ids || []).join("、") || "无"}`,
     `运行快照：${runtime.snapshot_id || "-"}　工作区：${runtime.workspace_id || "-"}　聊天室：${runtime.chat_room_id || "-"}　权限：${runtime.permission_profile || "-"}　记忆模式：${runtime.memory_mode || memoryWindowMode || "-"}`,
@@ -19767,7 +19777,7 @@ function initializeWorkbenchWindows() {
     url: (url, {preserveDraft = false} = {}) => { const {input,frame} = browserWindowElements(); if (input && !preserveDraft) input.value = url; if (frame) frame.dataset.currentUrl = url; window.CoolzhuWorkspacePanels?.browserLocation(url); },
   });
   window.CoolzhuWorkspacePanels?.init({
-    scope: () => ({ workspace: activeWorkspaceKey, room: activeChatRoomId, session: activeSessionId }),
+    scope: () => ({ workspace: activeWorkspaceKey, workspaceId: activeWorkspaceId, room: activeChatRoomId, session: activeSessionId }),
     defaultWidth: CHAT_LAYOUT_DEFAULT_WIDTHS.right,
     setWidth: width => setChatLayoutWidth("right", width, {persist:false,preserveScroll:true}),
     active: () => chatToolWindowId,

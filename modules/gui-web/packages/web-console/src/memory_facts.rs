@@ -326,9 +326,23 @@ fn resolve(
     Ok(result)
 }
 
+// 只在核对过当前来源的规则上生成引用，不能靠普通记忆的名称或来源字符串推断。
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct RuleSource {
+    entity_key: String,
+    version: i64,
+    scope: String,
+    room_id: String,
+    run_id: String,
+    message_id: String,
+}
+
+pub(super) type RuleSources = BTreeMap<String, RuleSource>;
+
 #[derive(Default)]
 pub(super) struct Rules {
     pub active: Vec<MemoryBeadDto>,
+    pub sources: RuleSources,
     suppressed: HashSet<String>,
     managed_messages: HashSet<String>,
 }
@@ -339,6 +353,7 @@ impl Rules {
     }
     pub(super) fn allows(&self, bead: &MemoryBeadDto) -> bool {
         !self.suppressed.contains(&bead.id)
+            && !self.sources.contains_key(&bead.id)
             && !(bead.origin_table.as_deref() == Some("chat_room_messages")
                 && bead
                     .origin_message_id
@@ -380,8 +395,20 @@ fn rules_on(db: &Connection, view: &View<'_>) -> rusqlite::Result<Rules> {
             continue;
         };
         let summary = format!("{key} = {value}");
+        let id = format!("fact-{}-{}", key, user.version);
+        out.sources.insert(
+            id.clone(),
+            RuleSource {
+                entity_key: key,
+                version: user.version,
+                scope: user.scope.clone(),
+                room_id: user.room_id,
+                run_id: user.run_id,
+                message_id: user.message_id.clone(),
+            },
+        );
         out.active.push(MemoryBeadDto {
-            id: format!("fact-{}-{}", key, user.version),
+            id,
             kind: "preference".into(),
             layer: "L1".into(),
             source: format!("user-rule/{}@{}", user.scope, user.version),

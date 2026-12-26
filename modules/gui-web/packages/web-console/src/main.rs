@@ -30286,6 +30286,7 @@ fn build_context_with_parent(
         .map(|bead| bead.id.clone())
         .collect::<Vec<_>>();
     memory_selection.selected_ids = memory_bead_ids.clone();
+    memory_selection.rule_sources.retain(|id, _| memory_bead_ids.contains(id));
     memory_selection.used_tokens = memory_tokens;
     let chat_room_id = options.chat_room_id.clone();
     let permission_profile = context_permission_profile(chat_room_id.as_deref());
@@ -30514,6 +30515,7 @@ fn select_context_memory_beads(
                 strategy: format!("{memory_mode}_blocked"),
                 candidate_ids: Vec::new(),
                 selected_ids: Vec::new(),
+                rule_sources: Default::default(),
                 expired_or_invalid_ids: Vec::new(),
                 superseded_ids: Vec::new(),
                 budget_skipped_ids: Vec::new(),
@@ -30538,6 +30540,7 @@ fn select_context_memory_beads(
         recall_span.record("outcome", "unavailable");
         return (Vec::new(), ContextMemorySelectionEvidence {
             strategy: "facts_unavailable".into(), candidate_ids: Vec::new(), selected_ids: Vec::new(),
+            rule_sources: Default::default(),
             expired_or_invalid_ids: Vec::new(), superseded_ids: Vec::new(), budget_skipped_ids: Vec::new(),
             used_tokens: 0, token_budget: options.memory_token_budget,
         });
@@ -30643,12 +30646,15 @@ fn select_context_memory_beads(
         .iter()
         .map(|bead| bead.id.clone())
         .collect::<Vec<_>>();
+    let mut rule_sources = rules.sources;
+    rule_sources.retain(|id, _| selected_ids.contains(id));
     (
         selected,
         ContextMemorySelectionEvidence {
             strategy: strategy.to_string(),
             candidate_ids,
             selected_ids,
+            rule_sources,
             expired_or_invalid_ids,
             superseded_ids,
             budget_skipped_ids,
@@ -33222,6 +33228,8 @@ struct ContextMemorySelectionEvidence {
     candidate_ids: Vec<String>,
     /// 最终实际注入 system prompt 的 bead；预算裁剪后会再次同步。
     selected_ids: Vec<String>,
+    /// 已选用户规则的原消息引用，按记忆标识索引。来源不包含原文。
+    rule_sources: memory_facts::RuleSources,
     expired_or_invalid_ids: Vec<String>,
     superseded_ids: Vec<String>,
     budget_skipped_ids: Vec<String>,
@@ -92461,6 +92469,7 @@ attach: last_assistant
                 strategy: "test".to_string(),
                 candidate_ids: Vec::new(),
                 selected_ids: Vec::new(),
+                rule_sources: Default::default(),
                 expired_or_invalid_ids: Vec::new(),
                 superseded_ids: Vec::new(),
                 budget_skipped_ids: Vec::new(),
@@ -92645,6 +92654,7 @@ attach: last_assistant
                 strategy: "test".to_string(),
                 candidate_ids: Vec::new(),
                 selected_ids: Vec::new(),
+                rule_sources: Default::default(),
                 expired_or_invalid_ids: Vec::new(),
                 superseded_ids: Vec::new(),
                 budget_skipped_ids: Vec::new(),
@@ -92723,6 +92733,7 @@ attach: last_assistant
                 strategy: "test".to_string(),
                 candidate_ids: Vec::new(),
                 selected_ids: Vec::new(),
+                rule_sources: Default::default(),
                 expired_or_invalid_ids: Vec::new(),
                 superseded_ids: Vec::new(),
                 budget_skipped_ids: Vec::new(),
@@ -92805,6 +92816,7 @@ attach: last_assistant
                 strategy: "test".to_string(),
                 candidate_ids: Vec::new(),
                 selected_ids: Vec::new(),
+                rule_sources: Default::default(),
                 expired_or_invalid_ids: Vec::new(),
                 superseded_ids: Vec::new(),
                 budget_skipped_ids: Vec::new(),

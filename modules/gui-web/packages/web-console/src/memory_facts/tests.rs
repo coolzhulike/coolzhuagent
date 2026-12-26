@@ -2,12 +2,16 @@ use super::*;
 
 fn db() -> Connection {
     let db = Connection::open_in_memory().unwrap();
-    crate::initialize_session_schema(&db).unwrap();
+    seed(&db);
+    db
+}
+
+fn seed(db: &Connection) {
+    crate::initialize_session_schema(db).unwrap();
     db.execute_batch("PRAGMA foreign_keys=ON;
         INSERT INTO sessions(id,name,provider,model,api_key_ref,created_at,updated_at)
             VALUES('agent','agent','local','fixture','',0,0),('other','other','local','fixture','',0,0);
         INSERT INTO chat_rooms(id,name,created_at,updated_at) VALUES('r','r',0,0),('b','b',0,0);").unwrap();
-    db
 }
 
 fn message(db: &Connection, room: &str, ts: i64, kind: &str, text: &str, version: i64) -> Record {
@@ -59,6 +63,51 @@ fn apply(db: &mut Connection, req: Record) -> Value {
 }
 
 #[test]
+fn context_only_projects_selected_trusted_rule_sources_within_budget() {
+    let _lock = crate::tests::config_test_guard();
+    let _state = crate::multimodal_input::tests::IsolatedState::install("http://127.0.0.1:1/v1");
+    let path = crate::default_session_sqlite_path();
+    let mut db = crate::open_session_connection(&path).unwrap();
+    seed(&db);
+    let ws = crate::workspace_identity(&crate::active_workspace_path());
+    let mut user = message(&db, "r", 10, "text", "中文", 0);
+    user.workspace_id = ws.clone();
+    db.execute(
+        "UPDATE runtime_runs SET workspace_id=?1 WHERE id=?2",
+        params![ws, user.run_id],
+    )
+    .unwrap();
+    record(&mut db, &ws, "agent", user, 1000).unwrap();
+    drop(db);
+    let mut parent =
+        crate::FrozenParentContext::new("chat-send", &ws, Some("r"), None, None, None).unwrap();
+    parent.runtime_db_path = Some(path);
+    let mut agent = crate::tests::context_test_agent();
+    agent.id = "agent".into();
+    agent.memory_beads.clear();
+    let select = |mode, cap| {
+        let options = crate::ContextBuildOptions {
+            memory_token_budget: cap,
+            chat_room_id: Some("r".into()),
+            ..Default::default()
+        };
+        crate::select_context_memory_beads(&agent, "memo", &options, mode, Some(&parent)).1
+    };
+    let full = select(crate::DEFAULT_MEMORY_MODE, 1200);
+    assert_eq!(full.selected_ids, vec!["fact-app.language-1"]);
+    assert_eq!(full.rule_sources.len(), 1);
+    assert_eq!(full.rule_sources["fact-app.language-1"].message_id, "m-10");
+    assert!(!json!(full.rule_sources).to_string().contains("中文"));
+    for blocked in [
+        select("disabled", 1200),
+        select(crate::DEFAULT_MEMORY_MODE, 1),
+    ] {
+        assert!(blocked.selected_ids.is_empty());
+        assert!(blocked.rule_sources.is_empty());
+    }
+}
+
+#[test]
 fn ignored_revocation_does_not_report_success_and_the_expected_version_is_reusable() {
     let mut db = db();
     let rule = message(&db, "r", 10, "text", "保留", 0);
@@ -107,6 +156,18 @@ fn evidence_and_inference_never_replace_user_preferences_or_leak_into_the_prompt
     assert_eq!(rules.active.len(), 1);
     assert_eq!(rules.active[0].summary, "app.language = 中文");
     assert_eq!(rules.active[0].origin_message_id.as_deref(), Some("m-10"));
+    assert_eq!(
+        json!(rules.sources),
+        json!({"fact-app.language-1":{
+            "entity_key":"app.language","version":1,"scope":"project",
+            "room_id":"r","run_id":"run-10","message_id":"m-10"
+        }})
+    );
+    // 普通摘要即使伪造同名标识也不能借用真实规则的出处。
+    assert!(!rules.allows(&MemoryBeadDto {
+        id: rules.active[0].id.clone(),
+        ..Default::default()
+    }));
     let fake = MemoryBeadDto {
         origin_message_id: Some("m-20".into()),
         origin_table: Some("chat_room_messages".into()),
@@ -324,6 +385,7 @@ fn revoked_rules_still_mask_legacy_beads_but_do_not_suppress_another_entity() {
     apply(&mut db, request);
     let filter = rules_on(&db, &view(1400)).unwrap();
     assert!(filter.active.is_empty());
+    assert!(filter.sources.is_empty());
     assert!(!filter.allows(&MemoryBeadDto {
         id: "obsolete".into(),
         ..Default::default()

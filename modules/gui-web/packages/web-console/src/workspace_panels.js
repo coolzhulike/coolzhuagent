@@ -253,6 +253,86 @@ window.CoolzhuWorkspacePanels = (() => {
     event.preventDefault(); event.stopPropagation(); void showReference(ref);
   }
   const traceStatus = value => ({completed:"已完成",succeeded:"已完成",running:"运行中",accepted:"已接纳",failed:"失败",interrupted:"已中止",cancelled:"已取消",requested:"待执行",prepared:"待派发",dispatched:"已派发",not_sent:"未发送",refusal:"模型拒绝",max_tokens:"达到输出上限",max_turn_requests:"达到请求上限","not-executed":"未执行",unknown:"状态未知",remote_unknown:"远端状态未知",http_error:"请求失败"})[value] || value || "未知";
+  const verificationLabels = new Map([
+    ["verified", "目标已验证"], ["wrong_target", "操作对象错误"], ["stale_observation", "观察已过期"],
+    ["goal_failed", "目标未达成"], ["execution_failed", "执行失败"], ["delivery_unknown", "投递结果未知"],
+  ]);
+  function policyLabel(stamp) {
+    if (!Number.isSafeInteger(stamp?.revision) || stamp.revision < 0) return "";
+    const source = stamp.fallback ? " · 已回退到内建基线" : stamp.revision === 0 ? " · 内建基线" : "";
+    return `策略 v${stamp.revision}${source}`;
+  }
+  function verdictLabel(call) {
+    return verificationLabels.get(call.verification?.verdict) || "目标未验证";
+  }
+  function showExperienceReview(host, data, run, scope) {
+    host.replaceChildren();
+    if (data.status !== "suggested") {
+      const states = new Map([
+        ["conflict", "建议存在冲突，请核对经验版本。"], ["damaged", "经验校验未通过。"],
+        ["too_many", "匹配结果过多，请按经验标识核对。"], ["policy_changed", "本轮策略已失效。"],
+      ]);
+      host.textContent = states.get(data.status) || "暂无匹配的有效经验。";
+      return;
+    }
+    const matched = data.scope;
+    if (matched?.room_id !== scope.room || matched?.session_id !== run.session_id ||
+        matched?.policy?.revision !== run.harness_policy.revision ||
+        matched?.policy?.digest !== run.harness_policy.digest || !Array.isArray(data.suggestions)) {
+      host.textContent = "建议与本轮记录不匹配。";
+      return;
+    }
+    for (const {key, version, lesson} of data.suggestions) {
+      const {cause, steps, failed, verified} = lesson;
+      const detail = element("details");
+      detail.append(element("summary", `${key} v${version} · ${cause}`));
+      const list = element("ol");
+      for (const step of steps) list.append(element("li", step));
+      detail.append(list, element("small", `失败 ${failed.run_id} / ${failed.call_id} · 通过 ${verified.run_id} / ${verified.call_id}`));
+      host.append(detail);
+    }
+  }
+  function appendVerification(row, run, call, scope, key) {
+    const result = call.verification;
+    const steps = Array.isArray(result?.steps) ? result.steps : [];
+    const last = steps.at(-1);
+    const fields = [];
+    if (Number.isInteger(result?.criteria_count)) fields.push(`成功条件 ${result.criteria_count} 项`);
+    if (last) fields.push(`末步证据 ${Number(!!last.before_evidence) + Number(!!last.after_evidence)}/2`);
+    if (Number.isInteger(result?.input_fields)) fields.push(`输入 ${result.input_fields} 个字段`);
+    if (Number.isInteger(result?.output_bytes)) fields.push(`输出 ${result.output_bytes} 字节`);
+    if (fields.length) row.append(element("small", fields.join(" · ")));
+
+    // 只读查询由人发起。使用服务端工程 ID，不能用页面布局缓存的工作区路径代替。
+    if (!scope.workspaceId || !run.session_id || !run.harness_policy || run.harness_policy.fallback ||
+        !["failed", "completed"].includes(run.status) || !["failed", "completed"].includes(call.status) ||
+        result?.expected !== "computer_use_goal" || !(result.criteria_count > 0) ||
+        !last || !steps.every(step => step.delivery_settled === true) ||
+        !["wrong_target", "stale_observation", "goal_failed", "execution_failed"].includes(result.verdict)) return;
+    const button = element("button", "查阅经验");
+    button.type = "button";
+    button.dataset.role = "trace-experiences";
+    const review = element("div");
+    row.append(button, review);
+    button.addEventListener("click", async () => {
+      const signal = traceController?.signal;
+      const current = () => signal && !signal.aborted && key === scopeKey() && api.scope().workspaceId === scope.workspaceId;
+      if (button.disabled || !current()) return;
+      const query = new URLSearchParams({workspace_id:scope.workspaceId,run_id:run.run_id,call_id:call.call_id});
+      button.disabled = true;
+      review.replaceChildren();
+      try {
+        const response = await fetch(`/api/harness/experiences?${query}`, {signal});
+        if (!response.ok) throw new Error();
+        const data = await response.json();
+        if (current()) showExperienceReview(review, data, run, scope);
+      } catch {
+        if (current()) review.textContent = "无法核实经验，请刷新轨迹后重试。";
+      } finally {
+        button.disabled = false;
+      }
+    });
+  }
   async function loadArchive(append, signal, key) {
     const host = qs("chat-trace-archive"); if (!host) return;
     const scope = api.scope(); const query = new URLSearchParams({limit:"100"}); if (append && archiveBefore) query.set("before",archiveBefore);
@@ -302,7 +382,11 @@ window.CoolzhuWorkspacePanels = (() => {
         const row = element("details"); row.className = "chat-trace-entry"; row.dataset.runId = run.run_id;
         const calls = run.calls || []; const names = [...new Set(calls.map(call => call.tool_name))].join("、");
         const elapsed = run.finished_at != null && run.started_at != null ? ` · ${((run.finished_at-run.started_at)/1000).toFixed(1)} 秒` : "";
-        row.append(element("summary",`${traceStatus(run.status)}${elapsed} · ${names || "模型会话"} · ${new Date(run.created_at).toLocaleString("zh-CN")}`));
+        const verdicts = [...new Set(calls.map(verdictLabel))].join("、");
+        row.append(element("summary", [traceStatus(run.status) + elapsed, names || "模型会话",
+          verdicts, new Date(run.created_at).toLocaleString("zh-CN")].filter(Boolean).join(" · ")));
+        const stamp = policyLabel(run.harness_policy);
+        if (stamp) row.append(element("small", stamp));
         row.append(element("small",`轮次 ${run.turn_id || "未记录"} · ${run.run_id}`));
         if (run.source_message_id) {
           const locate=element("button","定位本轮提问"); locate.type="button";
@@ -311,8 +395,12 @@ window.CoolzhuWorkspacePanels = (() => {
         }
         if (run.stop_reason) row.append(element("p",run.stop_reason));
         for (const call of calls) {
-          const fact = element("p",`${call.tool_name} · ${traceStatus(call.status)} · ${Math.max(0,(call.updated_at-call.started_at)/1000).toFixed(1)} 秒`);
-          fact.title = call.call_id; row.append(fact,element("small",`调用 ${call.call_id}`));
+          const ms = call.verification ? call.verification.elapsed_ms : call.updated_at - call.started_at;
+          const duration = Number.isFinite(ms) && ms >= 0 ? ` · ${(ms / 1000).toFixed(1)} 秒` : "";
+          const fact = element("p", `${call.tool_name} · ${traceStatus(call.status)}${duration} · ${verdictLabel(call)}`);
+          fact.title = call.call_id;
+          row.append(fact, element("small", `调用 ${call.call_id}`));
+          appendVerification(row, run, call, scope, key);
         }
         const tokens = value => value == null ? "未知" : Number(value).toLocaleString();
         for (const request of run.requests || []) row.append(element("p",`模型请求 · ${traceStatus(request.status)} · 输入 ${tokens(request.input_tokens)} / 输出 ${tokens(request.output_tokens)} token`));
@@ -445,5 +533,5 @@ window.CoolzhuWorkspacePanels = (() => {
     qs("chat-trace-refresh")?.addEventListener("click", () => void loadTrace());
     qs("chat-trace-more")?.addEventListener("click", () => void loadTrace(true));
   }
-  return {init,navigate,home,beforeClose,scopeChanged,showReference,loadTrace,openTraceArchive,panelOpened,widthChanged,currentWidth,browserLocation};
+  return {init,navigate,home,beforeClose,scopeChanged,showReference,policyLabel,loadTrace,openTraceArchive,panelOpened,widthChanged,currentWidth,browserLocation};
 })();

@@ -614,13 +614,18 @@ def run_cross_turn(case_id, restart_web):
     route, base, check, before = register_source_facts(target, room_id, context["workspace_id"], first_run, messages)
     facts["policy_versions"] = verify_policy_after_restart(target, room_id, first_run, restart_web)
     preview_path = f"/api/sessions/{target}/context-preview?room_id={room_id}&prompt=policy"
-    active = request(preview_path)["memory_selection"]["selected_ids"]
-    if request(check) != before or "fact-fixture.preference-1" not in active:
+    active = request(preview_path)["memory_selection"]
+    rule_id = "fact-fixture.preference-1"
+    expected_source = {"entity_key": base["entity_key"], "version": 1, "scope": "project",
+                       "room_id": room_id, "run_id": first_run["run_id"], "message_id": first_run["source_message_id"]}
+    if (request(check) != before or rule_id not in active["selected_ids"]
+            or active["rule_sources"] != {rule_id: expected_source}):
         raise RuntimeError("重启后来源或生效规则丢失")
     facts["submission_rules"], last = verify_submission_rule(initial, route, base, check, second_run)
     request(route, "POST", {**base, "run_id": last["run_id"], "message_id": last["source_message_id"],
                              "expected_version": 4, "quote": "撤销", "revoke": True})
-    if request(check)["desired"] is not None or "fact-fixture.preference-1" in request(preview_path)["memory_selection"]["selected_ids"]:
+    retired = request(preview_path)["memory_selection"]
+    if request(check)["desired"] is not None or rule_id in retired["selected_ids"] or retired["rule_sources"]:
         raise RuntimeError("规则撤销后仍进入上下文")
     facts["memory_fact_versions"] = 5
     facts["model_request_count"] = len(REQUESTS)
