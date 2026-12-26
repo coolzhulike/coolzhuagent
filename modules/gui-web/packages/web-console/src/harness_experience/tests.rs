@@ -76,6 +76,22 @@ fn suggest(db: &Connection, n: i64) -> Value {
 }
 
 #[test]
+fn ignored_retirement_does_not_report_success_or_hide_an_active_lesson() {
+    let mut db = db();
+    publish(&mut db, "ws", register("labels", 0, "核对标签"), 1000).unwrap();
+    db.execute_batch(
+        "CREATE TEMP TRIGGER ignore_retire BEFORE INSERT ON harness_experiences
+        WHEN NEW.body IS NULL BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
+    let mut retire = register("labels", 1, "核对标签");
+    retire.change = Change::Retire;
+    assert!(publish(&mut db, "ws", retire, 1100).is_err());
+    assert_eq!(version_on(&db, "ws", "labels").unwrap(), 1);
+    assert_eq!(suggest(&db, 3)["status"], "suggested");
+}
+
+#[test]
 fn a_different_task_must_match_the_actual_failure_action_surface_and_room() {
     let mut db = db();
     action(&db, 4, "r", "browser", "新目标", Some("wrong_target"));

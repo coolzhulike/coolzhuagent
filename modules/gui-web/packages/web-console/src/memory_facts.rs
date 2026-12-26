@@ -166,12 +166,18 @@ fn record(db: &mut Connection, ws: &str, session: &str, req: Record, now: i64) -
     let version = current
         .checked_add(1)
         .ok_or_else(|| api_error(StatusCode::CONFLICT, "事实版本达到上限"))?;
-    tx.execute("INSERT INTO memory_facts(workspace_id,session_id,entity_key,version,source,run_id,room_id,
+    let inserted = tx.execute("INSERT INTO memory_facts(workspace_id,session_id,entity_key,version,source,run_id,room_id,
         message_id,digest,quote_start,quote_bytes,scope,submission_id,source_at,received_at,effective_at,expires_at,revoked)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
         params![ws,session,req.entity_key,version,source.kind,req.run_id,source.room,req.message_id,
         source.digest,source.offset,req.quote.len(),req.scope.name(),req.client_message_id,source.timestamp,now,
         effective,req.expires_at,req.revoke]).map_err(sqlite_api_error)?;
+    if inserted != 1 {
+        return Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "未写入事实版本",
+        ));
+    }
     tx.commit().map_err(sqlite_api_error)?;
     Ok(
         json!({"entity_key":req.entity_key,"source":source.kind,"version":version,

@@ -149,8 +149,14 @@ fn publish(db: &mut Connection, ws: &str, request: Request, now: i64) -> ApiResu
     let selector = entry.as_ref().map(|e| e.proof.scope.selector());
     let body = entry.as_ref().map(|e| json!(e).to_string());
     let checksum = digest(&json!([ws, key, version, selector, body, now]));
-    tx.execute("INSERT INTO harness_experiences(workspace_id,lesson_key,version,selector,body,digest,created_at)
+    let inserted = tx.execute("INSERT INTO harness_experiences(workspace_id,lesson_key,version,selector,body,digest,created_at)
         VALUES(?1,?2,?3,?4,?5,?6,?7)",params![ws,key,version,selector,body,checksum,now]).map_err(sqlite_api_error)?;
+    if inserted != 1 {
+        return Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "未写入经验版本",
+        ));
+    }
     tx.commit().map_err(sqlite_api_error)?;
     Ok(json!({"key":key,"version":version,"retired":entry.is_none(),"created_at":now}))
 }

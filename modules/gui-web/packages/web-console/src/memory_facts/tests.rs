@@ -59,6 +59,31 @@ fn apply(db: &mut Connection, req: Record) -> Value {
 }
 
 #[test]
+fn ignored_revocation_does_not_report_success_and_the_expected_version_is_reusable() {
+    let mut db = db();
+    let rule = message(&db, "r", 10, "text", "保留", 0);
+    apply(&mut db, rule);
+    db.execute_batch(
+        "CREATE TEMP TRIGGER ignore_revoke BEFORE INSERT ON memory_facts
+        WHEN NEW.revoked BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
+    let mut revoke = message(&db, "r", 20, "text", "取消", 1);
+    revoke.revoke = true;
+    assert!(record(&mut db, "ws", "agent", revoke, 1100).is_err());
+    assert_eq!(state(&db, 1150)["desired"], "保留");
+    assert_eq!(state(&db, 1150)["version"], 1);
+    db.execute_batch("DROP TRIGGER ignore_revoke;").unwrap();
+    let mut retry = message(&db, "r", 30, "text", "撤销", 1);
+    retry.revoke = true;
+    assert_eq!(
+        record(&mut db, "ws", "agent", retry, 1200).unwrap()["version"],
+        2
+    );
+    assert!(state(&db, 1250)["desired"].is_null());
+}
+
+#[test]
 fn evidence_and_inference_never_replace_user_preferences_or_leak_into_the_prompt() {
     let mut db = db();
     let user = message(&db, "r", 10, "text", "中文", 0);
