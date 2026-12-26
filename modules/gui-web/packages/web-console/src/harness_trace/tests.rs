@@ -11,7 +11,7 @@ fn fixture() -> Connection {
             VALUES('host','run','computer_use_perform','PRIVATE-ARG','completed',10,42,2,16);
         INSERT INTO computer_use_runs(call_id,provider_tool_call_id,workspace_id,session_id,chat_room_id,turn_id,idempotency_key,
             objective_json,surface,state,terminal_result_json,deadline_ms,created_at_ms,updated_at_ms)
-            VALUES('cu','host','ws','s','room','turn','once','{\"success_criteria\":[\"PRIVATE-OBJECTIVE\"]}','desktop','succeeded',
+            VALUES('cu','host','ws','s','room','turn','once','{\"objective\":\"PRIVATE-GOAL\",\"surface\":\"desktop\",\"success_criteria\":[\"PRIVATE-OBJECTIVE\"]}','desktop','succeeded',
                 '{\"call_id\":\"cu\",\"status\":\"succeeded\",\"goal_achieved\":true}',100,10,42);
         INSERT INTO computer_use_steps(run_id,step_index,observation_generation,action_type,normalized_target,action_fingerprint,
             status,started_at_ms,completed_at_ms,before_evidence_ref,after_evidence_ref,visible_progress,
@@ -71,6 +71,11 @@ fn only_terminal_verified_goal_with_before_after_and_settled_delivery_can_pass()
         "UPDATE computer_use_runs SET terminal_result_json=json_set(terminal_result_json,'$.goal_achieved',0)",
         "UPDATE computer_use_runs SET terminal_result_json=json_set(terminal_result_json,'$.call_id','other')",
         "UPDATE computer_use_runs SET objective_json='{}'",
+        "UPDATE computer_use_runs SET objective_json=json_set(objective_json,'$.success_criteria[0]','  ')",
+        "UPDATE computer_use_runs SET objective_json=json_set(objective_json,'$.success_criteria[0]',NULL)",
+        "UPDATE computer_use_runs SET objective_json=json_set(objective_json,'$.objective','')",
+        "UPDATE computer_use_runs SET surface='browser'",
+        "UPDATE tool_calls SET updated_at_unix_ms=1",
         "UPDATE computer_use_steps SET completed_at_ms=NULL",
         "UPDATE computer_use_steps SET partial=1",
         "UPDATE computer_use_steps SET before_evidence_ref=NULL",

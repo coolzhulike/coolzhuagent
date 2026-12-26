@@ -199,3 +199,34 @@ fn admitted_parent_wins_over_changed_workspace_policy_for_the_context() {
     assert_eq!(next.memory_selection.token_budget, 1200);
     assert_ne!(fixed.context_snapshot_id, next.context_snapshot_id);
 }
+
+#[tokio::test]
+async fn first_read_initializes_the_pinned_store_outside_the_async_worker() {
+    let _lock = crate::tests::config_test_guard();
+    let _state = crate::multimodal_input::tests::IsolatedState::install("http://127.0.0.1:1/v1");
+    let ws = crate::workspace_identity(&crate::active_workspace_path());
+    let Json(snapshot) = get(Query(Lookup {
+        workspace_id: Some(ws.clone()),
+        revision: None,
+    }))
+    .await
+    .unwrap();
+    assert_eq!(snapshot.stamp.revision, 0);
+    assert!(!snapshot.stamp.fallback);
+    assert_eq!(snapshot.workspace_id, ws);
+    let waiter = std::thread::current().id();
+    let worker = crate::workspace_activity::with_session_db(move |_, _, _| {
+        assert!(crate::workspace_activity::begin_workspace_change().is_err());
+        Ok(std::thread::current().id())
+    })
+    .await
+    .unwrap();
+    assert_ne!(waiter, worker);
+    let changed = get(Query(Lookup {
+        workspace_id: Some("other".into()),
+        revision: None,
+    }))
+    .await
+    .unwrap_err();
+    assert_eq!(changed.0, StatusCode::CONFLICT);
+}

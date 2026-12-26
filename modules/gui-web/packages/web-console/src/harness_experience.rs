@@ -350,27 +350,16 @@ fn inspect(db: &Connection, ws: &str, query: Lookup, now: i64) -> ApiResult<Valu
     }
 }
 
-async fn on_workspace(
-    f: impl FnOnce(&mut Connection, &str, i64) -> ApiResult<Value> + Send + 'static,
-) -> ApiResult<Json<Value>> {
-    tokio::task::spawn_blocking(move || {
-        let _pin = crate::workspace_activity::pin_workspace()
-            .map_err(|e| api_error(StatusCode::CONFLICT, &e))?;
-        let mut db = crate::open_session_connection(&crate::default_session_sqlite_path())
-            .map_err(sqlite_api_error)?;
-        let ws = crate::workspace_identity(&crate::active_workspace_path());
-        f(&mut db, &ws, crate::unix_timestamp_millis() as i64).map(Json)
-    })
-    .await
-    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "经验读取失败"))?
-}
-
 pub(super) async fn get(Query(query): Query<Lookup>) -> ApiResult<Json<Value>> {
-    on_workspace(move |db, ws, now| inspect(db, ws, query, now)).await
+    crate::workspace_activity::with_session_db(move |db, ws, now| inspect(db, ws, query, now))
+        .await
+        .map(Json)
 }
 
 pub(super) async fn post(Json(request): Json<Request>) -> ApiResult<Json<Value>> {
-    on_workspace(move |db, ws, now| publish(db, ws, request, now)).await
+    crate::workspace_activity::with_session_db(move |db, ws, now| publish(db, ws, request, now))
+        .await
+        .map(Json)
 }
 
 #[cfg(test)]

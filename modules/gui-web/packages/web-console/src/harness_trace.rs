@@ -116,18 +116,25 @@ fn computer_steps(
                 AND json_extract(c.terminal_result_json,'$.call_id')=c.call_id
                 AND json_extract(c.terminal_result_json,'$.status')='succeeded'
                 AND json_type(c.terminal_result_json,'$.goal_achieved')='true',0) ELSE 0 END,
-            CASE WHEN json_valid(c.objective_json) THEN
-                json_array_length(c.objective_json,'$.success_criteria') END
+            c.objective_json,c.surface
          FROM runtime_runs r JOIN computer_use_runs c ON c.workspace_id=r.workspace_id
          AND c.chat_room_id=r.chat_room_id AND c.session_id=r.session_id AND c.turn_id=r.legacy_turn_id
          WHERE r.id=?1 AND c.provider_tool_call_id=?2 LIMIT 2")?;
     let pairs = query
         .query_map(params![run, call], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, bool>(1)?,
-                r.get::<_, Option<usize>>(2)?,
-            ))
+            // 只有合法的宿主请求才有可判定的目标。数组长度本身不能证明验收条件有效。
+            let surface = r.get::<_, String>(3)?;
+            let criteria =
+                serde_json::from_str::<computer_use::ComputerUseRequest>(&r.get::<_, String>(2)?)
+                    .ok()
+                    .filter(|request| {
+                        request.validate().is_ok()
+                            && matches!(surface.as_str(), "desktop" | "browser")
+                            && (request.surface == computer_use::ComputerUseSurface::Auto
+                                || request.surface.as_str() == surface)
+                    })
+                    .map(|request| request.success_criteria.len());
+            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, criteria))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let [(cu, success, criteria)] = pairs.as_slice() else {
@@ -193,7 +200,11 @@ fn read_call(db: &Connection, run: &str, row: &rusqlite::Row<'_>) -> rusqlite::R
         }
         (_, Some(v @ (StaleObservation | WrongTarget))) => v,
         _ if steps.iter().any(|s| !s.delivery_settled) => DeliveryUnknown,
-        ("completed", Some(Verified)) if succeeded && criteria_count.unwrap_or(0) > 0 => Verified,
+        ("completed", Some(Verified))
+            if succeeded && end >= start && criteria_count.unwrap_or(0) > 0 =>
+        {
+            Verified
+        }
         (_, Some(GoalFailed)) => GoalFailed,
         ("failed", _) | (_, Some(ExecutionFailed)) => ExecutionFailed,
         _ => Unverified,

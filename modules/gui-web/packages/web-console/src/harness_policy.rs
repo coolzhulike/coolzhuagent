@@ -288,31 +288,33 @@ fn transition(db: &mut Connection, ws: &str, request: Request, publish: bool) ->
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Lookup {
+    workspace_id: Option<String>,
     revision: Option<i64>,
 }
 
 pub(super) async fn get(Query(lookup): Query<Lookup>) -> ApiResult<Json<Snapshot>> {
-    let _pin = crate::workspace_activity::pin_workspace()
-        .map_err(|e| api_error(StatusCode::CONFLICT, &e))?;
-    let db = crate::open_session_connection(&crate::default_session_sqlite_path())
-        .map_err(sqlite_api_error)?;
-    let ws = crate::workspace_identity(&crate::active_workspace_path());
-    read(&db, &ws, lookup.revision).map(Json)
+    crate::workspace_activity::with_session_db(move |db, ws, _| {
+        if lookup.workspace_id.as_deref().is_some_and(|id| id != ws) {
+            return Err(api_error(StatusCode::CONFLICT, "工程已切换"));
+        }
+        read(db, ws, lookup.revision)
+    })
+    .await
+    .map(Json)
 }
 
-fn change(request: Request, publish: bool) -> ApiResult<Json<Value>> {
-    let _pin = crate::workspace_activity::pin_workspace()
-        .map_err(|e| api_error(StatusCode::CONFLICT, &e))?;
-    let mut db = crate::open_session_connection(&crate::default_session_sqlite_path())
-        .map_err(sqlite_api_error)?;
-    let ws = crate::workspace_identity(&crate::active_workspace_path());
-    transition(&mut db, &ws, request, publish).map(Json)
+async fn change(request: Request, publish: bool) -> ApiResult<Json<Value>> {
+    crate::workspace_activity::with_session_db(move |db, ws, _| {
+        transition(db, ws, request, publish)
+    })
+    .await
+    .map(Json)
 }
 pub(super) async fn preview(Json(request): Json<Request>) -> ApiResult<Json<Value>> {
-    change(request, false)
+    change(request, false).await
 }
 pub(super) async fn publish(Json(request): Json<Request>) -> ApiResult<Json<Value>> {
-    change(request, true)
+    change(request, true).await
 }
 
 #[cfg(test)]

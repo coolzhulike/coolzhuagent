@@ -471,25 +471,23 @@ pub(super) async fn get(
     AxumPath(session): AxumPath<String>,
     Query(lookup): Query<Lookup>,
 ) -> ApiResult<Json<Value>> {
-    let _pin = crate::workspace_activity::pin_workspace()
-        .map_err(|e| api_error(StatusCode::CONFLICT, &e))?;
-    let ws = crate::workspace_identity(&crate::active_workspace_path());
-    if ws != lookup.workspace_id {
-        return Err(api_error(StatusCode::CONFLICT, "工程已切换"));
-    }
-    let db = crate::open_session_connection(&crate::default_session_sqlite_path())
-        .map_err(sqlite_api_error)?;
-    inspect(
-        &db,
-        &View {
-            ws: &ws,
-            session: &session,
-            room: lookup.room_id.as_deref(),
-            run: lookup.run_id.as_deref(),
-            now: crate::unix_timestamp_millis() as i64,
-        },
-        &lookup.entity_key,
-    )
+    crate::workspace_activity::with_session_db(move |db, ws, now| {
+        if ws != lookup.workspace_id {
+            return Err(api_error(StatusCode::CONFLICT, "工程已切换"));
+        }
+        inspect(
+            db,
+            &View {
+                ws,
+                session: &session,
+                room: lookup.room_id.as_deref(),
+                run: lookup.run_id.as_deref(),
+                now,
+            },
+            &lookup.entity_key,
+        )
+    })
+    .await
     .map(Json)
 }
 
@@ -497,18 +495,10 @@ pub(super) async fn post(
     AxumPath(session): AxumPath<String>,
     Json(req): Json<Record>,
 ) -> ApiResult<Json<Value>> {
-    let _pin = crate::workspace_activity::pin_workspace()
-        .map_err(|e| api_error(StatusCode::CONFLICT, &e))?;
-    let ws = crate::workspace_identity(&crate::active_workspace_path());
-    let mut db = crate::open_session_connection(&crate::default_session_sqlite_path())
-        .map_err(sqlite_api_error)?;
-    record(
-        &mut db,
-        &ws,
-        &session,
-        req,
-        crate::unix_timestamp_millis() as i64,
-    )
+    crate::workspace_activity::with_session_db(move |db, ws, now| {
+        record(db, ws, &session, req, now)
+    })
+    .await
     .map(Json)
 }
 
