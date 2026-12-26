@@ -16,6 +16,7 @@
 - `runtime::ConversationMessage`
 - `runtime::ToolExecutor`
 - `runtime::ConfigLoader`
+- `runtime::MessageSubmissionKey::decide` 对同一作用域、同一客户端提交 ID 下的已有记录作判定。没有记录时允许新接纳，内容摘要相同时返回原收据，摘要不同时拒绝。调用方负责在事务内读取记录、执行判定并登记新收据。
 - `runtime::render_prompt_memory_context`：历史资料投影与固定信任边界；非空输出为说明及JSON数组，保留层级、种类、来源和摘要，序列化转义摘要换行、引号与控制字符。调用方继续负责召回、预算和执行权限，不将摘要内容当作授权。
 - `server::app`
 - `server::AppState`

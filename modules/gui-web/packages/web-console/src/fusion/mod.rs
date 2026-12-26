@@ -7,12 +7,65 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::path::PathBuf;
 
+mod decision_delivery;
 pub(super) mod runtime;
 pub(super) mod store;
 pub(super) mod team_tools;
 pub(super) mod verification;
+#[cfg(test)]
+mod work_item_tests;
 
 pub(crate) const FUSION_TARGET_PREFIX: &str = "fusion:";
+
+/// 运行 → 它正在服务的任务（复审修正：取消必须按任务归属，而不是按房间+团队）。
+///
+/// 由 `team_plan`/`team_dispatch` 在解析出任务时登记；run 收尾时清除。
+/// 没有登记的运行（纯问答、尚未规划）不会被任何任务取消误伤。
+static RUN_TASKS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::OnceLock::new();
+
+fn run_tasks() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    RUN_TASKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub(super) fn bind_run_task(run_id: &str, task_id: &str) {
+    if let Ok(mut tasks) = run_tasks().lock() {
+        tasks.insert(run_id.to_string(), task_id.to_string());
+    }
+}
+
+pub(super) fn run_task(run_id: &str) -> Option<String> {
+    run_tasks()
+        .lock()
+        .ok()
+        .and_then(|tasks| tasks.get(run_id).cloned())
+}
+
+pub(super) fn clear_run_task(run_id: &str) {
+    if let Ok(mut tasks) = run_tasks().lock() {
+        tasks.remove(run_id);
+    }
+}
+
+/// 该运行是否正在服务这个任务（取消的判定依据）。
+pub(super) fn run_serves_task(run_id: &str, task_id: &str) -> bool {
+    run_task(run_id).as_deref() == Some(task_id)
+}
+static FUSION_ID_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Fusion 的唯一 ID 生成（Fusion 内所有持久行共用）。
+///
+/// 复审修正：用户消息此前用 `msg-<毫秒>-user`，同毫秒的并发首发会在主键上互相覆盖
+/// （实测 10 条只落 8 条）。现在统一走随机 8 字节；随机源不可用时退化为
+/// `毫秒-序号`，仍然唯一。
+pub(super) fn new_fusion_id(prefix: &str) -> String {
+    let suffix = super::random_hex_identifier(8, "fusion id").unwrap_or_else(|_| {
+        let sequence = FUSION_ID_SEQUENCE
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("{}-{sequence}", super::unix_timestamp_millis())
+    });
+    format!("{prefix}-{suffix}")
+}
 
 /// 会话发送对象是否为 Fusion 伪目标（含混入情况；严格校验在 fusion_team_id_of）。
 pub(crate) fn targets_include_fusion(target_agent_ids: &[String]) -> bool {
@@ -116,8 +169,8 @@ pub(crate) async fn scope<F: std::future::Future>(value: FusionToolScope, future
 
 /// 该角色轮次归属的任务：优先 scope 固定值，再按房间+团队取最近打开的 task。
 pub(super) fn resolve_task_id(scope: &FusionToolScope) -> Option<String> {
-    if let Some(task_id) = scope.task_id.as_deref() {
-        return Some(task_id.to_string());
+    if let Some(task_id) = scope.task_id.clone().or_else(|| run_task(&scope.run_id)) {
+        return Some(task_id);
     }
     store::fusion_task_latest_open(&scope.db_path, &scope.room_id, &scope.team_id)
         .ok()
@@ -246,5 +299,41 @@ mod tests {
             role_permission(FusionRole::Executor, PermissionMode::DangerFullAccess),
             PermissionMode::DangerFullAccess
         );
+    }
+
+    /// 复审（证据①）：同毫秒并发首发时，Fusion 的唯一 ID 不能相撞。
+    #[test]
+    fn fusion_ids_are_unique_under_concurrency() {
+        use std::collections::HashSet;
+        use std::sync::{Arc, Mutex};
+        let seen = Arc::new(Mutex::new(HashSet::new()));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let seen = seen.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut local = Vec::new();
+                for _ in 0..200 {
+                    local.push(super::new_fusion_id("msg"));
+                }
+                seen.lock().expect("ids").extend(local);
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("thread");
+        }
+        assert_eq!(seen.lock().expect("ids").len(), 1600, "并发生成的 ID 必须两两不同");
+    }
+
+    /// 复审（证据③）：取消只打断"正在服务该任务"的运行。
+    #[test]
+    fn run_task_binding_scopes_cancellation() {
+        bind_run_task("run-a", "task-a");
+        bind_run_task("run-b", "task-b");
+        assert!(run_serves_task("run-a", "task-a"));
+        assert!(!run_serves_task("run-a", "task-b"), "同房间另一任务的运行不能被误判");
+        assert!(!run_serves_task("run-unknown", "task-a"), "未登记任务的运行不被取消");
+        clear_run_task("run-a");
+        assert!(!run_serves_task("run-a", "task-a"));
+        clear_run_task("run-b");
     }
 }

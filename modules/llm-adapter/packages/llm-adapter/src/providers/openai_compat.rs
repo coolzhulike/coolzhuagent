@@ -570,52 +570,39 @@ impl MessageStream {
             if let Some(event) = self.pending.pop_front() {
                 return Ok(Some(event));
             }
-
             if self.done {
-                self.settle_stream_termination();
-                self.pending.extend(self.state.finish()?);
-                if let Some(event) = self.pending.pop_front() {
-                    return Ok(Some(event));
-                }
                 return Ok(None);
             }
 
-            match self.response.chunk().await? {
-                Some(chunk) => {
-                    let parsed = self.parser.push(&chunk)?;
-                    if parsed.saw_done {
-                        self.protocol_end_observed = true;
-                    }
-                    for chunk in parsed.chunks {
-                        if let Some(usage)=&chunk.usage { self.observation.usage(usage.evidence()); }
-                        let events=self.state.ingest_chunk(chunk)?;
-                        self.observation.stream_events(&events);
-                        self.pending.extend(events);
-                        if self.state.protocol_end_observed {
-                            self.protocol_end_observed = true;
-                        }
-                    }
-                    if self.protocol_end_observed {
-                        // 已取得协议级完整结束事实：立即结清远端请求状态（不必等连接关闭）。
-                        self.guard.settle(TerminationFact::ProtocolCompletion);
-                        self.observation.finish("completed");
-                    }
+            let chunk = self.response.chunk().await?;
+            let batch = match &chunk {
+                Some(bytes) => self.parser.push(bytes)?,
+                // 兼容最后一帧后没有空行的服务。仍须检查真实结束标记。
+                None => self.parser.push(b"\n\n")?,
+            };
+            for chunk in batch.chunks {
+                if let Some(usage) = &chunk.usage {
+                    self.observation.usage(usage.evidence());
                 }
-                None => {
-                    self.done = true;
-                }
+                let events = self.state.ingest_chunk(chunk)?;
+                self.observation.stream_events(&events);
+                self.pending.extend(events);
             }
-        }
-    }
-
-    /// 流真正结束时结清：有协议完整结束事实 → 结清；否则断流 → 远端结果未知。
-    fn settle_stream_termination(&mut self) {
-        if self.protocol_end_observed {
-            self.guard.settle(TerminationFact::ProtocolCompletion);
-                        self.observation.finish("completed");
-        } else {
-            self.guard.mark_remote_result_unknown();
-            self.observation.finish("remote_unknown");
+            if !self.protocol_end_observed && (batch.saw_done || self.state.protocol_end_observed) {
+                // finish_reason 是远端生成结束的证据，独立的 usage 帧仍可能在其后。
+                self.protocol_end_observed = true;
+                self.guard.settle(TerminationFact::ProtocolCompletion);
+            }
+            if batch.saw_done || chunk.is_none() {
+                self.done = true;
+                if !self.protocol_end_observed {
+                    self.guard.mark_remote_result_unknown();
+                    self.observation.finish("remote_unknown");
+                    return Err(ApiError::InvalidSseFrame("聊天流缺少 finish_reason 和 [DONE]"));
+                }
+                self.pending.extend(self.state.finish()?);
+                self.observation.finish("completed");
+            }
         }
     }
 }
@@ -641,10 +628,14 @@ impl OpenAiSseParser {
         self.buffer.extend_from_slice(chunk);
         let mut batch = SseChunkBatch::default();
 
-        while let Some(frame) = next_sse_frame(&mut self.buffer) {
+        while let Some(frame) = crate::sse::next_sse_frame(&mut self.buffer) {
             match parse_sse_frame(&frame)? {
                 SseFrame::Chunk(chunk) => batch.chunks.push(chunk),
-                SseFrame::Done => batch.saw_done = true,
+                SseFrame::Done => {
+                    batch.saw_done = true;
+                    self.buffer.clear();
+                    break;
+                }
                 SseFrame::Ignored => {}
             }
         }
@@ -1358,24 +1349,6 @@ enum SseFrame {
     Chunk(ChatCompletionChunk),
     Done,
     Ignored,
-}
-
-fn next_sse_frame(buffer: &mut Vec<u8>) -> Option<String> {
-    let separator = buffer
-        .windows(2)
-        .position(|window| window == b"\n\n")
-        .map(|position| (position, 2))
-        .or_else(|| {
-            buffer
-                .windows(4)
-                .position(|window| window == b"\r\n\r\n")
-                .map(|position| (position, 4))
-        })?;
-
-    let (position, separator_len) = separator;
-    let frame = buffer.drain(..position + separator_len).collect::<Vec<_>>();
-    let frame_len = frame.len().saturating_sub(separator_len);
-    Some(String::from_utf8_lossy(&frame[..frame_len]).into_owned())
 }
 
 fn parse_sse_frame(frame: &str) -> Result<SseFrame, ApiError> {

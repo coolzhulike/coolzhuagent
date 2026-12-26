@@ -655,15 +655,17 @@ async fn dispatch(policy:Arc<FrozenPolicy>,calls:Arc<tokio::sync::Mutex<()>>,
             user_authorized: false,
             user_confirmed_twice: false,
         };
-        let timeout = budget.limit_ms(tool_timeout_ms_for(name, &invoke.input));
         let executor = if name.starts_with("plugin__") {
             Some(plugin_runtime::executor(&policy.root, name)?
                 .ok_or("当前插件工具没有宿主执行器，未执行。")?)
         } else { None };
+        let (timeout, executor) = runtime_tool_supervision::prepare(
+            &invoke, &policy.root, Some(&scope.room_id), executor,
+        );
         let run = runtime_tool_supervision::execute_with_executor(
             invoke.clone(),
             policy.root.clone(),
-            timeout,
+            budget.limit_ms(timeout),
             Some(scope.room_id.clone()),
             executor,
         );

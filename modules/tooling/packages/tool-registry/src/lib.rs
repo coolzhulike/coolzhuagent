@@ -745,7 +745,7 @@ fn run_web_fetch(input: WebFetchInput) -> Result<String, String> {
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_web_search(input: WebSearchInput) -> Result<String, String> {
-    to_pretty_json(execute_web_search(&input)?)
+    to_pretty_json(execute_web_search(&input, &load_web_search_config()?)?)
 }
 
 fn run_todo_write(input: TodoWriteInput) -> Result<String, String> {
@@ -966,9 +966,30 @@ pub fn web_search_total_budget_ms() -> u64 {
 /// 取值去改全局 config root，否则会覆盖真正执行工具的 workspace。
 #[must_use]
 pub fn web_search_total_budget_ms_at(root: &Path) -> u64 {
-    load_web_search_config_from(root)
-        .map(|config| config.effective_total_budget_ms())
-        .unwrap_or(DEFAULT_SEARCH_TOTAL_BUDGET_MS)
+    WorkspaceWebSearch::capture(root).total_budget_ms()
+}
+
+/// 固定一次 WebSearch 的工程配置。把同一份解析结果交给预算计算和工作线程。
+/// 配置缺失时采用默认值，配置损坏时保留错误，不会转向启动目录的其他工程。
+pub struct WorkspaceWebSearch(Result<WebSearchConfig, String>);
+
+impl WorkspaceWebSearch {
+    #[must_use]
+    pub fn capture(root: &Path) -> Self {
+        Self(load_web_search_config_from(root))
+    }
+
+    #[must_use]
+    pub fn total_budget_ms(&self) -> u64 {
+        self.0.as_ref().map(WebSearchConfig::effective_total_budget_ms)
+            .unwrap_or(DEFAULT_SEARCH_TOTAL_BUDGET_MS)
+    }
+
+    pub fn execute(&self, input: &Value) -> Result<String, String> {
+        let input = from_value::<WebSearchInput>(input)?;
+        let config = self.0.as_ref().map_err(Clone::clone)?;
+        to_pretty_json(execute_web_search(&input, config)?)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -1336,9 +1357,8 @@ fn execute_web_fetch(input: &WebFetchInput) -> Result<WebFetchOutput, String> {
     })
 }
 
-fn execute_web_search(input: &WebSearchInput) -> Result<WebSearchOutput, String> {
+fn execute_web_search(input: &WebSearchInput, config: &WebSearchConfig) -> Result<WebSearchOutput, String> {
     let started = Instant::now();
-    let config = load_web_search_config()?;
     let budget = Duration::from_millis(config.effective_total_budget_ms());
     let deadline = started + budget;
 
@@ -4443,6 +4463,46 @@ mod tests {
     }
 
     #[test]
+    fn web_search_workspace_does_not_inherit_launch_or_parent_config() {
+        let _guard = process_state_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = temp_path("search-independent-root");
+        let target = root.join("child");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(root.join("coolzhu.toml"),
+            "[web_search]\nbase_url = '://wrong-workspace'\ntotal_budget_ms = 3000\n").unwrap();
+        let _cwd = ScopedCurrentDir::enter(root);
+        let absent = super::WorkspaceWebSearch::capture(&target);
+        assert_eq!(absent.total_budget_ms(), super::DEFAULT_SEARCH_TOTAL_BUDGET_MS);
+        assert_eq!(absent.0.unwrap().base_url, super::WebSearchConfig::default().base_url);
+        fs::write(target.join("coolzhu.toml"), "[web_search\n").unwrap();
+        let broken = super::WorkspaceWebSearch::capture(&target);
+        assert!(broken.execute(&json!({"query":"local"})).unwrap_err().contains("failed to parse"));
+    }
+
+    #[test]
+    fn web_search_workspace_keeps_the_budget_and_endpoint_from_one_read() {
+        let _guard = process_state_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = TestServer::spawn(Arc::new(|request_line: &str| {
+            assert!(request_line.contains("GET /frozen?q=snapshot "));
+            HttpResponse::html(200, "OK",
+                r#"<html><body><a class="result__a" href="https://example.org/local">Captured result</a></body></html>"#)
+        }));
+        let root = temp_path("search-frozen-root");
+        fs::create_dir_all(&root).unwrap();
+        let config = root.join("coolzhu.toml");
+        fs::write(&config, format!(
+            "[web_search]\nbase_url = 'http://{}/frozen'\ntransport = 'reqwest'\nfallback_urls = []\ntotal_budget_ms = 41000\n",
+            server.addr())).unwrap();
+        let captured = super::WorkspaceWebSearch::capture(&root);
+        let _cwd = ScopedCurrentDir::enter(root.clone());
+        fs::write(&config,"[web_search]\nbase_url = '://bad-url'\ntotal_budget_ms = 2000\n").unwrap();
+        assert_eq!(super::WorkspaceWebSearch::capture(&root).total_budget_ms(), 2000);
+        assert_eq!(captured.total_budget_ms(), 41000);
+        let text = captured.execute(&json!({"query":"snapshot"})).unwrap();
+        assert!(text.contains("example.org/local"));
+    }
+
+    #[test]
     fn web_search_extracts_and_filters_results() {
         let _guard = process_state_lock()
             .lock()
@@ -5647,15 +5707,17 @@ mod tests {
         let _guard = env_lock()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // 成功用例给冷启动的 Python 留出时间。下一个用例独立验证 1 秒超时和进程回收。
         let result = execute_tool(
             "REPL",
-            &json!({"language": "python", "code": "print(1 + 1)", "timeout_ms": 500}),
+            &json!({"language": "python", "code": "print(1 + 1)", "timeout_ms": 5_000}),
         )
         .expect("REPL should succeed");
         let output: serde_json::Value = serde_json::from_str(&result).expect("json");
         assert_eq!(output["language"], "python");
+        assert_eq!(output["interrupted"], false);
         assert_eq!(output["exitCode"], 0);
-        assert!(output["stdout"].as_str().expect("stdout").contains('2'));
+        assert_eq!(output["stdout"].as_str().expect("stdout").trim(), "2");
     }
 
     #[test]
