@@ -40,6 +40,11 @@ mod computer_use_activity;
 mod computer_use_turn_scope;
 mod chat_insights;
 mod session_db;
+mod session_snapshots;
+mod session_write;
+mod memory_index_store;
+use memory_index_store::{load_memory_vectors, load_superseded_bead_ids, save_memory_vectors};
+use session_write::SessionWrite;
 mod static_resource_contract;
 mod execution_service;
 mod fusion;
@@ -28050,63 +28055,6 @@ async fn embed_memory_texts(texts: &[String]) -> (String, Vec<Vec<f32>>) {
     (format!("hash:{}", runtime::DEFAULT_EMBED_DIM), vectors)
 }
 
-/// P1.5：从 sqlite 载入会话指定 model 的 bead 向量（bead_id → vector）。失败/缺表返回空。
-fn load_memory_vectors(path: &Path, session_id: &str, model_id: &str) -> HashMap<String, Vec<f32>> {
-    if let Some(cached) = session_db::cached_memory_vectors(path, session_id, model_id) {
-        return cached;
-    }
-    let mut map = HashMap::new();
-    let Ok(connection) = open_session_connection(path) else {
-        return map;
-    };
-    let Ok(mut stmt) = connection
-        .prepare("SELECT bead_id, vec FROM memory_vectors WHERE session_id = ?1 AND model_id = ?2")
-    else {
-        return map;
-    };
-    let rows = stmt.query_map(rusqlite::params![session_id, model_id], |row| {
-        let bead_id: String = row.get(0)?;
-        let blob: Vec<u8> = row.get(1)?;
-        Ok((bead_id, blob))
-    });
-    if let Ok(rows) = rows {
-        for (bead_id, blob) in rows.flatten() {
-            let vector = runtime::decode_vector(&blob);
-            if !vector.is_empty() {
-                map.insert(bead_id, vector);
-            }
-        }
-    }
-    session_db::store_memory_vectors(path, session_id, model_id, map.clone());
-    map
-}
-
-/// P1.5：批量 upsert bead 向量到 sqlite（INSERT OR REPLACE）。
-fn save_memory_vectors(
-    path: &Path,
-    session_id: &str,
-    model_id: &str,
-    entries: &[(String, Vec<f32>)],
-) {
-    if entries.is_empty() {
-        return;
-    }
-    let Ok(connection) = open_session_connection(path) else {
-        return;
-    };
-    let created_at = unix_timestamp_millis() as i64;
-    for (bead_id, vector) in entries {
-        let blob = runtime::encode_vector(vector);
-        let dim = vector.len() as i64;
-        let _ = connection.execute(
-            "INSERT OR REPLACE INTO memory_vectors(session_id, bead_id, model_id, dim, vec, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            rusqlite::params![session_id, bead_id, model_id, dim, blob, created_at],
-        );
-    }
-    session_db::vectors_upsert_cached(path, session_id, model_id, entries);
-}
-
 /// P1.5：对会话 prompt-eligible（非 L4）记忆做真实语义召回，返回命中 bead id（相似度降序）。
 /// 向量持久化在 sqlite `memory_vectors`（按 model 区分）；缺失才嵌入并落盘，跨重启复用。
 async fn compute_semantic_recall(agent: &AgentSessionDto, query: &str) -> Vec<String> {
@@ -28144,7 +28092,9 @@ async fn compute_semantic_recall(agent: &AgentSessionDto, query: &str) -> Vec<St
                 .map(|(id, _)| id.clone())
                 .zip(embedded.iter().cloned())
                 .collect();
-            save_memory_vectors(&db_path, &agent.id, &used_model, &to_save);
+            if let Err(error) = save_memory_vectors(&db_path, &agent.id, &used_model, &to_save) {
+            diag_log(&format!("本轮使用临时记忆向量，持久化失败。{error}"));
+        }
             for ((id, _), vector) in missing.iter().zip(embedded) {
                 vectors.insert(id.clone(), vector);
             }
@@ -28284,7 +28234,9 @@ async fn build_session_edges(agent: &AgentSessionDto) -> usize {
                 .map(|(id, _)| id.clone())
                 .zip(embedded.iter().cloned())
                 .collect();
-            save_memory_vectors(&db_path, &agent.id, &used_model, &to_save);
+            if let Err(error) = save_memory_vectors(&db_path, &agent.id, &used_model, &to_save) {
+            diag_log(&format!("本轮使用临时记忆向量，持久化失败。{error}"));
+        }
             for ((id, _), vector) in missing.iter().zip(embedded) {
                 vectors.insert(id.clone(), vector);
             }
@@ -28322,7 +28274,10 @@ const MEMORY_CONSOLIDATE_THRESHOLD: f32 = 0.62;
 /// 仅作用于 active/L1·L2/非 pinned 源 bead；幂等（源标 superseded 后下次排除）。返回新产出簇数。
 async fn consolidate_session_memory(agent: &AgentSessionDto) -> usize {
     // 1. 候选：排除已 superseded、pinned，仅取 L1/L2（L0 核心 / L3 产物 / L4 原始不参与）。
-    let superseded = load_superseded_bead_ids(&agent.id);
+    let Some(db_path) = session_store().lock().ok().map(|store| store.path.clone()) else {
+        return 0;
+    };
+    let superseded = load_superseded_bead_ids(&db_path, &agent.id);
     let candidates: Vec<(String, String, f32)> = agent
         .memory_beads
         .iter()
@@ -28338,9 +28293,6 @@ async fn consolidate_session_memory(agent: &AgentSessionDto) -> usize {
         return 0;
     }
     let (_, _, model) = semantic_embedder_config();
-    let Some(db_path) = session_store().lock().ok().map(|store| store.path.clone()) else {
-        return 0;
-    };
 
     // 2. ensure vectors（真 bge-m3，缺失补嵌落盘；与召回/建边共用 memory_vectors）。
     let mut vectors = load_memory_vectors(&db_path, &agent.id, &model);
@@ -28358,7 +28310,9 @@ async fn consolidate_session_memory(agent: &AgentSessionDto) -> usize {
                 .map(|(id, _)| id.clone())
                 .zip(embedded.iter().cloned())
                 .collect();
-            save_memory_vectors(&db_path, &agent.id, &used_model, &to_save);
+            if let Err(error) = save_memory_vectors(&db_path, &agent.id, &used_model, &to_save) {
+            diag_log(&format!("本轮使用临时记忆向量，持久化失败。{error}"));
+        }
             for ((id, _), vector) in missing.iter().zip(embedded) {
                 vectors.insert(id.clone(), vector);
             }
@@ -28384,6 +28338,7 @@ async fn consolidate_session_memory(agent: &AgentSessionDto) -> usize {
 
     // 4. 每簇 → 一条 L3 经验 bead + 收集要 supersede 的源 id。
     let now = unix_timestamp_millis();
+    let Ok(batch) = random_hex_identifier(12, "memory-consolidation") else { return 0; };
     let mut new_beads: Vec<MemoryBeadDto> = Vec::new();
     let mut to_supersede: Vec<String> = Vec::new();
     for (offset, cluster) in clusters.iter().enumerate() {
@@ -28400,7 +28355,7 @@ async fn consolidate_session_memory(agent: &AgentSessionDto) -> usize {
         let rep_summary = usable[rep].1.clone();
         let max_conf = cluster.iter().map(|&i| usable[i].2).fold(0.0_f32, f32::max);
         new_beads.push(MemoryBeadDto {
-            id: format!("bead-{now}-c{offset}"),
+            id: format!("bead-{now}-{batch}-c{offset}"),
             kind: "experience".to_string(),
             layer: "L3".to_string(),
             summary: format!("{rep_summary}（巩固自 {} 条近义记忆）", cluster.len()),
@@ -28418,29 +28373,25 @@ async fn consolidate_session_memory(agent: &AgentSessionDto) -> usize {
     }
     let consolidated = new_beads.len();
 
-    // 5. push L3 beads 到真实 session + 落盘（短暂锁 store，无 await 持锁）。
-    {
-        let Ok(mut store) = session_store().lock() else {
-            return 0;
-        };
-        let Some(session) = store
-            .state
-            .sessions
-            .iter_mut()
-            .find(|session| session.id == agent.id)
-        else {
-            return 0;
-        };
-        for bead in new_beads {
-            session.memory_beads.push(bead);
-        }
-        session.prune_memory_beads();
-        session.updated_at = now;
-        let _ = store.save();
+    // 等待嵌入结果期间，工程、会话和源内容都可能变化。只提交仍匹配的结果。
+    let Ok(mut store) = session_store().lock() else { return 0; };
+    if store.path != db_path { return 0; }
+    let Some(session) = store.state.sessions.iter_mut().find(|s| s.id == agent.id) else {
+        return 0;
+    };
+    for id in &to_supersede {
+        let Some(original) = agent.memory_beads.iter().find(|b| &b.id == id) else { return 0; };
+        if !session.memory_beads.contains(original) { return 0; }
     }
-
-    // 6. 源 bead 标 superseded（独立 sqlite，召回剔除、不删除、可回溯）。
-    mark_beads_superseded(&db_path, &agent.id, &to_supersede);
+    let outputs: Vec<_> = new_beads.iter().map(|b| b.id.clone()).collect();
+    session.memory_beads.extend(new_beads);
+    session.prune_memory_beads();
+    session.updated_at = now;
+    if store.save_with_action(SessionWrite::Consolidate {
+        session: &agent.id, sources: &to_supersede, outputs: &outputs,
+    }).is_err() {
+        return 0;
+    }
     consolidated
 }
 
@@ -30565,7 +30516,7 @@ fn select_context_memory_beads(
         .cloned()
         .collect::<Vec<_>>();
     // C 冲突消解：剔除被取代（superseded）的旧 bead。
-    let superseded = load_superseded_bead_ids(&agent.id);
+    let superseded = load_superseded_bead_ids(&default_session_sqlite_path(), &agent.id);
     let before_superseded_ids = candidates
         .iter()
         .map(|bead| bead.id.clone())
@@ -32812,6 +32763,7 @@ fn looks_like_secret(value: &str) -> bool {
         || value.len() >= 32 && !value.contains(['/', '\\']) && !value.ends_with(".txt")
 }
 
+#[cfg(test)]
 fn persist_auto_memory_beads(messages: &[ChatMessageDto]) {
     persist_auto_memory_beads_at_path(None, messages);
 }
@@ -39715,12 +39667,12 @@ impl SessionStore {
     }
 
     fn save_with_config_operation(&mut self, config_operation: Option<&str>) -> ApiResult<()> {
-        self.save_with_join(config_operation, None)
+        self.save_with_action(config_operation.map_or(SessionWrite::Plain, SessionWrite::Config))
     }
 
-    fn save_with_join(&mut self, config_operation: Option<&str>, join: Option<chat_submissions::Join<'_>>) -> ApiResult<()> {
+    fn save_with_action(&mut self, action: SessionWrite<'_>) -> ApiResult<()> {
         // 未改变的启动/刷新不触发写事务；缓存淘汰不删除数据库历史。
-        if config_operation.is_none() && join.is_none() && self.history_edits.is_empty()
+        if matches!(action, SessionWrite::Plain) && self.history_edits.is_empty()
             && self.committed_state.as_ref() == Some(&self.state) {
             self.enforce_capacity();
             self.committed_state = Some(self.state.clone());
@@ -39734,13 +39686,13 @@ impl SessionStore {
                 writer.claim_epoch(&mut connection).map_err(|message| api_error(StatusCode::CONFLICT, &message))?;
                 self.writer = Some(writer);
             }
-            if config_operation.is_none() {
+            if !matches!(action, SessionWrite::Config(_)) {
                 session_config_journal::ensure_resolved(&self.path)
                     .map_err(|message| api_error(StatusCode::CONFLICT, &message))?;
             }
             let epoch = self.writer.as_ref().unwrap().epoch()
                 .map_err(|message| api_error(StatusCode::CONFLICT, &message))?;
-            save_session_state_to_sqlite_with_epoch(&self.path, &self.state, self.capacity, &self.history_edits, Some(epoch), config_operation, self.committed_state.as_ref(), join)
+            save_session_state_to_sqlite_with_epoch(&self.path, &self.state, self.capacity, &self.history_edits, Some(epoch), self.committed_state.as_ref(), action)
         })();
         if let Err(error) = result {
             // 所有可见读写都持有同一存储锁；失败时撤销缓存暂存，禁止幽灵消息流入下一次提交。
@@ -43408,7 +43360,7 @@ impl SessionStore {
             }
         }
         if changed {
-            self.save_with_join(None, join)?;
+            self.save_with_action(join.map_or(SessionWrite::Plain, SessionWrite::Join))?;
             Ok(1)
         } else {
             Ok(0)
@@ -43589,11 +43541,17 @@ impl SessionStore {
         let signature = memory_bead_signature(&layer, &kind, &source, &summary);
         let now = unix_timestamp_millis();
 
-        if let Some(existing) = session
-            .memory_beads
-            .iter_mut()
-            .find(|bead| bead.signature() == signature)
-        {
+        let entity = payload.entity_key.as_deref().map(str::trim).filter(|key| !key.is_empty());
+        let mut duplicate = session.memory_beads.iter().position(|bead| bead.signature() == signature);
+        if let (Some(key), Some(_)) = (entity, duplicate) {
+            let ids = memory_index_store::entity_bead_ids(&self.path, session_id, key)
+                .map_err(sqlite_api_error)?;
+            duplicate = session.memory_beads.iter().position(|bead| {
+                ids.contains(&bead.id) && bead.signature() == signature
+            });
+        }
+        if let Some(index) = duplicate {
+            let existing = &mut session.memory_beads[index];
             existing.pinned = existing.pinned || payload.pinned.unwrap_or(false);
             existing.confidence = existing.confidence.max(
                 payload
@@ -43602,13 +43560,17 @@ impl SessionStore {
                     .clamp(0.0, 1.0),
             );
             existing.created_at = existing.created_at.max(now);
+            let bead_id = existing.id.clone();
             session.updated_at = now;
             let response = session_beads_response(session, is_active);
-            self.save()?;
+            // 用户把规则从 A 改为 B，再改回 A，也必须原子地恢复 A 的生效状态。
+            self.save_with_action(SessionWrite::memory(session_id, entity, &bead_id))?;
             return Ok(Json(response));
         }
 
-        let bead_id = format!("bead-{}", unix_timestamp_millis());
+        let suffix = random_hex_identifier(12, "memory-bead")
+            .map_err(|message| api_error(StatusCode::INTERNAL_SERVER_ERROR, &message))?;
+        let bead_id = format!("bead-{now}-{suffix}");
         let bead = MemoryBeadDto {
             id: bead_id.clone(),
             kind,
@@ -43626,17 +43588,9 @@ impl SessionStore {
         session.memory_beads.push(bead);
         session.prune_memory_beads();
         session.updated_at = now;
-        // C 冲突消解（安全版）：仅显式提供 entity_key 时取代同实体旧 active bead（零误删）。
-        if let Some(entity_key) = payload
-            .entity_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            record_entity_supersede(session_id, entity_key, &bead_id);
-        }
+        let action = SessionWrite::memory(session_id, entity, &bead_id);
         let response = session_beads_response(session, is_active);
-        self.save()?;
+        self.save_with_action(action)?;
         Ok(Json(response))
     }
 
@@ -44894,50 +44848,6 @@ fn apply_session_migration_v9(connection: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// C 冲突消解（安全版）：新 bead 取代同 `entity_key` 的旧 active bead（仅显式 entity_key 触发，零误删）。
-fn record_entity_supersede(session_id: &str, entity_key: &str, new_bead_id: &str) {
-    let path = default_session_sqlite_path();
-    let Ok(connection) = open_session_connection(&path) else {
-        return;
-    };
-    let now = unix_timestamp_millis() as i64;
-    let _ = connection.execute(
-        "UPDATE memory_meta SET status='superseded', updated_at=?1 \
-         WHERE session_id=?2 AND entity_key=?3 AND status='active' AND bead_id<>?4",
-        rusqlite::params![now, session_id, entity_key, new_bead_id],
-    );
-    let _ = connection.execute(
-        "INSERT OR REPLACE INTO memory_meta(session_id, bead_id, entity_key, status, updated_at) \
-         VALUES (?1, ?2, ?3, 'active', ?4)",
-        rusqlite::params![session_id, new_bead_id, entity_key, now],
-    );
-    session_db::superseded_cache_invalidate(&path, session_id);
-}
-
-/// C 冲突消解：读取会话中被取代（superseded）的 bead id 集合，召回时剔除。
-fn load_superseded_bead_ids(session_id: &str) -> HashSet<String> {
-    let path = default_session_sqlite_path();
-    if let Some(cached) = session_db::cached_superseded_bead_ids(&path, session_id) {
-        return cached;
-    }
-    let mut set = HashSet::new();
-    let Ok(connection) = open_session_connection(&path) else {
-        return set;
-    };
-    let Ok(mut stmt) = connection
-        .prepare("SELECT bead_id FROM memory_meta WHERE session_id = ?1 AND status = 'superseded'")
-    else {
-        return set;
-    };
-    if let Ok(rows) = stmt.query_map(rusqlite::params![session_id], |row| row.get::<_, String>(0)) {
-        for id in rows.flatten() {
-            set.insert(id);
-        }
-    }
-    session_db::store_superseded_bead_ids(&path, session_id, set.clone());
-    set
-}
-
 /// Schema v10（E 关联图）：新增 `memory_edges` 表，持久化记忆 bead 间的语义相似边。
 fn apply_session_migration_v10(connection: &Connection) -> rusqlite::Result<()> {
     let current: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -45034,31 +44944,6 @@ fn load_edge_neighbors(path: &Path, session_id: &str, ids: &HashSet<String>) -> 
             .then_with(|| a.0.cmp(&b.0))
     });
     ranked
-}
-
-/// D 巩固晋升：把一组源 bead 直接标记为 superseded（被巩固，召回剔除但**不删除、可回溯**）。
-/// 复用 C 的 `memory_meta` 表；幂等（UPDATE 已存在行 + INSERT OR IGNORE 新行，不产生重复）。
-fn mark_beads_superseded(path: &Path, session_id: &str, bead_ids: &[String]) {
-    if bead_ids.is_empty() {
-        return;
-    }
-    let Ok(connection) = open_session_connection(path) else {
-        return;
-    };
-    let now = unix_timestamp_millis() as i64;
-    for bead_id in bead_ids {
-        let _ = connection.execute(
-            "UPDATE memory_meta SET status='superseded', updated_at=?3 \
-             WHERE session_id=?1 AND bead_id=?2",
-            rusqlite::params![session_id, bead_id, now],
-        );
-        let _ = connection.execute(
-            "INSERT OR IGNORE INTO memory_meta(session_id, bead_id, entity_key, status, updated_at) \
-             VALUES (?1, ?2, NULL, 'superseded', ?3)",
-            rusqlite::params![session_id, bead_id, now],
-        );
-    }
-    session_db::superseded_mark_cached(path, session_id, bead_ids);
 }
 
 fn ensure_session_column(
@@ -46760,25 +46645,19 @@ fn load_chat_room_messages(
     connection: &Connection,
     room_id: &str,
 ) -> rusqlite::Result<Vec<PersistedChatMessage>> {
-    let cache_path = connection.path().map(std::path::PathBuf::from);
-    if let Some(path) = cache_path.as_deref() {
-        if let Some(cached) = session_db::cached_room_messages(path, room_id) {
-            return Ok(cached);
-        }
+    let load = || {
+        let mut stmt = connection.prepare(
+            "SELECT id, author, role, target, content, kind, attachments_json, created_at
+             FROM chat_room_messages WHERE room_id=?1 ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map(params![room_id], persisted_message_from_row)?;
+        collect_messages(rows)
+    };
+    // 事务内必须读自己的 SQLite 快照，不能发布尚未提交的消息。内存库也不能共用空路径。
+    if let Some(path) = connection.path().filter(|p| !p.is_empty() && connection.is_autocommit()) {
+        return session_snapshots::room_messages(Path::new(path), room_id, load);
     }
-    let mut stmt = connection.prepare(
-        r#"
-        SELECT id, author, role, target, content, kind, attachments_json, created_at
-        FROM chat_room_messages
-        WHERE room_id = ?1
-        ORDER BY created_at, id
-        "#,
-    )?;
-    let messages = collect_messages(stmt.query_map(params![room_id], persisted_message_from_row)?)?;
-    if let Some(path) = cache_path.as_deref() {
-        session_db::store_room_messages(path, room_id, messages.clone());
-    }
-    Ok(messages)
+    load()
 }
 
 fn collect_messages<I>(rows: I) -> rusqlite::Result<Vec<PersistedChatMessage>>
@@ -51852,7 +51731,7 @@ fn insert_goal_phase_messages_transaction(
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
     // 外层事务提交点才可知成败；冷路径宁可全失效，也不留脏缓存。
-    session_db::room_messages_invalidate_everywhere();
+    session_snapshots::room_messages_invalidate_everywhere();
     Ok(())
 }
 
@@ -51955,7 +51834,7 @@ fn delete_chat_room_sqlite(
     )
     .map_err(sqlite_api_error)?;
     tx.commit().map_err(sqlite_api_error)?;
-    session_db::room_messages_invalidate_all(path);
+    session_snapshots::room_messages_invalidate_all(path);
     gc_unreferenced_attachment_files(&connection, attachment_dir, attachment_file_names)
 }
 
@@ -51989,7 +51868,7 @@ fn delete_chat_room_message_sqlite(
     )
     .map_err(sqlite_api_error)?;
     tx.commit().map_err(sqlite_api_error)?;
-    session_db::room_messages_invalidate(path, room_id);
+    session_snapshots::room_messages_invalidate(path, room_id);
     gc_unreferenced_attachment_files(&connection, attachment_dir, attachment_file_names)
 }
 
@@ -52046,7 +51925,7 @@ fn clear_chat_room_messages_sqlite(
     )
     .map_err(sqlite_api_error)?;
     tx.commit().map_err(sqlite_api_error)?;
-    session_db::room_messages_invalidate(path, room_id);
+    session_snapshots::room_messages_invalidate(path, room_id);
     for session_id in todo_sessions {
         broadcast_tool_event(ToolEvent::TodosChanged {
             room_id: room_id.to_string(),
@@ -52119,13 +51998,13 @@ fn save_session_state_to_sqlite_with_edits(
     path: &Path, state: &PersistedSessionState, capacity: SessionStoreCapacity,
     edits: &[history_persistence::HistoryEdit],
 ) -> ApiResult<()> {
-    save_session_state_to_sqlite_with_epoch(path, state, capacity, edits, None, None, None, None)
+    save_session_state_to_sqlite_with_epoch(path, state, capacity, edits, None, None, SessionWrite::Plain)
 }
 
 fn save_session_state_to_sqlite_with_epoch(
     path: &Path, state: &PersistedSessionState, capacity: SessionStoreCapacity,
-    edits: &[history_persistence::HistoryEdit], expected_epoch: Option<u64>, config_operation: Option<&str>,
-    previous: Option<&PersistedSessionState>, join: Option<chat_submissions::Join<'_>>,
+    edits: &[history_persistence::HistoryEdit], expected_epoch: Option<u64>,
+    previous: Option<&PersistedSessionState>, action: SessionWrite<'_>,
 ) -> ApiResult<()> {
     let started = Instant::now();
     diag!(
@@ -52150,7 +52029,6 @@ fn save_session_state_to_sqlite_with_epoch(
         session_writer::check_epoch(&tx, epoch)
             .map_err(|message| api_error(StatusCode::CONFLICT, &message))?;
     }
-    if let Some(join) = join { join.register(&tx)?; }
 
     for (table, ids) in [
         ("sessions", state.sessions.iter().map(|item| item.id.as_str()).collect::<HashSet<_>>()),
@@ -52471,28 +52349,34 @@ fn save_session_state_to_sqlite_with_epoch(
     history_persistence::apply(&tx, edits).map_err(sqlite_api_error)?;
     let removed_orphan_room_messages =
         history_persistence::remove_orphans(&tx).map_err(sqlite_api_error)?;
-    if let Some(operation) = config_operation {
-        session_config_journal::commit(&tx, operation)
-            .map_err(|message| api_error(StatusCode::CONFLICT, &message))?;
-    }
+    action.apply(&tx)?;
     tx.commit().map_err(sqlite_api_error)?;
+    action.committed(path);
+    if let Some(previous) = previous {
+        for old in &previous.sessions {
+            if !state.sessions.iter().any(|current| current.id == old.id) {
+                session_snapshots::invalidate_vectors(path, &old.id);
+                session_snapshots::invalidate_superseded(path, &old.id);
+            }
+        }
+    }
     {
         // apply/remove_orphans 的房消息删除不在 diff 写入集合内，提交后按房失效；
         // 孤儿清扫真删到行时才整库失效，常规 save（0 行）不付出重建成本。
         for edit in edits {
             if let history_persistence::HistoryEdit::Message { room: true, parent_id, .. } = edit {
-                session_db::room_messages_invalidate(path, parent_id);
+                session_snapshots::room_messages_invalidate(path, parent_id);
             }
         }
         if removed_orphan_room_messages > 0 {
-            session_db::room_messages_invalidate_all(path);
+            session_snapshots::room_messages_invalidate_all(path);
         }
         let mut by_room: HashMap<String, Vec<PersistedChatMessage>> = HashMap::new();
         for (room_id, message) in written_room_messages {
             by_room.entry(room_id).or_default().push(message);
         }
         for (room_id, messages) in by_room {
-            session_db::room_messages_upsert_cached(path, &room_id, messages);
+            session_snapshots::room_messages_upsert_cached(path, &room_id, messages);
         }
     }
     diag!(
@@ -78638,7 +78522,13 @@ attach: last_assistant
             .expect("seed session");
         drop(connection);
 
-        super::mark_beads_superseded(&db, "s1", &["bead-x".to_string(), "bead-y".to_string()]);
+        let mark = |ids: &[String]| {
+            let mut connection = super::open_session_connection(&db).unwrap();
+            let tx = connection.transaction().unwrap();
+            super::memory_index_store::mark_beads_superseded(&tx, "s1", ids).unwrap();
+            tx.commit().unwrap();
+        };
+        mark(&["bead-x".to_string(), "bead-y".to_string()]);
         let connection = super::open_session_connection(&db).expect("reopen");
         let count: i64 = connection
             .query_row(
@@ -78650,7 +78540,7 @@ attach: last_assistant
         assert_eq!(count, 2);
 
         // 幂等：再次标记 bead-x 不新增行。
-        super::mark_beads_superseded(&db, "s1", &["bead-x".to_string()]);
+        mark(&["bead-x".to_string()]);
         let count_again: i64 = connection
             .query_row(
                 "SELECT COUNT(*) FROM memory_meta WHERE session_id='s1' AND status='superseded'",
