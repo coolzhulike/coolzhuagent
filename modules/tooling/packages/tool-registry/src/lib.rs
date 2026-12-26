@@ -5707,15 +5707,17 @@ mod tests {
         let _guard = env_lock()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // 成功用例给冷启动的 Python 留出时间。下一个用例独立验证 1 秒超时和进程回收。
         let result = execute_tool(
             "REPL",
-            &json!({"language": "python", "code": "print(1 + 1)", "timeout_ms": 500}),
+            &json!({"language": "python", "code": "print(1 + 1)", "timeout_ms": 5_000}),
         )
         .expect("REPL should succeed");
         let output: serde_json::Value = serde_json::from_str(&result).expect("json");
         assert_eq!(output["language"], "python");
+        assert_eq!(output["interrupted"], false);
         assert_eq!(output["exitCode"], 0);
-        assert!(output["stdout"].as_str().expect("stdout").contains('2'));
+        assert_eq!(output["stdout"].as_str().expect("stdout").trim(), "2");
     }
 
     #[test]

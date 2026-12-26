@@ -55,13 +55,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
       - name: Test tool registry and workspace-bound WebSearch
         run: cargo test --locked -p coolzhu-tool-registry -- --test-threads=1
       - name: Run runtime and client tests
         run: cargo test --locked -p coolzhu-core-runtime -p coolzhu-llm-adapter -p coolzhu-command-line -- --test-threads=1
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
       - name: Build CLI for local HTTP checks
         run: cargo build --locked -p coolzhu-command-line --bin coolzhu-cli
       - name: Verify one CLI context read and one submission
