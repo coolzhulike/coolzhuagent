@@ -2,11 +2,11 @@
 
 前序十轮处理 Fusion 写错任务、聊天重复执行、续跑、目标启动、切房与流式收尾。本轮在已有回归基础上评审执行验证、策略版本、经验复用与记忆治理。
 
-本计划合并了基于 `e6f78d08` 及当时未提交修改的架构审查，以及《CoolzhuAgent 架构改进待优化项.md》截至 2026-12-25 的 8 项候选。沿用清单编号与建议优先级。**2026-12-26 已评审全部 8 项。4 项 P0 通过限定范围的实施评审，4 项 P1 通过离线试验评审。** 原审查的 5 个场景只在内存 SQLite 或前端模拟环境复现，其他运行风险来自静态分析。候选设计的收益仍需本机验证。
+本计划合并了基于 `e6f78d08` 及当时未提交修改的架构审查，以及《CoolzhuAgent 架构改进待优化项.md》截至 2026-12-25 的 8 项候选。沿用清单编号与建议优先级。**2026-12-26 已分八轮实施。4 项 P0 在限定范围内接入 Web 服务，4 项 P1 仅在隔离环境评测。** 第五节记录各轮验证、未满足的门槛和复现方法。正式运行保留原检索、缓存与重试方案。
 
 ## 前序十轮交付范围
 
-本轮以既有 Fusion v34 数据结构为起点。变更按依赖排序，具体行为与测试入口见下表。原计划的阶段划分保留，表内只记录本次实现范围。
+前序改造以既有 Fusion v34 数据结构为起点。变更按依赖排序，具体行为与测试入口见下表。原计划的阶段划分保留，表内只记录本次实现范围。
 
 | 轮次 | 行为边界 | 验证入口 |
 | --- | --- | --- |
@@ -89,7 +89,7 @@ python -X utf8 tests/integration/chat_cli_latency.py --after target/debug/coolzh
 
 ### 升级和回退
 
-- 在停止写入后备份旧库。首次打开按 v34、v35、v36 顺序升级。历史版本已经覆盖丢失的工作项只能从旧备份找回。回退到旧二进制时应恢复相匹配的数据库备份，保留新库以便核对升级后的增量。
+- 停止所有写入者，使用 SQLite 一致性备份保存旧库。原升级路径依次包含 v34、v35、v36。本轮首次打开继续升级到 v37（调用统计）、v38（策略版本）、v39（记忆事实）、v40（操作经验）。历史版本已经覆盖丢失的工作项只能从旧备份找回。回退到旧二进制时应恢复相匹配的数据库备份，保留新库以便核对升级后的增量。不要直接调低 `user_version`。
 - 客户端每次独立发送创建新 ID，查询原请求时保持工程、会话、房间和目标顺序。相同 ID 与不同内容返回 409。原运行清理后收据仍阻止重放，返回 `commit_pending`。没有提交 ID 的旧客户端沿用原有时间窗。跨外部服务的副作用仍需各工具提供自己的幂等保障。
 - 自动启动的领取记录先于后台循环持久化。领取后进程异常退出时，先核查运行与目标状态，再从目标页手动处理。刷新和重连不启动任务。
 - 缓存基线使用本机临时 SQLite 库和合成记录。冷读指应用缓存未命中，操作系统文件缓存可能仍热。耗时包含连接建立、SQL 读取和数据复制，不能替代真实工作集的切房、检索质量、Token 或模型资源测量。
@@ -123,23 +123,23 @@ P0 表示候选中的优先基础能力，P1 表示依赖基础能力的试验�
 
 ### T01 · Harness²
 
-| ID | 优先级 | 状态 | 依赖与拟补能力 | 验收重点 |
+| ID | 优先级 | 状态 | 依赖与评审范围 | 验收重点 |
 | --- | --- | --- | --- | --- |
-| CZ-A01 | P0 | 限定通过 | 依赖阶段 1 的固定案例。复用[操作证据](../../modules/core-runtime/packages/core-runtime/src/action_evidence.rs)与[评分器](../../modules/gui-web/packages/web-console/src/computer_use_eval_scorer.rs)，关联实际工具调用、脱敏输入输出摘要、前后状态、耗时、失败类型和预期结果 | [受控回放](../../tests/integration/s0_controlled_replay.py)能区分误点、页面过期、未验证。只有工具回执时，任务结果保持未验证 |
-| CZ-A02 | P0 | 限定通过 | 依赖阶段 1 的固定配置。复用[原子发布](../../modules/gui-web/packages/web-console/src/config_publication.rs)和[恢复日志](../../modules/gui-web/packages/web-console/src/session_config_journal.rs)，为可变策略建立组件清单、版本快照、差异、校验和回滚 | 注入加载失败、校验失败与重启，均可恢复基线。宿主独立控制权限、审批、取消和资源上限，候选无权修改 |
-| CZ-A03 | P0 | 限定通过 | 依赖 CZ-A01、CZ-A02。按问题、原因、改进步骤、证据引用、适用范围、版本、失效条件登记经验。与用户事实分开存储 | 未见任务只召回相关经验。旧版或冲突经验可追踪且不会静默生效。每条建议可回看原始验证结果 |
-| CZ-A04 | P1 | 仅离线 | 依赖 CZ-A01 至 CZ-A03、隔离回放和独立评测集。固定模型与起始配置，比较基线、仅复用经验、单轮改进，分别试验通用与领域候选 | 比较多组未参与生成的任务、轨迹、产物和回归结果。真实外部副作用只用模拟替身。保留失败样本，经人工审核再发布，可回滚 |
-| CZ-A05 | P1 | 仅离线 | 依赖 CZ-A01 的失败证据与 CZ-A04 的成本基线。复用[根执行预算](../../modules/gui-web/packages/web-console/src/root_execution_budget.rs)，按难度和失败类型决定是否增加尝试，限制深度、次数、时间、Token 与费用 | 对照固定预算统计成功率、总 Token、总耗时和成本，计入生成、编辑、验证与失败尝试。简单任务不额外递归，重试不重置根预算，取消立即停止新尝试 |
+| CZ-A01 | P0 | 接入轨迹 | 依赖阶段 1 的固定案例。从已落库的实际工具调用和 Computer Use 步骤中提取输入输出计数、前后证据、耗时、失败类型和目标判定。独立回放使用[评分器](../../modules/gui-web/packages/web-console/src/computer_use_eval_scorer.rs) | [动作夹具](../../modules/gui-web/packages/web-console/src/harness_trace/tests.rs)区分误点、页面过期、未验证。[受控回放](../../tests/integration/s0_controlled_replay.py)只有工具回执时保持未验证 |
+| CZ-A02 | P0 | 限定参数 | 依赖阶段 1 的固定配置。沿用[原子发布](../../modules/gui-web/packages/web-console/src/config_publication.rs)的原则，使用独立 SQLite 事务保存策略快照和回滚来源，不覆盖会话配置文件 | 注入加载失败、校验失败与重启，均可恢复基线。宿主独立控制权限、审批、取消和资源上限，候选无权修改 |
+| CZ-A03 | P0 | 人工查阅 | 依赖 CZ-A01、CZ-A02。按问题、原因、改进步骤、证据引用、适用范围、版本、失效条件登记经验。与用户事实分开存储 | 未见任务只召回相关经验。旧版或冲突经验可追踪且不会静默生效。每条建议可回看原始验证结果 |
+| CZ-A04 | P1 | 通用拒绝，分场景待审 | 依赖 CZ-A01 至 CZ-A03、隔离回放和独立评测集。固定模型与起始配置，比较基线、仅复用经验、单轮改进，分别试验通用与领域候选 | 比较多组未参与生成的任务、轨迹、产物和回归结果。真实外部副作用只用模拟替身。保留失败样本，经人工审核再发布，可回滚 |
+| CZ-A05 | P1 | 仅模拟通过 | 依赖 CZ-A01 的失败证据与 CZ-A04 的成本基线。复用[根执行预算](../../modules/gui-web/packages/web-console/src/root_execution_budget.rs)，按难度和失败类型决定是否增加尝试，限制深度、次数、时间、Token 与费用 | 对照固定预算统计成功率、总 Token、总耗时和成本，计入生成、编辑、验证与失败尝试。简单任务不额外递归，重试不重置根预算，取消立即停止新尝试 |
 
 CZ-A02 的研究范围包括系统提示、行为规则、记忆策略、工具指导、Skills、子 Agent、脚本和插件。每次试验记录实际变更的组件，独立从共同基线开始，禁止自动继承上一任务的全部修改。
 
 ### T02 · MemKernel
 
-| ID | 优先级 | 状态 | 依赖与拟补能力 | 验收重点 |
+| ID | 优先级 | 状态 | 依赖与评审范围 | 验收重点 |
 | --- | --- | --- | --- | --- |
-| CZ-M01 | P0 | 限定通过 | 依赖长会话基线。复用 [MemoryBeadView](../../modules/core-runtime/packages/core-runtime/src/memory.rs) 和[替代记录](../../modules/gui-web/packages/web-console/src/memory_index_store.rs)。区分用户规则、工具证据和助手推断，记录来源、对象、版本、冲突、撤销、生效时间、接收时间、作用域 | 旧消息重放不覆盖新规则。单次例外到期恢复长期规则，未来变更按时生效，撤销后不复活旧版本。按工程、栏目和单次或长期范围解析，关键字面值可溯源。工具输出不能提升权限。证据不足返回未知，用户期望与实际状态不符时报告差异 |
-| CZ-M02 | P1 | 仅离线 | 依赖 CZ-M01 和现有检索基线。以[上下文记忆选择](../../modules/gui-web/packages/web-console/src/main.rs)为对照，试验关键词、向量、实体混合召回及按需重排，按相关性、多样性和 Token 预算选择 | 覆盖事实更新、跨会话问答、项目规则和代码历史。低置信度允许不注入。比较召回率、错误记忆率、输入 Token、检索与端到端 P50/P95 |
-| CZ-M03 | P1 | 仅离线 | 依赖 CZ-M01、现有缓存验证和 CZ-M02 的统一评测集。保留长期原文与关键规则，试验定长工作缓存。比较单位字节信息价值、唯一性、新鲜度及来源可信度对淘汰的影响 | 对比 128 KB 和更大容量。占用有界，低频关键规则仍可用，淘汰记录可审计，重启可从持久层恢复。分别报告缓存、进程内存和模型资源 |
+| CZ-M01 | P0 | 显式登记 | 依赖长会话基线。复用 [MemoryBeadView](../../modules/core-runtime/packages/core-runtime/src/memory.rs) 和[替代记录](../../modules/gui-web/packages/web-console/src/memory_index_store.rs)。区分用户规则、工具证据和助手推断，记录来源、对象、版本、冲突、撤销、生效时间、接收时间、作用域 | 旧消息重放不覆盖新规则。单次例外到期恢复长期规则，未来变更按时生效，撤销后不复活旧版本。按工程、栏目和单次或长期范围解析，关键字面值可溯源。工具输出不能提升权限。证据不足返回未知，用户期望与实际状态不符时报告差异 |
+| CZ-M02 | P1 | 仅离线，扩大验证 | 依赖 CZ-M01 和现有检索基线。以[上下文记忆选择](../../modules/gui-web/packages/web-console/src/memory_selection.rs)为对照，试验关键词、向量、实体混合召回及按需重排，按相关性、多样性和 Token 预算选择 | 覆盖事实更新、跨会话问答、项目规则和代码历史。低置信度允许不注入。比较召回率、错误记忆率、输入 Token、检索与端到端 P50/P95 |
+| CZ-M03 | P1 | 压力不达标，暂缓 | 依赖 CZ-M01、现有缓存验证和 CZ-M02 的统一评测集。保留长期原文与关键规则，试验定长工作缓存。比较单位字节信息价值、唯一性、新鲜度及来源可信度对淘汰的影响 | 对比 128 KiB 和更大容量。占用有界，低频关键规则仍可用，淘汰记录可审计，重启可从持久层恢复。分别报告缓存、进程内存和模型资源 |
 
 ## 四、实验设计与采纳依据
 
@@ -160,5 +160,95 @@ CZ-A02 的研究范围包括系统提示、行为规则、记忆策略、工具�
 | CZ-A05 | 固定上限下，成功数不低于固定尝试对照，总 Token、计费和耗时不增加，至少一项降低。简单任务、未知投递、取消、证据不足和预算不足均不得触发额外尝试。分开记录模拟计价与实际费用 |
 
 通过离线门槛不代表已经验证真实模型、目标硬件、生产时延或实际账单。默认策略保持原状。
+
+## 五、八轮评审结果与复现
+
+2026-12-26 的评审以 `cde208a5` 为起点，包含前序 [#111](https://github.com/coolzhulike/coolzhuagent/pull/111) 的改动。每一轮独立运行相关测试，以下分组有交集。接口、版本号、请求样例见 [Web 接口说明](../../modules/gui-web/INTERFACE.md)。
+
+| 轮次 | 结论与交付范围 | 验证 |
+| --- | --- | --- |
+| 1 · CZ-A01 | [工具轨迹](../../modules/gui-web/packages/web-console/src/harness_trace.rs)区分投递、执行和目标验收。仅 Computer Use 的结构化证据足够时可判定通过。普通工具回执单独存在时保持未验证 | 90 项相关测试通过，见[新增用例](../../modules/gui-web/packages/web-console/src/harness_trace/tests.rs)。覆盖误点、过期观察、缺证、同号歧义、敏感输入和错误原文。另用真实 Web 回放普通工具 |
+| 2 · CZ-A02 | [工程策略](../../modules/gui-web/packages/web-console/src/harness_policy.rs)支持预览、按版本发布和追加式回滚。仅收紧记忆条数、记忆预算、历史预算。策略版本、运行目标、用户消息来源和收据同事务登记 | 47 项相关测试通过，见[新增用例](../../modules/gui-web/packages/web-console/src/harness_policy/tests.rs)。另测接纳中断回滚、重启后按版本恢复和旧轨迹不变 |
+| 3 · CZ-M01 | [记忆事实](../../modules/gui-web/packages/web-console/src/memory_facts.rs)只接受有宿主来源的逐字引用。按会话、栏目和提交解析用户规则。推断与观察分开保留，观察不能修改用户目标 | 137 项相关测试通过，见[新增用例](../../modules/gui-web/packages/web-console/src/memory_facts/tests.rs)。另测重启后单次规则只出现在绑定提交的模型请求里，下一次恢复长期规则，撤销后停止注入 |
+| 4 · CZ-A03 | [经验审阅](../../modules/gui-web/packages/web-console/src/harness_experience.rs)要求同一请求、同一策略下先失败、后独立通过。仅对同类失败展示人工建议，存在冲突时不返回建议，不自动执行 | 54 项相关测试通过，见[新增用例](../../modules/gui-web/packages/web-console/src/harness_experience/tests.rs)。覆盖来源变化、跨范围、过期、证据被改、策略回滚、候选过多和冲突 |
+| 5 · CZ-M02 | [混合检索与重排](../../modules/gui-web/packages/web-console/examples/memory_review/retrieval.rs)达到合成集扩大试验门槛。小规模重排质量相同，保留为下一轮对照 | 示例测试 8 项通过，独立验收集仍有一例漏召回 |
+| 6 · CZ-M03 | [定长工作缓存](../../modules/gui-web/packages/web-console/examples/memory_review/hot.rs)在压力下不满足质量要求，暂缓采用 | [示例累计 14 项](../../modules/gui-web/packages/web-console/examples/memory_review/tests.rs)通过，另用新进程重开临时库 |
+| 7 · CZ-A04 | [候选生成与隔离回放](../../modules/gui-web/packages/web-console/src/harness_experience/trials.rs)拒绝通用候选。分场景候选仅可提交人工审核 | 相关测试组 33 项通过。保留退化样本，验证撤销、配置变化、缺失验收组时拒绝候选 |
+| 8 · CZ-A05 | [预算对照](../../modules/gui-web/packages/web-console/src/harness_experience/trials/budget.rs)通过模拟成本门槛。保留为离线实验 | 相关测试组 33 项通过。覆盖取消、根截止时间、投递不明、预算不足及简单任务不加试 |
+
+前四轮的新增写接口均需显式调用。[运行轨迹](../../modules/gui-web/packages/web-console/src/workspace_panels.js)分别显示执行与验收结果，明确失败的调用可由人查阅经验。上下文预览显示策略版本与已选规则的来源，见[前端回归](../../modules/gui-web/packages/web-console/tests/chat-trace-locate-sync.test.cjs)。后四轮只在独立示例或测试中运行。没有安装第三方记忆引擎，没有改变主程序的重排、缓存、重试或发布策略。
+
+### 检索与缓存
+
+本机 Windows，Cargo 开发构建，关闭调试符号。先用非测试版 [会话缓存基线](../../modules/gui-web/packages/web-console/examples/session_cache_baseline.rs)检查已有缓存。5,000 行、100 次采样，冷读 P95 为 14.49 ms，热读为 0.74 ms，热读没有执行 SQL。重启后从 SQLite 恢复。
+
+[记忆评测](../../modules/gui-web/packages/web-console/examples/memory_review.rs)用隔离 SQLite 库、400 条合成记录、16 个开发问题和 12 个独立验收问题。每个问题重复 12 次，仅首次计质量，同时核对每次选择顺序。现有方案复用正式的[候选查询与预算](../../modules/gui-web/packages/web-console/src/memory_selection.rs)，对照向量由 `runtime::hash_embed` 生成，维数 128，只反映词面特征。混合检索结合关键词、向量和实体，重排少量候选，歧义时扩至 24 条。每次最多选 4 条，摘要预算 56 个估算 Token。
+
+验收集包含 10 个应召回项和 3 个应放弃的问题。错误项的分母只统计参与相关性评分的选中项，固定审批规则仅在查询需要时计入。平均输入计入问题和完整渲染文本。检索时间从候选加载完成开始，到上下文的时间含读取和渲染。两者均不含模型推理。
+
+| 方案 | 召回 | 错误项 | 正确放弃 | 平均估算输入 Token | 检索 P50 / P95（ms） | 到上下文 P50 / P95（ms） |
+| --- | --- | --- | --- | --- | --- | --- |
+| 无记忆 | 0/10 | 无选中项 | 3/3 | 6.33 | <0.01 / <0.01 | <0.01 / <0.01 |
+| 现有查询 | 7/10 | 15/22 | 0/3 | 110.83 | 15.53 / 24.50 | 19.41 / 28.97 |
+| 普通向量 | 8/10 | 28/36 | 0/3 | 139.92 | 2.21 / 2.99 | 9.30 / 11.43 |
+| 混合，最多 4 条 | 9/10 | 0/9 | 3/3 | 85.08 | 5.22 / 9.20 | 15.14 / 20.28 |
+| 混合，按需扩展 | 9/10 | 0/9 | 3/3 | 85.08 | 3.57 / 5.34 | 10.15 / 13.18 |
+| 混合，最多 24 条 | 9/10 | 0/9 | 3/3 | 85.08 | 4.12 / 6.61 | 11.58 / 15.89 |
+
+开发时修正了短词和文件名的部分匹配误报。独立问题中的“字型”仍未召回“字体”，保留为失败样本。首次准备耗时 39.66 ms，其中写入摘要 15.09 ms，向量 15.88 ms，分组 8.17 ms。计时受其他本机任务影响，不能据此判定 4 条或 24 条在其他设备上更快。
+
+固定最多 4 条重排后测量工作缓存。容量只限制编码后的缓存，不限制 SQLite、审计记录、临时解码和整个进程。两档缓存的控制结构另占 80 字节。峰值取 Windows 示例父进程工作集，排除编译器和重启校验子进程。
+
+| 容量 | 普通集保留 / 合格 | 编码字节 | 淘汰审计数 | 召回 | 增加 240 条近期可信记录后的召回 | 工作集峰值（字节） |
+| --- | --- | --- | --- | --- | --- | --- |
+| 128 KiB | 184/389 | 130,847 | 205 | 9/10 | 0/10 | 9,871,360 |
+| 512 KiB | 389/389 | 277,640 | 0 | 9/10 | 9/10 | 10,104,832 |
+
+128 KiB 下先进先出仅召回 0/10。移除唯一性权重后召回 5/10，单独移除新鲜度、可信度或单位字节价值均为 9/10。压力下小缓存仅命中固定规则时回源，恢复到 9/10，但 144 次均须读取持久层，到上下文 P95 从 6.42 ms 增至 30.17 ms，同条件全量读取为 21.74 ms。部分命中仍可能漏项。长期数据未因淘汰删除，提交后失效和重启重建均已验证。暂不启用此缓存，未测真实嵌入模型与主模型并行时的显存和内存。
+
+### 候选改进与预算
+
+固定 [`local-label-selector-v1`](../../modules/gui-web/packages/web-console/src/harness_experience/trials/simulator.rs) 作为本地选择器。每个候选从相同起点运行，核对控件、前后状态、目标评分和邻近字段是否被误改。8 个开发任务共试验 48 次候选规则，验收另用两组各 6 个任务，每个配置每题执行一次。
+
+| 未见场景 | 原始配置 | 仅复用经验 | 通用候选 | 分场景候选 |
+| --- | --- | --- | --- | --- |
+| 浏览器 | 2/6 | 3/6 | 3/6 | 5/6 |
+| 桌面 | 2/6 | 3/6 | 3/6 | 5/6 |
+
+通用规则只看按钮类型，使原本能完成的 25、35 号任务失败，拒绝该版本。按同面板或活动窗口筛选的候选没有回归，26、36 号仍有歧义。评审结果只保留提案，不自动发布。模拟器不访问真实页面或桌面。
+
+成本试验另取 10 个任务，逐题限制最多 3 次、深度 2、2,000 估算 Token、8,000 模拟计费单位和 3 秒模拟时间，同时受宿主 30 秒根截止时间与取消控制。两组均计入相同的 56 次开发执行及生成、编辑、验证开销。输入按序列化内容估算，分阶段假定固定输出长度，完整计价见[预算代码](../../modules/gui-web/packages/web-console/src/harness_experience/trials/budget.rs)。
+
+| 方案 | 成功数 | 验收尝试 | 总估算 Token | 模拟计费单位 | 模拟总时间（ms） |
+| --- | --- | --- | --- | --- | --- |
+| 固定尝试 | 8/10 | 24 | 11,715 | 31,542 | 9,780 |
+| 按证据尝试 | 8/10 | 16 | 10,879 | 29,294 | 9,084 |
+
+两组均未解决 44、49 号任务。自适应策略在没有新动作时停止。两次本机复测的验收循环实际耗时分别为固定 1.54 / 1.61 ms、自适应 0.94 / 2.00 ms，速度排序发生过反转。第二次两组共用的开发耗时为 143.77 ms。只通过模拟账本门槛，未证明实际加速或账单节省。受控回放只验证执行路径，不证明对真实任务有相同收益。
+
+### 联合回归
+
+- 以 `1e90f53a` 的程序行为为准。103 项相关 Rust 测试和 78 项前端测试通过。4 个新增前端用例在接入前失败，接入后通过，覆盖旧记录、查阅动作、迟到结果和规则来源。数据库忽略写入的两个故障用例先复现误报成功，再验证拒绝撤销和保留原版本。
+- 编译后的 Web 服务通过 6 个正向和 3 个拒绝场景。跨轮场景的前 3 次回环模型请求沿用原基线，另加两次纯文本请求。重启后模型收到的规则版本依次为单次 v4 和长期 v1，撤销后来源引用清空。重复发送没有产生额外模型请求。
+- 在旧测试库副本上从 v36 升到 v40，再次启动后逐字段核对 2 条收据、2 次运行、1 次调用、6 条消息和 12 条事件。原有字段一致，旧调用的新增统计为空，SQLite 完整性和外键检查通过。只使用受控回放数据。
+- 独立执行切房计时。两种持久化方式各 100 次，完整写入和仅写选择的持锁 P95 分别为 17.58 ms、10.07 ms。真实 HTTP 切房预热 10 次，采样 100 次，P50 / P95 为 3.64 / 23.92 ms，额外模型请求为 0。该次测量用于检查原有路径，未做性能归因。
+
+### 复现本轮结果
+
+在仓库根目录执行以下 PowerShell 命令。示例使用合成数据，计时结果随机器与系统负载变化。测试输出中的 `A04_JSON` 与 `A05_JSON` 可核对逐题判定、失败和阶段账本。下方沿用默认构建目录，设置过 `CARGO_TARGET_DIR` 时请相应调整可执行文件路径。
+
+```powershell
+$env:CARGO_PROFILE_DEV_DEBUG = "0"
+$env:CARGO_PROFILE_TEST_DEBUG = "0"
+cargo build --offline --locked -p coolzhu-web-console
+cargo test --offline --locked -p coolzhu-web-console -- --test-threads=1
+cargo test --offline --locked -p coolzhu-web-console --bin coolzhu-web-console -- --test-threads=1 --nocapture harness_experience::trials
+cargo run --offline --locked -p coolzhu-web-console --example session_cache_baseline
+cargo test --offline --locked -p coolzhu-web-console --example memory_review
+cargo run --offline --locked -p coolzhu-web-console --example memory_review
+$run = [guid]::NewGuid().ToString("N")
+./tests/integration/measure_memory_review.ps1 -Binary target/debug/examples/memory_review.exe -OutputDirectory "tmp/cache-$run"
+python -X utf8 tests/integration/s0_controlled_replay.py --web-binary target/debug/coolzhu-web-console.exe --output-dir "tmp/replay-$run" --all
+```
 
 **资料出处**　沿用用户清单 T01 的 [Harness² 项目](https://github.com/google-research/harness2) 与[论文](https://arxiv.org/html/2610.14224)，以及 T02 的 [MemKernel](https://github.com/flufy3d/MemKernel)、[v1.2.1 版本材料](https://github.com/flufy3d/MemKernel/releases/tag/v1.2.1) 和 [LongMemEval](https://arxiv.org/html/2410.10813)。外部结果只用于提出假设。本次未引入外部模型、自动策略发布或热记忆替换。
