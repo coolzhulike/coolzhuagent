@@ -34,6 +34,13 @@ jobs:
         run: cargo run --locked -p coolzhu-web-console --example session_cache_baseline
       - name: Test isolated memory retrieval and budget controls
         run: cargo test --locked -p coolzhu-web-console --example memory_review
+      - name: Verify bounded memory recovery in a fresh process
+        shell: pwsh
+        run: |
+          foreach ($size in 128,512) {
+            cargo run --locked -p coolzhu-web-console --example memory_review -- --cache $size | Out-Null
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Replay six S0 cases and three fixture rejections
         shell: pwsh
         run: |

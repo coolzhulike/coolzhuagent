@@ -1,6 +1,8 @@
 //! CZ-M02。仅使用临时数据库、合成数据和本地词袋向量。输出每组的可复查结果。
 #[path = "memory_review/fixture.rs"]
 mod fixture;
+#[path = "memory_review/hot.rs"]
+mod hot;
 #[path = "../src/memory_selection.rs"]
 mod memory_selection;
 #[path = "memory_review/retrieval.rs"]
@@ -41,8 +43,19 @@ fn score(
     method: Method,
     repeats: usize,
     cases: &[fixture::Case],
-    mut load: impl FnMut() -> rusqlite::Result<Vec<Record>>,
+    load: impl FnMut() -> rusqlite::Result<Vec<Record>>,
 ) -> rusqlite::Result<Value> {
+    score_with_fallback(method, repeats, cases, load, None)
+}
+
+fn score_with_fallback(
+    method: Method,
+    repeats: usize,
+    cases: &[fixture::Case],
+    mut load: impl FnMut() -> rusqlite::Result<Vec<Record>>,
+    fallback: Option<&Connection>,
+) -> rusqlite::Result<Value> {
+    let mut cold_reads = 0;
     let mut evidence: Vec<Value> = Vec::new();
     let (mut retrieval, mut total) = (Vec::new(), Vec::new());
     let (mut found, mut expected, mut wrong, mut returned, mut empty_correct) = (0, 0, 0, 0, 0);
@@ -52,7 +65,20 @@ fn score(
             let start = Instant::now();
             let docs = load()?;
             let begin = Instant::now();
-            let result = retrieval::select(&docs, case.query, method);
+            let first = retrieval::select(&docs, case.query, method);
+            // 只根据检索结果决定回源，不读取评分标签。全量重算，不能把不同版本的冷热结果拼接。
+            let disk;
+            let result = if let Some(db) =
+                fallback.filter(|_| first.selection.selected.iter().all(|d| d.pinned()))
+            {
+                cold_reads += 1;
+                disk = fixture::read(db, true)?;
+                let mut recovered = retrieval::select(&disk, case.query, method);
+                recovered.reranked += first.reranked;
+                recovered
+            } else {
+                first
+            };
             retrieval.push(begin.elapsed().as_micros());
             let selection = result.selection;
             let ids = selection
@@ -97,7 +123,7 @@ fn score(
         }
     }
     Ok(
-        json!({"method":method,"samples":total.len(),"hits":found,"expected":expected,
+        json!({"method":method,"cold_reads":cold_reads,"samples":total.len(),"hits":found,"expected":expected,
         "wrong":wrong,"scored_selections":returned,"abstained_correctly":empty_correct,
         "mean_estimated_input":tokens as f64/cases.len() as f64,"reranked":reranked,
         "retrieval":latency(retrieval),"to_prompt":latency(total),"cases":evidence}),
@@ -105,14 +131,34 @@ fn score(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args_os().skip(1);
+    let capacity =
+        |value: Option<std::ffi::OsString>| match value.as_deref().and_then(|s| s.to_str()) {
+            Some("128") => Ok(128 * 1024),
+            Some("512") => Ok(512 * 1024),
+            _ => Err("缓存容量应为 128 或 512 KiB"),
+        };
+    let cache = match args.next().as_deref().and_then(|s| s.to_str()) {
+        Some("--cache") => Some(capacity(args.next())?),
+        Some("--verify-restart") => {
+            let path = args.next().ok_or("缺少回放库")?;
+            return hot::verify_reopen(std::path::Path::new(&path), capacity(args.next())?);
+        }
+        Some(_) => return Err("请使用 --cache 128 或 --cache 512".into()),
+        None => None,
+    };
     let root = tempfile::tempdir()?;
-    let mut db = Connection::open(root.path().join("memory.sqlite3"))?;
+    let path = root.path().join("memory.sqlite3");
+    let mut db = Connection::open(&path)?;
     let setup = fixture::prepare(&mut db)?;
     println!(
         "{}",
         json!({"setup":setup,"embedding":"runtime::hash_embed","dim":retrieval::DIM,
         "max_beads":retrieval::LIMIT,"budget":retrieval::BUDGET,"repeats":RUNS})
     );
+    if let Some(bytes) = cache {
+        return hot::run(&db, &path, bytes);
+    }
     for method in [
         Method::None,
         Method::Existing,

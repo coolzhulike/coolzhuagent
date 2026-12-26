@@ -490,12 +490,19 @@ pub fn prepare(db: &mut Connection) -> rusqlite::Result<Value> {
 pub fn read(db: &Connection, vectors: bool) -> rusqlite::Result<Vec<Record>> {
     let mut stmt = db.prepare_cached(
         "SELECT body,CASE WHEN ?1 THEN vector ELSE NULL END
-        FROM document WHERE vector IS NOT NULL ORDER BY rowid",
+        FROM document ORDER BY rowid",
     )?;
     let rows = stmt.query_map([vectors], |r| {
-        let mut doc: Record = serde_json::from_str(&r.get::<_, String>(0)?).unwrap();
-        if vectors {
-            doc.vector = runtime::decode_vector(&r.get::<_, Vec<u8>>(1)?)
+        let mut doc: Record = serde_json::from_str(&r.get::<_, String>(0)?).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+        if vectors && doc.eligible() {
+            doc.vector = r
+                .get::<_, Option<Vec<u8>>>(1)?
+                .filter(|b| b.len() == retrieval::DIM * 4)
+                .map(|b| runtime::decode_vector(&b))
+                .filter(|v| v.iter().all(|x| x.is_finite()))
+                .unwrap_or_else(|| retrieval::embed(&doc.text));
         }
         Ok(doc)
     })?;
