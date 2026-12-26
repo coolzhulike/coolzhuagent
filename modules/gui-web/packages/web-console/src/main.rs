@@ -47,6 +47,8 @@ mod session_db;
 mod session_snapshots;
 mod session_write;
 mod memory_index_store;
+mod memory_selection;
+use memory_selection::estimate_bead_tokens;
 use memory_index_store::{load_memory_vectors, load_superseded_bead_ids, save_memory_vectors};
 use session_write::SessionWrite;
 mod static_resource_contract;
@@ -30544,15 +30546,7 @@ fn select_context_memory_beads(
         .filter_map(chat_tool_history::project_memory).collect::<Vec<_>>();
     let semantic_ids = current_semantic_ids();
     let (candidates, strategy) = if semantic_ids.is_empty() {
-        let query_hits = runtime::query_memory_beads(&memory_beads, &query);
-        if query_hits.is_empty() {
-            (
-                select_prompt_memory_beads(&memory_beads, options.max_memory_beads),
-                "prompt_fallback",
-            )
-        } else {
-            (query_hits, "keyword")
-        }
+        memory_selection::query_or_fallback(&memory_beads, &query)
     } else {
         let beads = semantic_ids
             .iter()
@@ -30602,21 +30596,15 @@ fn select_context_memory_beads(
             .sort_by(|a, b| tracked_recall_score(b, now).total_cmp(&tracked_recall_score(a, now)));
     }
 
-    let mut selected = Vec::new();
-    let mut used_tokens = 0_u32;
-    let mut budget_skipped_ids = Vec::new();
     // 用户期望先占有限预算，工具证据和推断不自动提升为规则。
-    for bead in rules.active.into_iter().chain(candidates) {
-        let tokens = bead
-            .token_count
-            .unwrap_or_else(|| estimate_bead_tokens(&bead.summary));
-        if selected.len() >= options.max_memory_beads || used_tokens.saturating_add(tokens) > options.memory_token_budget {
-            budget_skipped_ids.push(bead.id.clone());
-            continue;
-        }
-        used_tokens = used_tokens.saturating_add(tokens);
-        selected.push(bead);
-    }
+    let memory_selection::Selection { selected, used_tokens, budget_skipped_ids } =
+        memory_selection::fit(
+            rules.active.into_iter().chain(candidates),
+            options.max_memory_beads,
+            options.memory_token_budget,
+            |bead| bead.token_count.unwrap_or_else(|| estimate_bead_tokens(&bead.summary)),
+            |bead| &bead.id,
+        );
 
     if selected.is_empty() {
         recall_span.record("outcome", "incomplete");
@@ -32915,33 +32903,6 @@ fn persist_auto_memory_beads_at_path(expected_path: Option<&Path>, messages: &[C
             ("messages", messages.len().to_string()),
         ],
     );
-}
-
-/// REQ-WEB-CTX-001：Bead 文本 token 数估算。
-///
-/// 默认采用字符 × 系数的粗估（中文 "0.55 tok/char、英""0.25 tok/char。
-/// 混合 "0.40 tok/char）。`ContextBuilder` 用此字段做预算分配，精度不敏感；
-/// Phase C 可替换为 provider-specific tokenizer。
-fn estimate_bead_tokens(text: &str) -> u32 {
-    if text.is_empty() {
-        return 0;
-    }
-    let mut cjk = 0usize;
-    let mut ascii = 0usize;
-    for ch in text.chars() {
-        if ch.is_ascii() {
-            ascii += 1;
-        } else if ('\u{4E00}'..='\u{9FFF}').contains(&ch)
-            || ('\u{3040}'..='\u{30FF}').contains(&ch)
-            || ('\u{AC00}'..='\u{D7A3}').contains(&ch)
-        {
-            cjk += 1;
-        } else {
-            ascii += 1;
-        }
-    }
-    let estimate = ((cjk as f32) * 0.55 + (ascii as f32) * 0.25).ceil() as u32;
-    estimate.max(1)
 }
 
 fn persist_reference_forward_memory(
