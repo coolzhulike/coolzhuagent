@@ -289,9 +289,7 @@ pub(super) async fn trace(AxumPath(room_id): AxumPath<String>, Query(query): Que
             let run_id = run["run_id"].as_str().unwrap_or_default().to_string();
             let source:Option<String>=connection.query_row(&format!("SELECT m.id FROM runtime_run_events e JOIN json_each(e.payload_json,'$.message_ids') refs JOIN chat_room_messages m ON m.id=refs.value AND m.room_id=?2 WHERE e.run_id=?1 AND e.event_type='chat.source_messages' AND {VISIBLE_SQL} ORDER BY m.created_at,m.id LIMIT 1"),params![run_id,room_id],|row| row.get(0)).optional().map_err(sqlite_api_error)?;
             run["source_message_id"]=json!(source);
-            let mut tools_statement = connection.prepare("SELECT tool_call_id,tool_name,status,created_at_unix_ms,updated_at_unix_ms FROM tool_calls WHERE run_id=?1 ORDER BY created_at_unix_ms,tool_call_id").map_err(sqlite_api_error)?;
-            let calls = tools_statement.query_map(params![run_id], |row| Ok(json!({"call_id":row.get::<_,String>(0)?,"tool_name":row.get::<_,String>(1)?,"status":row.get::<_,String>(2)?,"started_at":row.get::<_,i64>(3)?,"updated_at":row.get::<_,i64>(4)?}))).map_err(sqlite_api_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(sqlite_api_error)?;
-            run["calls"] = json!(calls);
+            run["calls"] = JsonValue::Array(crate::harness_trace::calls(&connection,&run_id).map_err(sqlite_api_error)?);
             let usage = request_usage::requests_for_run(&connection,&workspace,&room_id,&run_id,run["turn_id"].as_str()).map_err(sqlite_api_error)?;
             run["requests"] = json!(usage);
         }

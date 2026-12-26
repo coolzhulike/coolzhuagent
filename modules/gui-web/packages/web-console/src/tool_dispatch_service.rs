@@ -118,6 +118,8 @@ impl ToolDispatchService {
         }
         }
     };
+    settlement.output_bytes = outcome.as_ref().ok()
+        .and_then(|response| response.tool_result_text.as_ref()).map(String::len);
     // post-hook 仅目标派发产生回执后运行；pre 拒绝/门禁拒绝/取消均无回执，不触发。
     if let Ok(result) = &outcome {
         let post = run_dispatch_hook(hooks, name, &hook_input,

@@ -637,6 +637,14 @@ def run_case(case_id, restart_web):
         result = request("/api/chat/send", "POST", payload, timeout=90)
         raw = json.dumps(result, ensure_ascii=False)
     facts = extract_facts(case_id, room_id, result, raw)
+    # 工具确实返回正文，但受控文本用例没有独立的任务验收证据。
+    for call in facts["calls"]:
+        audit = call.get("verification", {})
+        if (audit.get("verdict") != "unverified" or audit.get("expected") != "independent_check"
+                or audit.get("output_bytes", 0) <= 0 or audit.get("elapsed_ms", -1) < 0
+                or audit.get("input_fields") != len(item["arguments"])
+                or audit.get("steps") != []):
+            raise RuntimeError(f"{case_id}: 工具回执没有可信的脱敏核验轨迹")
     facts["model_request_count"] = len(REQUESTS) - start
     facts["sse_event_types"] = result.get("sse_event_types", [])
     facts["sse_started"] = result.get("sse_started", [])

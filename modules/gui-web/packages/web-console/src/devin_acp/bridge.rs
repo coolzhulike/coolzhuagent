@@ -697,6 +697,8 @@ async fn dispatch(policy:Arc<FrozenPolicy>,calls:Arc<tokio::sync::Mutex<()>>,
         } else {
             "failed"
         };
+        let response = serde_json::to_string(&outcome);
+        settlement.output_bytes = response.as_ref().ok().map(String::len);
         if settlement.finish(status).is_err() {
             let _ = policy
                 .journal
@@ -704,7 +706,7 @@ async fn dispatch(policy:Arc<FrozenPolicy>,calls:Arc<tokio::sync::Mutex<()>>,
             return Err("工具已结束等待但落盘未确认，禁止重试。".into());
         }
         let is_error = outcome.status != ToolOutcomeStatus::Ok;
-        let text = serde_json::to_string(&outcome).map_err(|_| "工具结果编码失败。")?;
+        let text = response.map_err(|_| "工具结果编码失败。")?;
         let text = policy.present_result(text, name);
         Ok(json!({"content":[{"type":"text","text":text}],"isError":is_error}))
     }
