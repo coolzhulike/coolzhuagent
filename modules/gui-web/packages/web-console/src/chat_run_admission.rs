@@ -53,7 +53,9 @@ pub(crate) fn accept(result: &PreparedChatDispatch, entry: &'static str) -> ApiR
     }
     let mut parent = crate::frozen_parent_context_at(entry, &workspace_id, Some(&result.chat_room_id),
         result.conversation_session_id.as_deref(), Some(&turn_id), Some(&run_id));
+    let harness = Arc::new(crate::harness_policy::capture(&db_path, &workspace_id));
     if let Some(parent) = parent.as_mut() {
+        parent.harness_policy = Some(Arc::clone(&harness));
         parent.root_budget = Some(root_budget.clone());
         parent.runtime_db_path = Some(db_path.clone());
         parent.computer_use_turn_scope = result.computer_use_turn_scope.clone();
@@ -86,7 +88,8 @@ pub(crate) fn accept(result: &PreparedChatDispatch, entry: &'static str) -> ApiR
             &workspace_id, &result.targets, &result.chat_room_id, &db_path);
     }
     // 接纳事件同一事务落盘，不再各付一次连接打开+schema 探针+commit。
-    let mut events: Vec<(&str, serde_json::Value)> = Vec::with_capacity(2);
+    let mut events: Vec<(&str, serde_json::Value)> = Vec::with_capacity(3);
+    events.push(("chat.harness_policy", serde_json::json!(harness.stamp)));
     if let Some(event) = crate::chat_insights::source_messages_event(&result.messages) {
         events.push(event);
     }

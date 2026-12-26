@@ -481,6 +481,33 @@ def verify_submission(initial, first_events):
     return {"same_receipt": True, "replayed_model_calls": len(REQUESTS) - before}
 
 
+def verify_policy_after_restart(target, room_id, first, restart_web):
+    # 夹具两轮结束后再变更策略，避免用修改后的策略跑原基线。
+    route = "/api/harness/policy"
+    original = request(route)
+    proposal = {"workspace_id": original["workspace_id"], "expected_revision": original["revision"],
+                "change": {"replace": {"recall": {"token_cap": 137}}}}
+    preview = request(route + "/preview", "POST", proposal)
+    if (preview["published"] or len(preview["changes"]) != 1 or request(route) != original
+            or first["harness_policy"]["digest"] != original["digest"]):
+        raise RuntimeError("策略预览改写了基线或首轮缺少策略来源")
+    published = request(route, "POST", proposal)["active"]
+    restart_web()
+    inspect = request(f"/api/sessions/{target}/context-preview?room_id={room_id}&prompt=policy")
+    if (request(route) != published or inspect["memory_selection"]["token_budget"] != 137
+            or inspect["runtime_snapshot"]["harness_policy"]["digest"] != preview["candidate_digest"]):
+        raise RuntimeError("重启后上下文未使用已发布的策略版本")
+    current = request(route, "POST", {"workspace_id": original["workspace_id"],
+                      "expected_revision": published["revision"],
+                      "change": {"rollback": original["revision"]}})["active"]
+    trace = request(f"/api/chat/rooms/{room_id}/trace")["runs"]
+    previous = next(run for run in trace if run["run_id"] == first["run_id"])
+    if (current["digest"] != original["digest"] or current["revision"] != published["revision"] + 1
+            or previous["harness_policy"] != first["harness_policy"]):
+        raise RuntimeError("策略回滚未恢复基线或改写了历史版本")
+    return {"initial": original["revision"], "published": published["revision"], "restored": current["revision"]}
+
+
 def run_cross_turn(case_id, restart_web):
     item = RECORDINGS[case_id]
     CURRENT.update({"case": case_id, "step": 0})
@@ -527,7 +554,7 @@ def run_cross_turn(case_id, restart_web):
             or not facts["raw_tool_result_stored"] or facts["raw_tool_result_in_next_request"]):
         raise RuntimeError("跨轮原始工具审计投影不符合实际请求/存储契约")
     # 保留原跨轮断言，再使进程内的短时指纹、取消表和缓存一起失效。
-    restart_web()
+    facts["policy_versions"] = verify_policy_after_restart(target, room_id, first_run, restart_web)
     facts["submission_after_restart"] = verify_submission(initial, first_events)
     return facts
 

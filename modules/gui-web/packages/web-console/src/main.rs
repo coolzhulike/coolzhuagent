@@ -40,6 +40,7 @@ mod computer_use_activity;
 mod computer_use_turn_scope;
 mod chat_insights;
 mod harness_trace;
+mod harness_policy;
 mod session_db;
 mod session_snapshots;
 mod session_write;
@@ -648,6 +649,7 @@ struct FrozenParentContext {
     root_budget: Option<root_execution_budget::RootExecutionBudget>,
     goal_phase: Option<goal_execution_parent::FrozenGoalPhaseParent>,
     runtime_db_path: Option<PathBuf>,
+    harness_policy: Option<Arc<harness_policy::Snapshot>>,
     /// 本轮用户原文冻结的 CU 限制；历史内容和模型参数不能扩大边界。
     computer_use_turn_scope: computer_use_turn_scope::ComputerUseTurnScope,
     /// 用户选择原生浏览器时，在接纳模型请求之前冻结真实宿主与面板；登记失败也不得回退。
@@ -696,6 +698,7 @@ impl FrozenParentContext {
             root_budget: root_execution_budget::current(),
             goal_phase: None,
             runtime_db_path: None,
+            harness_policy: None,
             computer_use_turn_scope: computer_use_turn_scope::ComputerUseTurnScope::default(),
             native_browser_binding: None,
             mcp_bindings,
@@ -2076,6 +2079,8 @@ fn app() -> Router {
         .route("/api/pet/drop-files", post(api_pet_drop_files))
         .route("/api/pet/drop-upload", post(api_pet_drop_upload))
         .route("/api/harness/metrics", get(api_harness_metrics))
+        .route("/api/harness/policy", get(harness_policy::get).post(harness_policy::publish))
+        .route("/api/harness/policy/preview", post(harness_policy::preview))
         .route(
             "/api/pet/pending-attachments",
             get(api_pet_pending_attachments),
@@ -29211,7 +29216,7 @@ async fn call_agent_model_with_tool_loop(
     let model_turn_scope = current_turn_trace().unwrap_or_else(|| diagnostics::TraceIdType::generate().to_hex());
     let image_input = multimodal_input::prepare(agent, prompt, image_urls, chat_room_id,
         Some(&model_turn_scope), parent.and_then(|context| context.parent_run_id.as_deref())).await?;
-    let mut assembly = build_context_assembly_with_roster(
+    let mut assembly = build_context_with_parent(
         agent,
         context_history,
         &image_input.prompt,
@@ -29222,6 +29227,7 @@ async fn call_agent_model_with_tool_loop(
             chat_room_id,
         ),
         collaboration_roster,
+        parent,
     );
     if let Some(child) = child_scope.as_ref() {
         assembly.system_prompt.push_str(&format!(
@@ -29982,6 +29988,22 @@ fn build_context_assembly_with_roster(
     options: ContextBuildOptions,
     collaboration_roster: Option<&ChatRosterResponse>,
 ) -> ContextAssembly {
+    build_context_with_parent(agent, room_history, current_user_text, image_urls, options, collaboration_roster, None)
+}
+
+fn build_context_with_parent(
+    agent: &AgentSessionDto,
+    room_history: &[PersistedChatMessage],
+    current_user_text: &str,
+    image_urls: &[String],
+    mut options: ContextBuildOptions,
+    collaboration_roster: Option<&ChatRosterResponse>,
+    parent: Option<&FrozenParentContext>,
+) -> ContextAssembly {
+    let workspace_id = workspace_identity(&active_workspace_path());
+    let harness = parent.and_then(|p| p.harness_policy.clone())
+        .unwrap_or_else(|| Arc::new(harness_policy::capture(&default_session_sqlite_path(), &workspace_id)));
+    harness.apply(&mut options);
     let mut ctx_span = diagnostics::start_span("session.context_build", "session");
     diagnostics::info(
         "session",
@@ -30257,7 +30279,6 @@ fn build_context_assembly_with_roster(
         .collect::<Vec<_>>();
     memory_selection.selected_ids = memory_bead_ids.clone();
     memory_selection.used_tokens = memory_tokens;
-    let workspace_id = workspace_identity(&active_workspace_path());
     let chat_room_id = options.chat_room_id.clone();
     let permission_profile = context_permission_profile(chat_room_id.as_deref());
     let tool_catalog_revision = context_tool_catalog_revision();
@@ -30281,7 +30302,9 @@ fn build_context_assembly_with_roster(
         &tool_catalog_revision,
         &fold_block_seqs,
     );
+    let context_snapshot_id = harness.bind(context_snapshot_id);
     let runtime_snapshot = ContextRuntimeSnapshot {
+        harness_policy: harness.stamp.clone(),
         snapshot_id: context_snapshot_id.clone(),
         workspace_id,
         chat_room_id,
@@ -30567,7 +30590,7 @@ fn select_context_memory_beads(
         let tokens = bead
             .token_count
             .unwrap_or_else(|| estimate_bead_tokens(&bead.summary));
-        if used_tokens.saturating_add(tokens) > options.memory_token_budget {
+        if selected.len() >= options.max_memory_beads || used_tokens.saturating_add(tokens) > options.memory_token_budget {
             budget_skipped_ids.push(bead.id.clone());
             continue;
         }
@@ -33184,6 +33207,7 @@ struct ContextTokenBudget {
 
 #[derive(Debug, Clone, Serialize)]
 struct ContextRuntimeSnapshot {
+    harness_policy: harness_policy::Stamp,
     /// 本轮上下文与运行时作用域的联合身份；作用域变化会生成新值。
     snapshot_id: String,
     workspace_id: String,
@@ -33544,8 +33568,8 @@ async fn stream_agent_model(
     if agent_session_backend::AgentSessionBackend::for_provider(&agent.provider)==agent_session_backend::AgentSessionBackend::DevinAcp {
         devin_acp::chat::validate_input_scope(agent, parent)?;
         let image_input = multimodal_input::prepare(agent, prompt, image_urls, chat_room_id, Some(turn_id), run_id).await?;
-        let mut assembly=build_context_assembly_with_roster(agent,context_history,&image_input.prompt,&image_input.image_urls,
-            context_build_options_for_agent_with_floor_and_room(agent,session_context_reset_floor(&agent.id),chat_room_id),collaboration_roster);
+        let mut assembly=build_context_with_parent(agent,context_history,&image_input.prompt,&image_input.image_urls,
+            context_build_options_for_agent_with_floor_and_room(agent,session_context_reset_floor(&agent.id),chat_room_id),collaboration_roster,parent);
         image_input.verify_assembly(&assembly)?;
         assembly.turn_id=Some(turn_id.into());
         let stream=devin_acp::chat::start(agent,&assembly,parent).await?;
@@ -33553,14 +33577,14 @@ async fn stream_agent_model(
     }
     if agent_session_backend::AgentSessionBackend::for_provider(&agent.provider)==agent_session_backend::AgentSessionBackend::OpenaiSubscription {
         if !image_urls.is_empty() {return Err(api::ApiError::UnsupportedCapability{capability:"OpenAI 订阅适配器当前仅开放文本，尚未发送本轮图片。".into()});}
-        let mut assembly=build_context_assembly_with_roster(agent,context_history,prompt,&[],context_build_options_for_agent_with_floor_and_room(agent,session_context_reset_floor(&agent.id),chat_room_id),collaboration_roster);
+        let mut assembly=build_context_with_parent(agent,context_history,prompt,&[],context_build_options_for_agent_with_floor_and_room(agent,session_context_reset_floor(&agent.id),chat_room_id),collaboration_roster,parent);
         assembly.turn_id=Some(turn_id.into());
         let stream=openai_subscription::start(agent,&assembly,parent).await?;
         return Ok((stream,assembly,None));
     }
     agent_session_backend::AgentSessionBackend::for_provider(&agent.provider).require_http()?;
     let image_input = multimodal_input::prepare(agent, prompt, image_urls, chat_room_id, Some(turn_id), run_id).await?;
-    let mut assembly = build_context_assembly_with_roster(
+    let mut assembly = build_context_with_parent(
         agent,
         context_history,
         &image_input.prompt,
@@ -33571,6 +33595,7 @@ async fn stream_agent_model(
             chat_room_id,
         ),
         collaboration_roster,
+        parent,
     );
     image_input.verify_assembly(&assembly)?;
     // 流式入口不经过 agent_chat_response 的 TURN_TRACE scope，显式回填真实回合 ID。
@@ -43790,6 +43815,7 @@ fn initialize_session_schema(connection: &Connection) -> rusqlite::Result<()> {
             "INSERT INTO chat_submissions(scope,client_message_id,content_digest,run_id,turn_id) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(scope,client_message_id) DO NOTHING",
             "SELECT record_seq,record_subject FROM fact_log_records LIMIT 0",
             "SELECT provider_tool_call_id,source_request_key,input_fields,output_bytes FROM tool_calls LIMIT 0",
+            "SELECT workspace_id,revision,body,digest,restored_from,created_at FROM harness_policies LIMIT 0",
             "SELECT id,workspace_id,spec_json,state,run_id FROM execution_index LIMIT 0",
             "SELECT room_id,session_id,todos_json,source,revision FROM chat_room_todos LIMIT 0",
             "SELECT scope_id,session_id,seq,summary FROM context_fold_blocks LIMIT 0",
@@ -43932,6 +43958,7 @@ fn apply_session_schema_steps(connection: &Connection) -> rusqlite::Result<()> {
     fusion::store::apply_session_migration_v35(connection)?;
     chat_submissions::migrate(connection)?;
     harness_trace::migrate(connection)?;
+    harness_policy::migrate(connection)?;
     Ok(())
 }
 
@@ -44203,7 +44230,7 @@ fn apply_session_migration_v20(connection: &Connection) -> rusqlite::Result<()> 
 /// 断言"阶梯已完整应用"的测试请引用本常量，不要硬编码数字。
 /// **注意**：各步的推进守卫必须写"本步自己的版本号"（`current < 21` / `current < 22` …），
 /// 不得写成 `current < SESSION_SCHEMA_VERSION`——后者会让已迁移的库被前面的步骤**回写**成旧版本号。
-pub(crate) const SESSION_SCHEMA_VERSION: i64 = 37;
+pub(crate) const SESSION_SCHEMA_VERSION: i64 = 38;
 
 /// 事实日志表（第二轮裁决第 2 项）：由迁移阶梯统一创建，**禁止**在请求里自行 CREATE/ALTER。
 ///
@@ -92439,6 +92466,7 @@ attach: last_assistant
             },
             compaction_item: None,
             runtime_snapshot: super::ContextRuntimeSnapshot {
+                harness_policy: Default::default(),
                 snapshot_id: "ctx-test".to_string(),
                 workspace_id: "ws-test".to_string(),
                 chat_room_id: None,
@@ -92622,6 +92650,7 @@ attach: last_assistant
             },
             compaction_item: None,
             runtime_snapshot: super::ContextRuntimeSnapshot {
+                harness_policy: Default::default(),
                 snapshot_id: "ctx-test".to_string(),
                 workspace_id: "ws-test".to_string(),
                 chat_room_id: None,
@@ -92699,6 +92728,7 @@ attach: last_assistant
             },
             compaction_item: None,
             runtime_snapshot: super::ContextRuntimeSnapshot {
+                harness_policy: Default::default(),
                 snapshot_id: "ctx-test".to_string(),
                 workspace_id: "ws-test".to_string(),
                 chat_room_id: None,
@@ -92780,6 +92810,7 @@ attach: last_assistant
             },
             compaction_item: None,
             runtime_snapshot: super::ContextRuntimeSnapshot {
+                harness_policy: Default::default(),
                 snapshot_id: "ctx-test".to_string(),
                 workspace_id: "ws-test".to_string(),
                 chat_room_id: None,

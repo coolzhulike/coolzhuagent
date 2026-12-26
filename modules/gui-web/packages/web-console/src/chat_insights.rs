@@ -289,6 +289,7 @@ pub(super) async fn trace(AxumPath(room_id): AxumPath<String>, Query(query): Que
             let run_id = run["run_id"].as_str().unwrap_or_default().to_string();
             let source:Option<String>=connection.query_row(&format!("SELECT m.id FROM runtime_run_events e JOIN json_each(e.payload_json,'$.message_ids') refs JOIN chat_room_messages m ON m.id=refs.value AND m.room_id=?2 WHERE e.run_id=?1 AND e.event_type='chat.source_messages' AND {VISIBLE_SQL} ORDER BY m.created_at,m.id LIMIT 1"),params![run_id,room_id],|row| row.get(0)).optional().map_err(sqlite_api_error)?;
             run["source_message_id"]=json!(source);
+            run["harness_policy"] = json!(crate::harness_policy::for_run(&connection, &run_id).map_err(sqlite_api_error)?);
             run["calls"] = JsonValue::Array(crate::harness_trace::calls(&connection,&run_id).map_err(sqlite_api_error)?);
             let usage = request_usage::requests_for_run(&connection,&workspace,&room_id,&run_id,run["turn_id"].as_str()).map_err(sqlite_api_error)?;
             run["requests"] = json!(usage);
