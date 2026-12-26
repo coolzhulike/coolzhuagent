@@ -65,6 +65,7 @@ mod session_avatar;
 mod media_generation;
 mod service_restart;
 mod session_writer;
+mod session_room_selection;
 mod session_config_journal;
 use session_model_config::{SessionModelLimitOverride, model_settings_protocol, model_settings_base_url, constrain_session_model_limit};
 mod devin_acp;
@@ -42138,21 +42139,6 @@ impl SessionStore {
         self.state.chat_rooms.push(room);
         self.save()?;
         Ok(summary)
-    }
-
-    fn activate_chat_room(&mut self, room_id: &str) -> ApiResult<ChatRoomSummaryDto> {
-        if is_scheduled_task_system_room(room_id) {return Err(api_error(StatusCode::BAD_REQUEST,"历史定时任务消息请在任务页查看"));}
-        let Some(position) = self
-            .state
-            .chat_rooms
-            .iter()
-            .position(|room| room.id == room_id)
-        else {
-            return Err(api_error(StatusCode::NOT_FOUND, "聊天室不存在"));
-        };
-        self.state.active_chat_room_id = Some(room_id.to_string());
-        self.save()?;
-        Ok(self.state.chat_rooms[position].summary(true))
     }
 
     fn update_chat_room(
