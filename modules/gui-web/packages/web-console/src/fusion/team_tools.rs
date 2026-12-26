@@ -270,6 +270,8 @@ fn team_plan(scope: &FusionToolScope, input: &JsonValue) -> ApiResult<ToolDispat
     if work_items.is_empty() {
         return text_response("failed", "work_items 不能为空".to_string());
     }
+    // 生成新任务前拒绝无效计划，避免空任务改变后续派发的归属。
+    store::plan_item_ids(&work_items)?;
     let task_id = match resolve_task_id(scope) {
         Some(task_id) => task_id,
         None => {
@@ -382,11 +384,18 @@ fn team_dispatch(scope: &FusionToolScope, input: &JsonValue) -> ApiResult<ToolDi
     let work_item_id = input
         .get("work_item_id")
         .and_then(JsonValue::as_str)
-        .map(str::to_string);
+        .map(|id| id.trim().to_owned());
+    let task_id = resolve_task_id(scope);
     // depends_on 由宿主强制：依赖未全部 done 时拒绝派发，而不是排队等。
     if let Some(work_item_id) = work_item_id.as_deref() {
-        match store::fusion_work_item_get(&scope.db_path, work_item_id)? {
+        let Some(task) = task_id.as_deref() else {
+            return text_response("failed", "工作项必须关联当前任务".to_string());
+        };
+        match store::fusion_work_item_get(&scope.db_path, task, work_item_id)? {
             Some(item) => {
+                if item.status == "done" {
+                    return text_response("failed", format!("工作项 {work_item_id} 已完成"));
+                }
                 if item.status == "blocked" {
                     return text_response(
                         "failed",
@@ -444,7 +453,6 @@ fn team_dispatch(scope: &FusionToolScope, input: &JsonValue) -> ApiResult<ToolDi
             }
         }
     }
-    let task_id = resolve_task_id(scope);
     if let Some(task_id) = task_id.as_deref() {
         super::bind_run_task(&scope.run_id, task_id);
     }
@@ -465,9 +473,6 @@ fn team_dispatch(scope: &FusionToolScope, input: &JsonValue) -> ApiResult<ToolDi
         },
         Some(scope.run_id.as_str()),
     )?;
-    if let Some(work_item_id) = work_item_id.as_deref() {
-        let _ = store::fusion_work_item_set_status(&scope.db_path, work_item_id, "running");
-    }
     text_response("ok", format!("brief_id={brief_id}（已入队，结果稍后送达）"))
 }
 
@@ -741,7 +746,10 @@ async fn team_accept(scope: &FusionToolScope, input: &JsonValue) -> ApiResult<To
     let mut evidence_json: Option<String> = None;
     // 确定性验收门（§6.3）：accept 前先跑宿主校验，失败自动转 rework 且证据入库——
     // 主持不能用模型正文"口头通过" FilesExist/Command 合同。
-    let item = match store::fusion_work_item_get(&scope.db_path, &work_item_id)? {
+    let Some(task_id) = resolve_task_id(scope) else {
+        return text_response("failed", "没有可验收的当前任务".to_string());
+    };
+    let item = match store::fusion_work_item_get(&scope.db_path, &task_id, &work_item_id)? {
         Some(item) => item,
         None => return text_response("failed", format!("工作项 {work_item_id} 不存在")),
     };
@@ -757,7 +765,7 @@ async fn team_accept(scope: &FusionToolScope, input: &JsonValue) -> ApiResult<To
                 );
                 reason = Some(format!("验收门未过：{gate_reason}"));
                 // 越过 accept 直接落 rework，retry 计数由 store 层统一递增。
-                return apply_verdict(scope, &work_item_id, "rework", reason.as_deref(), evidence_json.as_deref(), true);
+                return apply_verdict(scope, &item, "rework", reason.as_deref(), evidence_json.as_deref(), true);
             }
             verification::GateOutcome::Invalid { reason: invalid } => {
                 return text_response(
@@ -768,19 +776,20 @@ async fn team_accept(scope: &FusionToolScope, input: &JsonValue) -> ApiResult<To
             verification::GateOutcome::NotRequired => {}
         }
     }
-    apply_verdict(scope, &work_item_id, &verdict, reason.as_deref(), evidence_json.as_deref(), false)
+    apply_verdict(scope, &item, &verdict, reason.as_deref(), evidence_json.as_deref(), false)
 }
 
 /// 裁决落库 + 任务收敛；gate_rejected 表示确定性门触发的自动 rework（提示语区分）。
 fn apply_verdict(
     scope: &FusionToolScope,
-    work_item_id: &str,
+    item: &store::FusionWorkItemRow,
     verdict: &str,
     reason: Option<&str>,
     evidence_json: Option<&str>,
     gate_rejected: bool,
 ) -> ApiResult<ToolDispatchResponse> {
-    match store::fusion_work_item_verdict(&scope.db_path, work_item_id, verdict, reason, evidence_json)? {
+    let work_item_id = &item.id;
+    match store::fusion_work_item_verdict(&scope.db_path, &item.task_id, work_item_id, verdict, reason, evidence_json)? {
         None => text_response("failed", format!("工作项 {work_item_id} 不存在")),
         Some((retries, exceeded)) => {
             let mut text = if verdict == "accept" {
@@ -798,14 +807,6 @@ fn apply_verdict(
                     "fusion-status",
                     &format!("工作项 {work_item_id} 重试达上限，已 blocked；等待主持决策。"),
                 );
-            }
-            // 全部工作项 done → 任务自动标记 done，供编排器收尾。
-            if let Some(task_id) = resolve_task_id(scope) {
-                if let Ok(items) = store::fusion_work_items_for_task(&scope.db_path, &task_id) {
-                    if !items.is_empty() && items.iter().all(|item| item.status == "done") {
-                        let _ = store::fusion_task_update(&scope.db_path, &task_id, "done", None, None);
-                    }
-                }
             }
             text_response("ok", text)
         }
@@ -1011,7 +1012,7 @@ mod tests {
             .expect("queued")
             .is_empty());
         // 依赖完成 → 允许派发且工作项转 running。
-        store::fusion_work_item_set_status(&path, "wi-b", "done").expect("done dep");
+        store::fusion_work_item_set_status(&path, "task-1", "wi-b", "done").expect("done dep");
         let resp = scope(host_scope(&path), execute("team_dispatch", &input))
             .await
             .expect("dispatch2");

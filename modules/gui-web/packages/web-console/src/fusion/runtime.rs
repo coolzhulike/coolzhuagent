@@ -1013,6 +1013,12 @@ pub(super) fn emit_room_message(room_id: &str, author: &str, kind: &str, content
 }
 
 fn task_open(prepared: &FusionPrepared) -> Option<store::FusionTaskRow> {
+    if let Some(task_id) = run_task(&prepared.run_id) {
+        return store::fusion_task_get(&prepared.db_path, &task_id).ok().flatten().filter(|task| {
+            task.room_id == prepared.room_id && task.team_id == prepared.resolved.team.id
+                && matches!(task.status.as_str(), "planning" | "executing" | "awaiting_user")
+        });
+    }
     store::fusion_task_latest_open(
         &prepared.db_path,
         &prepared.room_id,
@@ -1129,10 +1135,11 @@ async fn orchestrate_loop(
             continue;
         }
 
-        let queued = store::fusion_briefs_queued(
+        let queued = store::fusion_briefs_queued_for_run(
             &prepared.db_path,
             &prepared.room_id,
             &prepared.resolved.team.id,
+            Some(&prepared.run_id),
         )
         .unwrap_or_default();
         if queued.is_empty() {
@@ -1253,7 +1260,7 @@ async fn run_brief(prepared: &FusionPrepared, brief: &store::FusionBriefRow, sta
     }
     stats.role_turns += 1;
     let prompt = team_tools::render_brief_prompt(brief);
-    match run_role_turn(prepared, role, Some(brief.id.clone()), &prompt).await {
+    match run_role_turn(prepared, role, Some(brief), &prompt).await {
         Ok(answer) => {
             // 角色未调用 team_report/escalate：按 partial 收敛，答案作摘要。
             let finished = store::fusion_brief_get(&prepared.db_path, &brief.id)
@@ -1294,7 +1301,7 @@ async fn run_brief(prepared: &FusionPrepared, brief: &store::FusionBriefRow, sta
 async fn run_role_turn(
     prepared: &FusionPrepared,
     role: FusionRole,
-    brief_id: Option<String>,
+    brief: Option<&store::FusionBriefRow>,
     prompt: &str,
 ) -> Result<String, RoleTurnFailure> {
     let agent = prepared.resolved.agent_for(role).clone();
@@ -1324,8 +1331,11 @@ async fn run_role_turn(
         workspace_id: prepared.workspace_id.clone(),
         db_path: prepared.db_path.clone(),
         role,
-        brief_id: brief_id.clone(),
-        task_id: task_open(prepared).map(|task| task.id),
+        brief_id: brief.map(|row| row.id.clone()),
+        task_id: match brief {
+            Some(row) => row.task_id.clone(),
+            None => task_open(prepared).map(|task| task.id),
+        },
         host_web_access: prepared.resolved.settings.host_web_access,
         querier_is_separate: prepared.resolved.querier_is_separate,
         task_title_hint: prepared

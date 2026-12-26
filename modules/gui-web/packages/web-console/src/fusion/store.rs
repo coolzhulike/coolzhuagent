@@ -173,6 +173,14 @@ pub(crate) fn apply_session_migration_v33(connection: &Connection) -> rusqlite::
 /// 因而对 v32（表还不存在）、v33（旧形状）、v34（重复打开）都成立。
 pub(crate) fn apply_session_migration_v34(connection: &Connection) -> rusqlite::Result<()> {
     let current: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    // 迁移阶梯还会在后续升级或修复时经过这里。已升级的表不能按 v33 列集重建，
+    // 否则会丢失通知归属和已完成续跑的 finished_at。
+    if current >= 34
+        && connection.prepare("SELECT claimed_run_id,claimed_at,delivered_run_id,drop_reason FROM fusion_recovery_notices LIMIT 0").is_ok()
+        && connection.prepare("SELECT finished_at FROM fusion_decision_resumes LIMIT 0").is_ok()
+    {
+        return Ok(());
+    }
     // v32 库在 v33 之后才会出现这些表；这里兜底创建一次旧形状，保证复制语句总能执行。
     connection.execute_batch(
         r#"
@@ -260,6 +268,51 @@ pub(crate) fn apply_session_migration_v34(connection: &Connection) -> rusqlite::
     )?;
     if current < 34 {
         connection.execute_batch("PRAGMA user_version = 34;")?;
+    }
+    Ok(())
+}
+
+/// 工作项编号是计划内的别名。保留所有旧编号，brief 和 depends_on 因此无需改写。
+/// 由 schema_upgrade 在备份后的同一事务中调用，任何复制失败整批回滚。
+pub(crate) fn apply_session_migration_v35(connection: &Connection) -> rusqlite::Result<()> {
+    let current: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let scoped: bool = connection.query_row(
+        "SELECT COUNT(*)=2 FROM pragma_table_info('fusion_work_items')
+         WHERE (name='task_id' AND pk=1) OR (name='id' AND pk=2)",
+        [], |row| row.get(0),
+    )?;
+    if !scoped {
+        connection.execute_batch(
+            "CREATE TABLE fusion_work_items_v35 (
+                id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                depends_on_json TEXT NOT NULL DEFAULT '[]',
+                acceptance_json TEXT NOT NULL DEFAULT '[]',
+                verification_json TEXT,
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                max_retries INTEGER NOT NULL DEFAULT 2,
+                last_verdict TEXT,
+                last_reason TEXT,
+                last_evidence_json TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY(task_id,id)
+            );
+            INSERT INTO fusion_work_items_v35
+                (id,task_id,title,status,depends_on_json,acceptance_json,verification_json,
+                 retry_count,max_retries,last_verdict,last_reason,last_evidence_json,created_at,updated_at)
+            SELECT id,task_id,title,status,depends_on_json,acceptance_json,verification_json,
+                   retry_count,max_retries,last_verdict,last_reason,last_evidence_json,created_at,updated_at
+              FROM fusion_work_items;
+            DROP TABLE fusion_work_items;
+            ALTER TABLE fusion_work_items_v35 RENAME TO fusion_work_items;
+            CREATE INDEX idx_fusion_work_items_task ON fusion_work_items(task_id,status);",
+        )?;
+    }
+    if current < 35 {
+        connection.execute_batch("PRAGMA user_version = 35;")?;
     }
     Ok(())
 }
@@ -538,11 +591,29 @@ pub(super) fn fusion_task_latest_open(
         .map_err(sqlite_api_error)
 }
 
+/// 先解析整个计划再触碰数据库。显式编号与自动生成的 wi-N 也不能同名。
+pub(super) fn plan_item_ids(items: &[JsonValue]) -> ApiResult<Vec<String>> {
+    let mut seen = std::collections::HashSet::new();
+    items.iter().enumerate().map(|(index, item)| {
+        let id = item.get("id").and_then(JsonValue::as_str).map(str::trim)
+            .filter(|value| !value.is_empty()).map(str::to_owned)
+            .unwrap_or_else(|| format!("wi-{}", index + 1));
+        if !seen.insert(id.clone()) {
+            return Err(api_error(StatusCode::BAD_REQUEST, &format!("计划内工作项编号重复：{id}")));
+        }
+        if item.get("title").and_then(JsonValue::as_str).is_none_or(|title| title.trim().is_empty()) {
+            return Err(api_error(StatusCode::BAD_REQUEST, &format!("工作项 {id} 缺少标题")));
+        }
+        Ok(id)
+    }).collect()
+}
+
 pub(super) fn fusion_work_items_replace(
     path: &Path,
     task_id: &str,
     items: &[JsonValue],
 ) -> ApiResult<Vec<String>> {
+    let ids = plan_item_ids(items)?;
     let mut connection = connection_for(path)?;
     let now = u64_to_i64(unix_timestamp_millis());
     let tx = connection
@@ -553,15 +624,7 @@ pub(super) fn fusion_work_items_replace(
         params![task_id],
     )
     .map_err(sqlite_api_error)?;
-    let mut ids = Vec::with_capacity(items.len());
-    for (index, item) in items.iter().enumerate() {
-        let id = item
-            .get("id")
-            .and_then(JsonValue::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("wi-{}", index + 1));
+    for (id, item) in ids.iter().zip(items) {
         let title = item
             .get("title")
             .and_then(JsonValue::as_str)
@@ -570,9 +633,6 @@ pub(super) fn fusion_work_items_replace(
             .chars()
             .take(200)
             .collect::<String>();
-        if title.is_empty() {
-            continue;
-        }
         let depends_on = item
             .get("depends_on")
             .cloned()
@@ -593,13 +653,12 @@ pub(super) fn fusion_work_items_replace(
             "INSERT INTO fusion_work_items(id,task_id,title,status,depends_on_json,acceptance_json,
                  verification_json,max_retries,created_at,updated_at)
              VALUES(?1,?2,?3,'pending',?4,?5,?6,?7,?8,?8)
-             ON CONFLICT(id) DO UPDATE SET title=excluded.title, depends_on_json=excluded.depends_on_json,
+             ON CONFLICT(task_id,id) DO UPDATE SET title=excluded.title, depends_on_json=excluded.depends_on_json,
                  acceptance_json=excluded.acceptance_json, verification_json=excluded.verification_json,
                  max_retries=excluded.max_retries, updated_at=excluded.updated_at",
             params![id, task_id, title, depends_on, acceptance, verification, max_retries, now],
         )
         .map_err(sqlite_api_error)?;
-        ids.push(id);
     }
     tx.commit().map_err(sqlite_api_error)?;
     Ok(ids)
@@ -638,59 +697,52 @@ pub(super) fn fusion_work_items_for_task(path: &Path, task_id: &str) -> ApiResul
 /// 返回 (新重试次数, 是否超出上限)。
 pub(super) fn fusion_work_item_verdict(
     path: &Path,
+    task_id: &str,
     work_item_id: &str,
     verdict: &str,
     reason: Option<&str>,
     evidence_json: Option<&str>,
 ) -> ApiResult<Option<(i64, bool)>> {
-    let connection = connection_for(path)?;
+    let mut connection = connection_for(path)?;
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(sqlite_api_error)?;
     let now = u64_to_i64(unix_timestamp_millis());
-    let next_status = match verdict {
-        "accept" => "done",
-        _ => "rework",
-    };
-    let changed = connection
-        .execute(
-            "UPDATE fusion_work_items SET status=?2, last_verdict=?2, last_reason=?3,
-                 last_evidence_json=?4, retry_count=CASE WHEN ?2='rework' THEN retry_count+1 ELSE retry_count END,
-                 updated_at=?5 WHERE id=?1",
-            params![work_item_id, next_status, reason, evidence_json, now],
-        )
-        .map_err(sqlite_api_error)?;
-    if changed == 0 {
-        return Ok(None);
+    let next_status = if verdict == "accept" { "done" } else { "rework" };
+    let result = tx.query_row(
+        "UPDATE fusion_work_items SET
+            status=CASE WHEN ?3='rework' AND retry_count>=max_retries THEN 'blocked' ELSE ?3 END,
+            last_verdict=?3, last_reason=?4, last_evidence_json=?5,
+            retry_count=retry_count+CASE WHEN ?3='rework' THEN 1 ELSE 0 END, updated_at=?6
+         WHERE task_id=?1 AND id=?2
+           AND EXISTS(SELECT 1 FROM fusion_tasks WHERE id=?1 AND finished_at IS NULL)
+         RETURNING retry_count,status='blocked'",
+        params![task_id,work_item_id,next_status,reason,evidence_json,now],
+        |row| Ok((row.get(0)?,row.get(1)?)),
+    ).optional().map_err(sqlite_api_error)?;
+    // 任务归属必须和验收前校验的工作项相同，不能在异步验收返回后重新取“最近任务”。
+    if result.is_some() && next_status == "done" {
+        tx.execute(
+            "UPDATE fusion_tasks SET status='done', updated_at=?2, finished_at=?2
+              WHERE id=?1 AND finished_at IS NULL AND NOT EXISTS
+                (SELECT 1 FROM fusion_work_items WHERE task_id=?1 AND status<>'done')",
+            params![task_id,now],
+        ).map_err(sqlite_api_error)?;
     }
-    let (retry_count, max_retries): (i64, i64) = connection
-        .query_row(
-            "SELECT retry_count, max_retries FROM fusion_work_items WHERE id=?1",
-            params![work_item_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(sqlite_api_error)?;
-    let exceeded = next_status == "rework" && retry_count > max_retries;
-    if exceeded {
-        connection
-            .execute(
-                "UPDATE fusion_work_items SET status='blocked', updated_at=?2 WHERE id=?1",
-                params![work_item_id, now],
-            )
-            .map_err(sqlite_api_error)?;
-    }
-    Ok(Some((retry_count, exceeded)))
+    tx.commit().map_err(sqlite_api_error)?;
+    Ok(result)
 }
 
+#[cfg(test)]
 pub(super) fn fusion_work_item_set_status(
     path: &Path,
+    task_id: &str,
     work_item_id: &str,
     status: &str,
 ) -> ApiResult<()> {
-    let connection = connection_for(path)?;
-    connection
-        .execute(
-            "UPDATE fusion_work_items SET status=?2, updated_at=?3 WHERE id=?1",
-            params![work_item_id, status, u64_to_i64(unix_timestamp_millis())],
-        )
-        .map_err(sqlite_api_error)?;
+    connection_for(path)?.execute(
+        "UPDATE fusion_work_items SET status=?3, updated_at=?4 WHERE task_id=?1 AND id=?2",
+        params![task_id, work_item_id, status, u64_to_i64(unix_timestamp_millis())],
+    ).map_err(sqlite_api_error)?;
     Ok(())
 }
 
@@ -699,9 +751,26 @@ pub(super) fn fusion_brief_insert(
     brief: &FusionBriefRow,
     run_id: Option<&str>,
 ) -> ApiResult<()> {
-    let connection = connection_for(path)?;
+    let mut connection = connection_for(path)?;
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(sqlite_api_error)?;
     let now = u64_to_i64(unix_timestamp_millis());
-    connection
+    if let Some(local_id) = &brief.work_item_id {
+        let changed = tx.execute(
+            "UPDATE fusion_work_items SET status='running',updated_at=?3
+             WHERE task_id=?1 AND id=?2 AND status NOT IN ('blocked','done')
+               AND EXISTS(SELECT 1 FROM fusion_tasks
+                         WHERE id=?1 AND room_id=?4 AND team_id=?5 AND finished_at IS NULL)
+               AND NOT EXISTS(SELECT 1 FROM json_each(depends_on_json) d
+                         WHERE NOT EXISTS(SELECT 1 FROM fusion_work_items dep
+                                          WHERE dep.task_id=?1 AND dep.id=d.value AND dep.status='done'))",
+            params![brief.task_id,local_id,now,brief.room_id,brief.team_id],
+        ).map_err(sqlite_api_error)?;
+        if changed != 1 {
+            return Err(api_error(StatusCode::CONFLICT, "工作项或依赖状态已变化，未派发"));
+        }
+    }
+    tx
         .execute(
             "INSERT INTO fusion_briefs(id,task_id,work_item_id,room_id,team_id,from_role,to_role,kind,
                  payload_json,status,run_id,created_at,updated_at)
@@ -712,6 +781,7 @@ pub(super) fn fusion_brief_insert(
             ],
         )
         .map_err(sqlite_api_error)?;
+    tx.commit().map_err(sqlite_api_error)?;
     Ok(())
 }
 
@@ -744,21 +814,28 @@ fn brief_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FusionBriefRow> {
     })
 }
 
-pub(super) fn fusion_briefs_queued(
+#[cfg(test)]
+pub(super) fn fusion_briefs_queued(path: &Path, room_id: &str, team_id: &str) -> ApiResult<Vec<FusionBriefRow>> {
+    fusion_briefs_queued_for_run(path, room_id, team_id, None)
+}
+
+pub(super) fn fusion_briefs_queued_for_run(
     path: &Path,
     room_id: &str,
     team_id: &str,
+    run_id: Option<&str>,
 ) -> ApiResult<Vec<FusionBriefRow>> {
     let connection = connection_for(path)?;
     let mut statement = connection
         .prepare(
             "SELECT id,task_id,work_item_id,room_id,team_id,from_role,to_role,kind,payload_json,status,result_json
              FROM fusion_briefs WHERE room_id=?1 AND team_id=?2 AND status='queued'
+               AND (?3 IS NULL OR run_id IS NULL OR run_id=?3)
              ORDER BY created_at, id",
         )
         .map_err(sqlite_api_error)?;
     let rows = statement
-        .query_map(params![room_id, team_id], brief_from_row)
+        .query_map(params![room_id, team_id, run_id], brief_from_row)
         .map_err(sqlite_api_error)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(sqlite_api_error)?;
@@ -806,7 +883,7 @@ pub(super) fn fusion_recovery_sweep(
     let candidates = {
         let mut statement = transaction
             .prepare(
-                "SELECT id,room_id,team_id,run_id,work_item_id,status FROM fusion_briefs
+                "SELECT id,room_id,team_id,run_id,work_item_id,status,task_id FROM fusion_briefs
                  WHERE status IN ('running','queued')",
             )
             .map_err(sqlite_api_error)?;
@@ -819,6 +896,7 @@ pub(super) fn fusion_recovery_sweep(
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
                 ))
             })
             .map_err(sqlite_api_error)?
@@ -832,11 +910,13 @@ pub(super) fn fusion_recovery_sweep(
         interrupted: Vec<String>,
         cancelled: Vec<String>,
         work_items: Vec<String>,
+        work_item_refs: Vec<JsonValue>,
     }
     // (room, team, 失效 run) → 受影响的 brief / 工作项。
     let mut groups: std::collections::BTreeMap<(String, String, Option<String>), Group> =
         std::collections::BTreeMap::new();
-    for (brief_id, room_id, team_id, run_id, _work_item_id, status) in candidates {
+    let mut owners = std::collections::HashMap::new();
+    for (brief_id, room_id, team_id, run_id, item_id, status, task_id) in candidates {
         let owner_active = run_id
             .as_deref()
             .is_some_and(|run_id| active_run_ids.iter().any(|active| active == run_id));
@@ -868,6 +948,9 @@ pub(super) fn fusion_recovery_sweep(
             continue;
         }
         report.briefs += 1;
+        if let (Some(task), Some(item)) = (task_id, item_id) {
+            owners.insert((task, item), run_id.clone());
+        }
         let entry = groups
             .entry((room_id, team_id, run_id))
             .or_default();
@@ -877,7 +960,7 @@ pub(super) fn fusion_recovery_sweep(
             entry.cancelled.push(brief_id);
         }
     }
-    // 工作项按**归属**收敛：任何 running 工作项，只要没有"活动 run 拥有的 running brief"持有它，
+    // 工作项按**归属**收敛：任何 running 工作项，只要没有"活动 run 拥有的 queued/running brief"持有它，
     // 就回到 pending。这样取消/中断遗留的 running、旧库无 run_id、以及根本没有 brief 的孤儿都能收敛。
     let orphan_items = {
         let mut statement = transaction
@@ -906,11 +989,11 @@ pub(super) fn fusion_recovery_sweep(
             let mut statement = transaction
                 .prepare(
                     "SELECT run_id FROM fusion_briefs
-                     WHERE work_item_id=?1 AND status='running'",
+                     WHERE work_item_id=?1 AND task_id=?2 AND status IN ('queued','running')",
                 )
                 .map_err(sqlite_api_error)?;
             let runs = statement
-                .query_map(params![work_item_id], |row| row.get::<_, Option<String>>(0))
+                .query_map(params![work_item_id, task_id], |row| row.get::<_, Option<String>>(0))
                 .map_err(sqlite_api_error)?
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(sqlite_api_error)?;
@@ -926,24 +1009,17 @@ pub(super) fn fusion_recovery_sweep(
         let changed = transaction
             .execute(
                 "UPDATE fusion_work_items SET status='pending', updated_at=?2
-                 WHERE id=?1 AND status='running'",
-                params![work_item_id, now],
+                 WHERE id=?1 AND task_id=?3 AND status='running'",
+                params![work_item_id, now, task_id],
             )
             .map_err(sqlite_api_error)?;
         if changed > 0 {
             report.work_items += 1;
-            // 尽量并入同一房间/团队已有的失效 run 通知，避免为同一次恢复多出一条通知。
-            let group_key = groups
-                .keys()
-                .find(|(group_room, group_team, _)| group_room == &room_id && group_team == &team_id)
-                .cloned()
-                .unwrap_or_else(|| (room_id.clone(), team_id.clone(), None));
-            groups
-                .entry(group_key)
-                .or_default()
-                .work_items
-                .push(work_item_id);
-            let _ = task_id;
+            // 只并入该任务工作项的失效运行。旧消费者仍可读取 work_items 原编号。
+            let failed_run = owners.remove(&(task_id.clone(), work_item_id.clone())).flatten();
+            let group = groups.entry((room_id, team_id, failed_run)).or_default();
+            group.work_item_refs.push(json!({"task_id":task_id, "work_item_id":work_item_id}));
+            group.work_items.push(work_item_id);
         }
     }
     for ((room_id, team_id, run_id), group) in groups {
@@ -960,6 +1036,7 @@ pub(super) fn fusion_recovery_sweep(
             "interrupted": group.interrupted,
             "cancelled": group.cancelled,
             "work_items": group.work_items,
+            "work_item_refs": group.work_item_refs,
             "failed_run_id": run_id,
         })
         .to_string();
@@ -1154,108 +1231,55 @@ pub(super) fn fusion_briefs_cancel_for_run(
     team_id: &str,
     run_id: &str,
 ) -> ApiResult<usize> {
-    let connection = connection_for(path)?;
-    let now = u64_to_i64(unix_timestamp_millis());
-    let work_items = {
-        let mut statement = connection
-            .prepare(
-                "SELECT work_item_id FROM fusion_briefs
-                 WHERE room_id=?1 AND team_id=?2 AND run_id=?3 AND status IN ('queued','running')
-                   AND work_item_id IS NOT NULL",
-            )
-            .map_err(sqlite_api_error)?;
-        let rows = statement
-            .query_map(params![room_id, team_id, run_id], |row| row.get::<_, String>(0))
-            .map_err(sqlite_api_error)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sqlite_api_error)?;
-        rows
-    };
-    let changed = connection
-        .execute(
-            "UPDATE fusion_briefs SET status='cancelled', updated_at=?4, finished_at=?4
-             WHERE room_id=?1 AND team_id=?2 AND run_id=?3 AND status IN ('queued','running')",
-            params![room_id, team_id, run_id, now],
-        )
-        .map_err(sqlite_api_error)?;
-    reset_running_work_items(&connection, &work_items, now).map_err(sqlite_api_error)?;
-    Ok(changed)
+    cancel_briefs(path, None, Some(room_id), Some(team_id), Some(run_id))
 }
 
-/// 按**任务**收敛交接（取消/停止）：只影响该任务，绝不波及其他任务的队列。
-///
-/// `run_id` 为 `Some` 时只收敛该 run 拥有的交接；为 `None` 时收敛该任务全部未完成交接
-/// （用于旧库中 `run_id` 为空的历史记录）。
+/// 按任务取消时也包括未记录 run_id 的旧交接。
 pub(super) fn fusion_briefs_cancel_for_task(
     path: &Path,
     task_id: &str,
     run_id: Option<&str>,
 ) -> ApiResult<usize> {
-    let connection = connection_for(path)?;
-    let now = u64_to_i64(unix_timestamp_millis());
-    let work_items = {
-        let sql = match run_id {
-            Some(_) => {
-                "SELECT work_item_id FROM fusion_briefs
-                 WHERE task_id=?1 AND run_id=?2 AND status IN ('queued','running')
-                   AND work_item_id IS NOT NULL"
-            }
-            None => {
-                "SELECT work_item_id FROM fusion_briefs
-                 WHERE task_id=?1 AND status IN ('queued','running')
-                   AND work_item_id IS NOT NULL"
-            }
-        };
-        let mut statement = connection.prepare(sql).map_err(sqlite_api_error)?;
-        let rows = match run_id {
-            Some(run_id) => statement
-                .query_map(params![task_id, run_id], |row| row.get::<_, String>(0))
-                .map_err(sqlite_api_error)?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sqlite_api_error)?,
-            None => statement
-                .query_map(params![task_id], |row| row.get::<_, String>(0))
-                .map_err(sqlite_api_error)?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sqlite_api_error)?,
-        };
-        rows
-    };
-    let changed = match run_id {
-        Some(run_id) => connection
-            .execute(
-                "UPDATE fusion_briefs SET status='cancelled', updated_at=?3, finished_at=?3
-                 WHERE task_id=?1 AND run_id=?2 AND status IN ('queued','running')",
-                params![task_id, run_id, now],
-            )
-            .map_err(sqlite_api_error)?,
-        None => connection
-            .execute(
-                "UPDATE fusion_briefs SET status='cancelled', updated_at=?2, finished_at=?2
-                 WHERE task_id=?1 AND status IN ('queued','running')",
-                params![task_id, now],
-            )
-            .map_err(sqlite_api_error)?,
-    };
-    reset_running_work_items(&connection, &work_items, now).map_err(sqlite_api_error)?;
-    Ok(changed)
+    cancel_briefs(path, Some(task_id), None, None, run_id)
 }
 
-/// 关联工作项回到 pending（取消/中断后不再有 run 持有它）。
-fn reset_running_work_items(
-    connection: &Connection,
-    work_item_ids: &[String],
-    now: i64,
-) -> rusqlite::Result<usize> {
-    let mut reset = 0;
-    for work_item_id in work_item_ids {
-        reset += connection.execute(
-            "UPDATE fusion_work_items SET status='pending', updated_at=?2
-             WHERE id=?1 AND status='running'",
-            params![work_item_id, now],
-        )?;
+fn cancel_briefs(
+    path: &Path,
+    task_id: Option<&str>,
+    room_id: Option<&str>,
+    team_id: Option<&str>,
+    run_id: Option<&str>,
+) -> ApiResult<usize> {
+    let mut connection = connection_for(path)?;
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(sqlite_api_error)?;
+    let now = u64_to_i64(unix_timestamp_millis());
+    let changed = {
+        let mut stmt = tx.prepare(
+            "UPDATE fusion_briefs SET status='cancelled',updated_at=?5,finished_at=?5
+             WHERE status IN ('queued','running') AND (?4 IS NULL OR run_id=?4)
+               AND (task_id=?1 OR (room_id=?2 AND team_id=?3))
+             RETURNING task_id,work_item_id",
+        ).map_err(sqlite_api_error)?;
+        let rows = stmt.query_map(params![task_id,room_id,team_id,run_id,now], |row| {
+            Ok((row.get::<_,Option<String>>(0)?,row.get::<_,Option<String>>(1)?))
+        }).map_err(sqlite_api_error)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sqlite_api_error)?
+    };
+    for (task, item) in &changed {
+        // 无任务归属的旧交接不允许猜测工作项。另一运行仍持有此项时保持运行中。
+        if let (Some(task),Some(item)) = (task,item) {
+            tx.execute(
+                "UPDATE fusion_work_items SET status='pending',updated_at=?3
+                 WHERE task_id=?1 AND id=?2 AND status='running'
+                   AND NOT EXISTS (SELECT 1 FROM fusion_briefs WHERE task_id=?1 AND work_item_id=?2
+                                   AND status IN ('queued','running'))",
+                params![task,item,now],
+            ).map_err(sqlite_api_error)?;
+        }
     }
-    Ok(reset)
+    tx.commit().map_err(sqlite_api_error)?;
+    Ok(changed.len())
 }
 
 /// brief 开始执行：queued→running 的 CAS；失败返回 false（已被取消或并发抢占）。
@@ -1264,7 +1288,7 @@ pub(super) fn fusion_brief_claim(path: &Path, brief_id: &str, run_id: &str) -> A
     let changed = connection
         .execute(
             "UPDATE fusion_briefs SET status='running', run_id=?2, updated_at=?3
-             WHERE id=?1 AND status='queued'",
+             WHERE id=?1 AND status='queued' AND (run_id IS NULL OR run_id=?2)",
             params![brief_id, run_id, u64_to_i64(unix_timestamp_millis())],
         )
         .map_err(sqlite_api_error)?;
@@ -1983,13 +2007,13 @@ fn reopen_stalled_task(connection: &Connection, task_id: &str, now: i64) -> rusq
 }
 
 /// 单条工作项（depends_on 校验用）。
-pub(super) fn fusion_work_item_get(path: &Path, work_item_id: &str) -> ApiResult<Option<FusionWorkItemRow>> {
+pub(super) fn fusion_work_item_get(path: &Path, task_id: &str, work_item_id: &str) -> ApiResult<Option<FusionWorkItemRow>> {
     let connection = connection_for(path)?;
     connection
         .query_row(
             "SELECT id,task_id,title,status,depends_on_json,acceptance_json,verification_json,retry_count,max_retries,
-                 last_verdict,last_reason FROM fusion_work_items WHERE id=?1",
-            params![work_item_id],
+                 last_verdict,last_reason FROM fusion_work_items WHERE task_id=?1 AND id=?2",
+            params![task_id,work_item_id],
             |row| {
                 Ok(FusionWorkItemRow {
                     id: row.get(0)?,
@@ -2113,7 +2137,7 @@ mod tests {
         assert_eq!(items[1].id, "wi-x");
 
         let (retries, exceeded) =
-            fusion_work_item_verdict(&path, &items[0].id, "rework", Some("缺文件"), None)
+            fusion_work_item_verdict(&path, "task-1", &items[0].id, "rework", Some("缺文件"), None)
                 .expect("verdict")
                 .expect("work item 存在");
         assert_eq!(retries, 1);
@@ -2121,16 +2145,16 @@ mod tests {
         let items_after = fusion_work_items_for_task(&path, "task-1").expect("items2");
         assert_eq!(items_after[0].status, "rework");
         // 连续返工顶到 max_retries=2：第 3 次 rework 置 blocked。
-        fusion_work_item_verdict(&path, &items_after[0].id, "rework", Some("仍缺"), None)
+        fusion_work_item_verdict(&path, "task-1", &items_after[0].id, "rework", Some("仍缺"), None)
             .expect("verdict2");
         let (retries, exceeded) =
-            fusion_work_item_verdict(&path, &items_after[0].id, "rework", Some("还缺"), None)
+            fusion_work_item_verdict(&path, "task-1", &items_after[0].id, "rework", Some("还缺"), None)
                 .expect("verdict3")
                 .expect("work item");
         assert_eq!(retries, 3);
         assert!(exceeded);
         assert_eq!(
-            fusion_work_item_get(&path, &items_after[0].id)
+            fusion_work_item_get(&path, "task-1", &items_after[0].id)
                 .expect("get")
                 .expect("item")
                 .status,
@@ -2237,12 +2261,12 @@ mod tests {
             &[serde_json::json!({"id":"wi-b","title":"B"})],
         )
         .expect("items b");
-        fusion_brief_insert(&path, &brief("b-a", "room-a", "t1", Some("wi-a")), Some("run-dead"))
+        fusion_brief_insert(&path, &FusionBriefRow { task_id: Some("task-a".into()), ..brief("b-a", "room-a", "t1", Some("wi-a")) }, Some("run-dead"))
             .expect("brief a");
-        fusion_brief_insert(&path, &brief("b-b", "room-b", "t1", Some("wi-b")), Some("run-live"))
+        fusion_brief_insert(&path, &FusionBriefRow { task_id: Some("task-b".into()), ..brief("b-b", "room-b", "t1", Some("wi-b")) }, Some("run-live"))
             .expect("brief b");
-        fusion_work_item_set_status(&path, "wi-a", "running").expect("wi-a running");
-        fusion_work_item_set_status(&path, "wi-b", "running").expect("wi-b running");
+        fusion_work_item_set_status(&path, "task-a", "wi-a", "running").expect("wi-a running");
+        fusion_work_item_set_status(&path, "task-b", "wi-b", "running").expect("wi-b running");
         assert!(fusion_brief_claim(&path, "b-a", "run-dead").expect("claim a"));
         assert!(fusion_brief_claim(&path, "b-b", "run-live").expect("claim b"));
 
@@ -2256,7 +2280,7 @@ mod tests {
             "interrupted"
         );
         assert_eq!(
-            fusion_work_item_get(&path, "wi-a").expect("wi").expect("item").status,
+            fusion_work_item_get(&path, "task-a", "wi-a").expect("wi").expect("item").status,
             "pending"
         );
         // 活动运行拥有的同房间工作保持原状态。
@@ -2265,7 +2289,7 @@ mod tests {
             "running"
         );
         assert_eq!(
-            fusion_work_item_get(&path, "wi-b").expect("wi b").expect("item").status,
+            fusion_work_item_get(&path, "task-b", "wi-b").expect("wi b").expect("item").status,
             "running"
         );
         // 通知按身份先领取再确认：至多注入一次。
@@ -2302,9 +2326,9 @@ mod tests {
         )
         .expect("items");
         // 队列里没被领取的交接 + 已置 running 的工作项（派发时先置 running 的窗口）。
-        fusion_brief_insert(&path, &brief("b-queued", "room-a", "t1", Some("wi-a")), Some("run-dead"))
+        fusion_brief_insert(&path, &FusionBriefRow { task_id: Some("task-a".into()), ..brief("b-queued", "room-a", "t1", Some("wi-a")) }, Some("run-dead"))
             .expect("queued brief");
-        fusion_work_item_set_status(&path, "wi-a", "running").expect("wi running");
+        fusion_work_item_set_status(&path, "task-a", "wi-a", "running").expect("wi running");
         // 旧库：完全没有 run_id 的 queued 交接。
         fusion_brief_insert(&path, &brief("b-legacy", "room-a", "t1", None), None).expect("legacy");
         let sweep = fusion_recovery_sweep(&path, &[]).expect("sweep");
@@ -2319,7 +2343,7 @@ mod tests {
             "cancelled"
         );
         assert_eq!(
-            fusion_work_item_get(&path, "wi-a").expect("wi").expect("item").status,
+            fusion_work_item_get(&path, "task-a", "wi-a").expect("wi").expect("item").status,
             "pending"
         );
         let notices = fusion_recovery_notices_claim(&path, "room-a", "t1", "run-next")
@@ -2349,13 +2373,13 @@ mod tests {
         )
         .expect("brief");
         assert!(fusion_brief_claim(&path, "b-run", "run-1").expect("claim"));
-        fusion_work_item_set_status(&path, "wi-a", "running").expect("running");
+        fusion_work_item_set_status(&path, "task-a", "wi-a", "running").expect("running");
         assert_eq!(
             fusion_briefs_cancel_for_task(&path, "task-a", Some("run-1")).expect("cancel"),
             1
         );
         assert_eq!(
-            fusion_work_item_get(&path, "wi-a").expect("wi").expect("item").status,
+            fusion_work_item_get(&path, "task-a", "wi-a").expect("wi").expect("item").status,
             "pending"
         );
         // 未取消前不重复处理已 cancelled 的交接。
@@ -2819,7 +2843,7 @@ mod tests {
                 connection
                     .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
                     .expect("version"),
-                34
+                crate::SESSION_SCHEMA_VERSION
             );
             connection
                 .execute(
@@ -2890,7 +2914,7 @@ mod tests {
                 connection
                     .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
                     .expect("version"),
-                34
+                crate::SESSION_SCHEMA_VERSION
             );
             let kept: (String, Option<i64>) = connection
                 .query_row(
@@ -2923,7 +2947,7 @@ mod tests {
                 connection
                     .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
                     .expect("version2"),
-                34
+                crate::SESSION_SCHEMA_VERSION
             );
             assert_eq!(
                 connection

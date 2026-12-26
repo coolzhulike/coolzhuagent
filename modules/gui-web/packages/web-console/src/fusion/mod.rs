@@ -11,6 +11,8 @@ pub(super) mod runtime;
 pub(super) mod store;
 pub(super) mod team_tools;
 pub(super) mod verification;
+#[cfg(test)]
+mod work_item_tests;
 
 pub(crate) const FUSION_TARGET_PREFIX: &str = "fusion:";
 
@@ -166,8 +168,8 @@ pub(crate) async fn scope<F: std::future::Future>(value: FusionToolScope, future
 
 /// 该角色轮次归属的任务：优先 scope 固定值，再按房间+团队取最近打开的 task。
 pub(super) fn resolve_task_id(scope: &FusionToolScope) -> Option<String> {
-    if let Some(task_id) = scope.task_id.as_deref() {
-        return Some(task_id.to_string());
+    if let Some(task_id) = scope.task_id.clone().or_else(|| run_task(&scope.run_id)) {
+        return Some(task_id);
     }
     store::fusion_task_latest_open(&scope.db_path, &scope.room_id, &scope.team_id)
         .ok()

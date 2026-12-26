@@ -43807,6 +43807,10 @@ fn initialize_session_schema(connection: &Connection) -> rusqlite::Result<()> {
             "SELECT id,workspace_id,spec_json,state,run_id FROM execution_index LIMIT 0",
             "SELECT room_id,session_id,todos_json,source,revision FROM chat_room_todos LIMIT 0",
             "SELECT scope_id,session_id,seq,summary FROM context_fold_blocks LIMIT 0",
+            // 仅 prepare，确保按任务限定的唯一键存在，不实际插入。
+            "INSERT INTO fusion_work_items(task_id,id) VALUES(?1,?2) ON CONFLICT(task_id,id) DO NOTHING",
+            "SELECT decision_id,state,finished_at FROM fusion_decision_resumes LIMIT 0",
+            "SELECT id,claimed_run_id,delivered_run_id FROM fusion_recovery_notices LIMIT 0",
         ] { connection.prepare(query)?; }
         Ok(())
     })
@@ -43939,6 +43943,7 @@ fn apply_session_schema_steps(connection: &Connection) -> rusqlite::Result<()> {
     fusion::store::apply_session_migration_v33(connection)?;
     // 通知投递归属与续跑终态。
     fusion::store::apply_session_migration_v34(connection)?;
+    fusion::store::apply_session_migration_v35(connection)?;
     Ok(())
 }
 
@@ -44210,7 +44215,7 @@ fn apply_session_migration_v20(connection: &Connection) -> rusqlite::Result<()> 
 /// 断言"阶梯已完整应用"的测试请引用本常量，不要硬编码数字。
 /// **注意**：各步的推进守卫必须写"本步自己的版本号"（`current < 21` / `current < 22` …），
 /// 不得写成 `current < SESSION_SCHEMA_VERSION`——后者会让已迁移的库被前面的步骤**回写**成旧版本号。
-pub(crate) const SESSION_SCHEMA_VERSION: i64 = 34;
+pub(crate) const SESSION_SCHEMA_VERSION: i64 = 35;
 
 /// 事实日志表（第二轮裁决第 2 项）：由迁移阶梯统一创建，**禁止**在请求里自行 CREATE/ALTER。
 ///
