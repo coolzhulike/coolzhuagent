@@ -40,6 +40,11 @@ mod computer_use_activity;
 mod computer_use_turn_scope;
 mod chat_insights;
 mod session_db;
+mod session_snapshots;
+mod session_write;
+mod memory_index_store;
+use memory_index_store::{load_memory_vectors, load_superseded_bead_ids, save_memory_vectors};
+use session_write::SessionWrite;
 mod static_resource_contract;
 mod execution_service;
 mod fusion;
@@ -65,6 +70,7 @@ mod session_avatar;
 mod media_generation;
 mod service_restart;
 mod session_writer;
+mod session_room_selection;
 mod session_config_journal;
 use session_model_config::{SessionModelLimitOverride, model_settings_protocol, model_settings_base_url, constrain_session_model_limit};
 mod devin_acp;
@@ -125,7 +131,11 @@ mod ha05_tests;
 mod ha06_tests;
 #[cfg(test)]
 mod ha04_tests;
+mod chat_context;
+mod chat_goal_start;
 mod chat_run_admission;
+mod chat_submissions;
+use chat_submissions::Admission;
 mod workspace_dev_command;
 mod video_job_budget;
 mod video_job_control;
@@ -1333,8 +1343,23 @@ fn tts_audio_file_registry() -> &'static Mutex<HashMap<String, PathBuf>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// 显式的工作线程栈预算（默认启动即生效，不依赖环境覆盖）。
+///
+/// Agnes 真模型复验：`team_query → 查询者 grep_search/glob_search` 的**并发工具子任务**
+/// 在 Windows 默认 2 MiB tokio 工作线程栈上溢出
+/// （`thread 'tokio-rt-worker' has overflowed its stack`）；4 MiB 诊断栈实测通过。
+/// 这里把多线程运行时的 worker 栈固定为 4 MiB，让默认启动就落在已验证的预算上。
+const WORKER_THREAD_STACK_BYTES: usize = 4 * 1024 * 1024;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(WORKER_THREAD_STACK_BYTES)
+        .build()?;
+    runtime.block_on(run_web_console())
+}
+
+async fn run_web_console() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -2025,6 +2050,8 @@ fn app() -> Router {
         )
         .route("/api/chat/send", post(api_chat_send))
         .route("/api/chat/send/stream", post(api_chat_send_stream))
+        .route("/api/chat/context", get(chat_context::read))
+        .route("/api/chat/submissions/{id}", get(chat_submissions::receipt))
         .route("/api/chat/turn/interrupt", post(api_chat_turn_interrupt))
         .route("/api/fusion/teams", get(fusion::runtime::api_fusion_teams_list).post(fusion::runtime::api_fusion_team_create))
         .route("/api/fusion/teams/{team_id}", axum::routing::put(fusion::runtime::api_fusion_team_update).delete(fusion::runtime::api_fusion_team_delete))
@@ -2336,10 +2363,10 @@ async fn api_state() -> Json<AppStateResponse> {
         overview: build_overview_metrics(),
         workspace_id: workspace_identity(&workspace),
         workspace: display_path(&workspace),
-        project_branch: git_output(["rev-parse", "--abbrev-ref", "HEAD"])
+        project_branch: git_output(&workspace, ["rev-parse", "--abbrev-ref", "HEAD"])
             .await
             .unwrap_or_else(|| "unknown".to_string()),
-        changed_files: git_output(["status", "--short"])
+        changed_files: git_output(&workspace, ["status", "--short"])
             .await
             .map(|output| {
                 output
@@ -3638,6 +3665,7 @@ fn active_workspace_path() -> PathBuf {
 /// 权限仍由 runtime gate 统一决定。
 struct RegistryExecutor {
     allowlist: Vec<&'static str>,
+    web_search: Option<tools::WorkspaceWebSearch>,
     /// 宿主侧工具（TodoWrite）的聊天室归属；非房间调用保持 None。
     room_id: Option<String>,
 }
@@ -3647,7 +3675,7 @@ impl RegistryExecutor {
     fn from_registry() -> Self {
         let mut allowlist: Vec<_> = mvp_tool_specs().into_iter().map(|spec| spec.name).collect();
         allowlist.push("Skill");
-        Self { allowlist, room_id: None }
+        Self { allowlist, room_id: None, web_search: None }
     }
 
     /// 聊天室调用路径：TodoWrite 由宿主按 (room, session) 落 sqlite。
@@ -3659,7 +3687,7 @@ impl RegistryExecutor {
 
     #[cfg(test)]
     fn with_allowlist(names: Vec<&'static str>) -> Self {
-        Self { allowlist: names, room_id: None }
+        Self { allowlist: names, room_id: None, web_search: None }
     }
 }
 
@@ -3672,8 +3700,15 @@ impl ToolInvocationExecutor for RegistryExecutor {
         #[cfg(test)]
         ha04_tests::record_executor_entry(&invoke.tool_name);
         let start = std::time::Instant::now();
-        let (status, summary, output) = match if invoke.tool_name == "Skill" { skill_catalog::execute(invoke) } else if invoke.tool_name == "TodoWrite" { chat_todos::execute(invoke, self.room_id.as_deref()) } else { tools::execute_tool(&invoke.tool_name, &invoke.input) }
-        {
+        let result = match invoke.tool_name.as_str() {
+            "Skill" => skill_catalog::execute(invoke),
+            "TodoWrite" => chat_todos::execute(invoke, self.room_id.as_deref()),
+            "WebSearch" => self.web_search.as_ref()
+                .ok_or_else(|| "缺少本轮搜索的工程配置，未执行".to_string())
+                .and_then(|search| search.execute(&invoke.input)),
+            _ => tools::execute_tool(&invoke.tool_name, &invoke.input),
+        };
+        let (status, summary, output) = match result {
             Ok(text) => {
                 if let Ok(value) = serde_json::from_str::<JsonValue>(&text) {
                     if let Some(receipt) = value.get("executionReceipt")
@@ -7235,12 +7270,11 @@ async fn execute_approved_pending_record(
     }
     // 一次性批准只允许当前 call_id 的一次 runtime 权限消费，不写入会话 grant。
     record_once_approval(&invoke.call_id);
-    let timeout_ms = tool_timeout_ms_for(&invoke.tool_name, &invoke.input);
-    let mut outcome = execute_runtime_tool_with_timeout(
+    let mut outcome = runtime_tool_supervision::execute(
         invoke.clone(),
         record.workspace_root.clone(),
-        timeout_ms,
         record.chat_room_id.clone(),
+        None,
     )
     .await;
     // post-hook 只记录目标已执行后的事实；不能撤销已发生效果，也不能把它伪装成未执行。
@@ -7395,9 +7429,8 @@ async fn api_tools_runtime_execute(
         user_confirmed_twice: payload.user_confirmed_twice,
     };
 
-    let timeout_ms = tool_timeout_ms_for(&payload.tool_name, &normalized_input);
     let outcome =
-        execute_runtime_tool_with_timeout(invoke.clone(), workspace_root.clone(), timeout_ms, None)
+        runtime_tool_supervision::execute(invoke.clone(), workspace_root.clone(), None, None)
             .await;
 
     let pending_call_id = if matches!(outcome.status, ToolOutcomeStatus::DryRunOnly)
@@ -8853,7 +8886,18 @@ const WEB_SEARCH_TIMEOUT_SLACK_MS: u64 = 5_000;
 /// 不额外延长业务等待。
 const WAIT_TOOL_BUDGET_SLACK_MS: u64 = 5_000;
 
+#[cfg(test)]
 fn tool_timeout_ms_for(tool_name: &str, input: &JsonValue) -> u64 {
+    let search = is_web_search_tool(tool_name)
+        .then(|| tools::WorkspaceWebSearch::capture(&active_workspace_path()));
+    tool_timeout_for_snapshot(tool_name, input, search.as_ref())
+}
+
+fn tool_timeout_for_snapshot(
+    tool_name: &str,
+    input: &JsonValue,
+    search: Option<&tools::WorkspaceWebSearch>,
+) -> u64 {
     // timeout_ms 字段语义为毫秒；timeout 字段语义为秒（PowerShell/bash schema 已标 SECONDS），需 ×1000。
     // 否则模型传 timeout:10（秒）会被外层 tokio 超时当 10ms，几十毫秒内杀掉命令 → runtime-timeout。
     let normalized = tool_name.replace('-', "_");
@@ -8872,14 +8916,11 @@ fn tool_timeout_ms_for(tool_name: &str, input: &JsonValue) -> u64 {
         ms
     } else if let Some(secs) = input.get("timeout").and_then(JsonValue::as_u64) {
         secs.saturating_mul(1000)
-    } else if is_web_search_tool(tool_name) {
+    } else if let Some(search) = search {
         // 固定 30s 默认值小于"多后端探测"的真实耗时：工具还没跑出可读失败原因就被强杀，
         // 模型只拿到 runtime-timeout、看不到哪个后端不可达。改为按工具声明的预算发时间。
         // 取 max 而不是直接覆盖：用户把 default_timeout_ms 调大时不应被这里改小。
-        // 这里只读目标 workspace 的配置、不改全局 config root：设 root 是执行器（
-        // execute_runtime_tool_blocking）的职责，在这里改会覆盖调用方指定的 workspace。
-        let declared = tools::web_search_total_budget_ms_at(&active_workspace_path())
-            .saturating_add(WEB_SEARCH_TIMEOUT_SLACK_MS);
+        let declared = search.total_budget_ms().saturating_add(WEB_SEARCH_TIMEOUT_SLACK_MS);
         declared.max(tool_execution_policy().default_timeout_ms)
     } else {
         tool_execution_policy().default_timeout_ms
@@ -17905,6 +17946,7 @@ fn clawbot_send_request(
         .or_else(|| (!attachments.is_empty()).then_some("请描述并分析这条微信消息中的图片。"))
         .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "ClawBot 入站消息缺少文本或真实图片"))?;
     Ok(SendMessageRequest {
+        client_message_id: None,
         expected_workspace_id: None,
         native_browser_panel: false,
         session_id: preview.session_id.clone(),
@@ -18037,6 +18079,8 @@ async fn api_update_chat_room_diagnostics(
 async fn api_create_chat_room(
     Json(payload): Json<CreateChatRoomRequest>,
 ) -> ApiResult<Json<ChatRoomMutationResponse>> {
+    let _pin = workspace_activity::pin_workspace()
+        .map_err(|error| api_error(StatusCode::CONFLICT, &error))?;
     let mut store = session_store()
         .lock()
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "会话存储锁已损坏"))?;
@@ -18051,6 +18095,8 @@ async fn api_update_chat_room(
     AxumPath(room_id): AxumPath<String>,
     Json(payload): Json<UpdateChatRoomRequest>,
 ) -> ApiResult<Json<ChatRoomMutationResponse>> {
+    let _pin = workspace_activity::pin_workspace()
+        .map_err(|error| api_error(StatusCode::CONFLICT, &error))?;
     let mut store = session_store()
         .lock()
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "会话存储锁已损坏"))?;
@@ -18061,6 +18107,8 @@ async fn api_update_chat_room(
 async fn api_activate_chat_room(
     AxumPath(room_id): AxumPath<String>,
 ) -> ApiResult<Json<ChatRoomMutationResponse>> {
+    let _pin = workspace_activity::pin_workspace()
+        .map_err(|error| api_error(StatusCode::CONFLICT, &error))?;
     let mut store = session_store()
         .lock()
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "会话存储锁已损坏"))?;
@@ -18074,12 +18122,12 @@ async fn api_activate_chat_room(
 async fn api_delete_chat_room(
     AxumPath(room_id): AxumPath<String>,
 ) -> ApiResult<Json<ChatRoomDeleteResponse>> {
+    let _pin = workspace_activity::pin_workspace()
+        .map_err(|error| api_error(StatusCode::CONFLICT, &error))?;
     let mut store = session_store()
         .lock()
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "会话存储锁已损坏"))?;
     let report = store.delete_chat_room(&room_id)?;
-    delete_chat_room_diagnostics_sqlite(&default_session_sqlite_path(), &room_id)
-        .map_err(sqlite_api_error)?;
     let response = ChatRoomDeleteResponse {
         report,
         rooms: store.chat_room_list_response(),
@@ -18847,11 +18895,25 @@ async fn api_goal_loop_start(
     AxumPath(goal_id): AxumPath<String>,
     Json(payload): Json<GoalLoopStartRequest>,
 ) -> ApiResult<Json<GoalLoopStatusResponse>> {
+    let pin = Arc::new(workspace_activity::pin_workspace()
+        .map_err(|e| api_error(StatusCode::CONFLICT, &e))?);
     let workspace = active_workspace_path();
     let workspace_id = workspace_identity(&workspace);
     let db_path = default_session_sqlite_path();
-    refresh_goal_runtime_role_heartbeats(&db_path, &workspace_id);
+    get_goal_sqlite(&db_path, &workspace_id, &goal_id)?;
     let max_steps = goal_loop_start_step_limit(&payload);
+    Ok(Json(start_goal_loop_at(db_path, workspace_id, goal_id, max_steps, pin)))
+}
+
+/// 自动与手动入口共用运行登记、取消和后台执行。工作区归属随后台循环一起释放。
+fn start_goal_loop_at(
+    db_path: PathBuf,
+    workspace_id: String,
+    goal_id: String,
+    max_steps: usize,
+    pin: Arc<workspace_activity::WorkspacePin>,
+) -> GoalLoopStatusResponse {
+    refresh_goal_runtime_role_heartbeats(&db_path, &workspace_id);
     let (status, cancel) = register_goal_loop_start(&workspace_id, &goal_id, max_steps);
     if let Some(cancel) = cancel {
         record_goal_loop_event_sqlite(
@@ -18867,14 +18929,12 @@ async fn api_goal_loop_start(
                 "started_at": status.started_at,
             }),
         );
-        let workspace_id = workspace_id.clone();
-        let goal_id = goal_id.clone();
-        let db_path = db_path.clone();
         tokio::spawn(async move {
+            let _pin = pin;
             run_goal_loop_background(workspace_id, goal_id, db_path, max_steps, cancel).await;
         });
     }
-    Ok(Json(status))
+    status
 }
 
 async fn api_goal_loop_stop(
@@ -19739,22 +19799,11 @@ async fn relay_dispatch(
 
 /// 两种 HTTP 传输共用持久运行接纳、取消和终态，接力只改变调度方式。
 async fn api_chat_send_relay(Json(payload): Json<SendMessageRequest>) -> ApiResult<Json<SendMessageResponse>> {
-    let prepared = prepare_chat_dispatch(payload)?;
-    let dedup_key = prepared.dedup_key;
-    let response = chat_run_admission::run_nonstream(prepared, true).await;
-    release_dedup_key_on_failure(dedup_key, &response);
-    response
+    chat_run_admission::dispatch(payload, true).await
 }
 
 async fn api_chat_send(Json(payload): Json<SendMessageRequest>) -> ApiResult<Json<SendMessageResponse>> {
-    if fusion::targets_include_fusion(&payload.target_agent_ids) {
-        return fusion::runtime::send(payload).await;
-    }
-    let prepared = prepare_chat_dispatch(payload)?;
-    let dedup_key = prepared.dedup_key;
-    let response = chat_run_admission::run_nonstream(prepared, false).await;
-    release_dedup_key_on_failure(dedup_key, &response);
-    response
+    chat_run_admission::dispatch(payload, false).await
 }
 
 async fn run_prepared_chat_dispatch(
@@ -19783,7 +19832,7 @@ async fn run_prepared_chat_dispatch_inner(
     // 取消广播：多目标群发统一走接力（后一个会话可见前面所有会话的回复），单目标保持原逻辑。
     if force_relay || result.targets.len() > 1 {
         execution_failed = relay_dispatch(&result, &mut messages, &mut tasks, parent.as_ref()).await;
-        persist_auto_memory_beads(&messages);
+        persist_auto_memory_beads_at_path(Some(&result.db_path), &messages);
         chat_insights::record_timing(&result.chat_room_id, &chat_insights::reply_ids(&messages), elapsed_millis(turn_clock));
         return Ok(Json(SendMessageResponse { execution_failed,
         runtime: None,
@@ -19928,12 +19977,9 @@ async fn run_prepared_chat_dispatch_inner(
         // 工具执行只能来自本轮模型的结构化调用；文本意图不得在模型未调用工具时自行派发。
     }
 
-    let db_path = default_session_sqlite_path();
-    let workspace = active_workspace_path();
-    let workspace_id = workspace_identity(&workspace);
     if let Err(error) = append_goal_trigger_consultation(
-        &db_path,
-        &workspace_id,
+        &result.db_path,
+        &result.workspace_id,
         &result,
         &mut messages,
         &mut tasks,
@@ -19958,7 +20004,7 @@ async fn run_prepared_chat_dispatch_inner(
             messages.push(chat_message_dto_from_persisted(&inbound));
         }
     }
-    persist_auto_memory_beads(&messages);
+    persist_auto_memory_beads_at_path(Some(&result.db_path), &messages);
     persist_reference_forward_memory(&result.reference_context, &result.targets);
     persist_group_send_shared_memory(&result.reference_context, &result.targets);
     chat_insights::record_timing(&result.chat_room_id, &chat_insights::reply_ids(&messages), elapsed_millis(turn_clock));
@@ -20107,19 +20153,26 @@ async fn api_chat_turn_interrupt(
 }
 
 async fn api_chat_send_stream(
-    Json(payload): Json<SendMessageRequest>,
-) -> ApiResult<Sse<impl futures_core::Stream<Item = Result<Event, std::convert::Infallible>>>> {
+    Json(mut payload): Json<SendMessageRequest>,
+) -> ApiResult<Sse<chat_submissions::Events>> {
     let turn_clock = Instant::now();
+    let submission = match chat_submissions::prepare(&mut payload, false)? {
+        Admission::New(key) => key,
+        Admission::Replay(receipt) => return Ok(Sse::new(chat_submissions::replay_events(receipt))),
+    };
     if fusion::targets_include_fusion(&payload.target_agent_ids) {
-        let admission = fusion::runtime::admit(payload).await?;
-        return Ok(Sse::new(futures_util::future::Either::Left(
-            fusion::runtime::stream_events(admission),
-        )));
+        let events: chat_submissions::Events = match fusion::runtime::admit(payload, submission).await? {
+            Admission::New(admission) => Box::pin(fusion::runtime::stream_events(admission)),
+            Admission::Replay(receipt) => chat_submissions::replay_events(receipt),
+        };
+        return Ok(Sse::new(events));
     }
-    let result = prepare_chat_dispatch(payload)?;
+    let mut result = prepare_chat_dispatch(payload)?;
+    result.submission = submission;
     let dedup_key = result.dedup_key;
     let accepted = match chat_run_admission::accept(&result, "chat-send-stream") {
-        Ok(accepted) => accepted,
+        Ok(Admission::New(accepted)) => accepted,
+        Ok(Admission::Replay(receipt)) => return Ok(Sse::new(chat_submissions::replay_events(receipt))),
         Err(error) => {
             if let Some(key) = dedup_key {
                 release_chat_request_fingerprint(key);
@@ -20234,7 +20287,7 @@ async fn api_chat_send_stream(
                 messages.extend(step_msgs);
                 tasks.extend(step_tasks);
             }
-            persist_auto_memory_beads(&messages);
+            persist_auto_memory_beads_at_path(Some(&result.db_path), &messages);
             persist_reference_forward_memory(&result.reference_context, &result.targets);
             persist_group_send_shared_memory(&result.reference_context, &result.targets);
             break 'chat_turn;
@@ -20963,16 +21016,13 @@ async fn api_chat_send_stream(
             }
         }
 
-        let db_path = default_session_sqlite_path();
-        let workspace = active_workspace_path();
-        let workspace_id = workspace_identity(&workspace);
         if cancellation.is_requested() {
             terminal_status = ChatTurnStatus::Interrupted;
             break 'chat_turn;
         }
         let goal_consultation = append_goal_trigger_consultation(
-            &db_path,
-            &workspace_id,
+            &result.db_path,
+            &result.workspace_id,
             &result,
             &mut messages,
             &mut tasks,
@@ -21056,7 +21106,7 @@ async fn api_chat_send_stream(
             terminal_status = ChatTurnStatus::Interrupted;
             break 'chat_turn;
         }
-        persist_auto_memory_beads(&messages);
+        persist_auto_memory_beads_at_path(Some(&result.db_path), &messages);
         persist_reference_forward_memory(&result.reference_context, &result.targets);
         persist_group_send_shared_memory(&result.reference_context, &result.targets);
 
@@ -21076,6 +21126,7 @@ async fn api_chat_send_stream(
         } else {
             terminal_status
         });
+        chat_goal_start::after_chat(chat_goal_start::Source::capture(&result), &run_id, status);
         // 失败与中断是明确终态：客户端已知结果，释放指纹放行人工重试；完成态保留弱网窗口。
         if matches!(status, ChatTurnStatus::Failed | ChatTurnStatus::Interrupted) {
             if let Some(key) = dedup_key {
@@ -21098,7 +21149,7 @@ async fn api_chat_send_stream(
         ));
     };
 
-    Ok(Sse::new(futures_util::future::Either::Right(
+    Ok(Sse::new(Box::pin(
         root_execution_budget::scope_stream(root_budget, stream),
     )))
 }
@@ -21741,6 +21792,8 @@ fn chat_idempotency_registry() -> &'static Mutex<HashMap<u64, u64>> {
 
 /// 请求指纹：session/room/目标 agent/规范化文本/附件(url+name)，不同内容不误判；纯空内容不取指纹。
 fn chat_request_fingerprint(payload: &SendMessageRequest) -> Option<u64> {
+    // 带编号的操作由 SQLite 收据判决，不能再用短时内容指纹拦截有意的第二次发送。
+    if payload.client_message_id.is_some() { return None; }
     let text = payload.text.trim();
     if text.is_empty()
         && payload
@@ -21928,7 +21981,7 @@ fn prepare_chat_dispatch_checked(payload: SendMessageRequest) -> ApiResult<Prepa
         .unwrap_or(DEFAULT_CHAT_ROOM_ID)
         .to_string();
     if let Ok((_, room_tools, room_computer_use)) =
-        chat_room_capabilities_sqlite(&default_session_sqlite_path(), &chat_room_id)
+        chat_room_capabilities_sqlite(&db_path, &chat_room_id)
     {
         // 聊天室开关是全局能力的进一步收紧，不会绕过全局关闭或审批闸门。
         calls_tool = calls_tool
@@ -21995,7 +22048,8 @@ fn prepare_chat_dispatch_checked(payload: SendMessageRequest) -> ApiResult<Prepa
         "multimedia"
     };
     let messages = vec![ChatMessageDto {
-        id: format!("msg-{}-user", unix_timestamp_millis()),
+        id: format!("msg-{}-user", random_hex_identifier(16, "chat-message")
+            .map_err(|message| api_error(StatusCode::INTERNAL_SERVER_ERROR, &message))?),
         author: "".to_string(),
         role: "user".to_string(),
         target: targets
@@ -22028,6 +22082,7 @@ fn prepare_chat_dispatch_checked(payload: SendMessageRequest) -> ApiResult<Prepa
         calls_tool,
         reference_context,
         goal_trigger,
+        submission: None,
         dedup_key: None,
     })
 }
@@ -26121,9 +26176,8 @@ async fn execute_authorized_webui_runtime_dispatch(
         user_authorized: true,
         user_confirmed_twice: true,
     };
-    let timeout_ms = tool_timeout_ms_for(tool_name, &input);
     let outcome =
-        execute_runtime_tool_with_timeout(invoke.clone(), workspace_root.clone(), timeout_ms, None)
+        runtime_tool_supervision::execute(invoke.clone(), workspace_root.clone(), None, None)
             .await;
     append_tool_audit_record(&invoke, &outcome);
     emit_pet_event_for_tool_outcome(&invoke.tool_name, &outcome);
@@ -26212,6 +26266,7 @@ fn spawn_approval_resume_turn(record: &PendingApprovalRecord, rejected: bool) {
     };
     tokio::spawn(async move {
         let request = SendMessageRequest {
+            client_message_id: None,
             expected_workspace_id: Some(workspace_id),
             native_browser_panel: false,
             session_id: Some(agent_id.clone()),
@@ -28019,63 +28074,6 @@ async fn embed_memory_texts(texts: &[String]) -> (String, Vec<Vec<f32>>) {
     (format!("hash:{}", runtime::DEFAULT_EMBED_DIM), vectors)
 }
 
-/// P1.5：从 sqlite 载入会话指定 model 的 bead 向量（bead_id → vector）。失败/缺表返回空。
-fn load_memory_vectors(path: &Path, session_id: &str, model_id: &str) -> HashMap<String, Vec<f32>> {
-    if let Some(cached) = session_db::cached_memory_vectors(path, session_id, model_id) {
-        return cached;
-    }
-    let mut map = HashMap::new();
-    let Ok(connection) = open_session_connection(path) else {
-        return map;
-    };
-    let Ok(mut stmt) = connection
-        .prepare("SELECT bead_id, vec FROM memory_vectors WHERE session_id = ?1 AND model_id = ?2")
-    else {
-        return map;
-    };
-    let rows = stmt.query_map(rusqlite::params![session_id, model_id], |row| {
-        let bead_id: String = row.get(0)?;
-        let blob: Vec<u8> = row.get(1)?;
-        Ok((bead_id, blob))
-    });
-    if let Ok(rows) = rows {
-        for (bead_id, blob) in rows.flatten() {
-            let vector = runtime::decode_vector(&blob);
-            if !vector.is_empty() {
-                map.insert(bead_id, vector);
-            }
-        }
-    }
-    session_db::store_memory_vectors(path, session_id, model_id, map.clone());
-    map
-}
-
-/// P1.5：批量 upsert bead 向量到 sqlite（INSERT OR REPLACE）。
-fn save_memory_vectors(
-    path: &Path,
-    session_id: &str,
-    model_id: &str,
-    entries: &[(String, Vec<f32>)],
-) {
-    if entries.is_empty() {
-        return;
-    }
-    let Ok(connection) = open_session_connection(path) else {
-        return;
-    };
-    let created_at = unix_timestamp_millis() as i64;
-    for (bead_id, vector) in entries {
-        let blob = runtime::encode_vector(vector);
-        let dim = vector.len() as i64;
-        let _ = connection.execute(
-            "INSERT OR REPLACE INTO memory_vectors(session_id, bead_id, model_id, dim, vec, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            rusqlite::params![session_id, bead_id, model_id, dim, blob, created_at],
-        );
-    }
-    session_db::vectors_upsert_cached(path, session_id, model_id, entries);
-}
-
 /// P1.5：对会话 prompt-eligible（非 L4）记忆做真实语义召回，返回命中 bead id（相似度降序）。
 /// 向量持久化在 sqlite `memory_vectors`（按 model 区分）；缺失才嵌入并落盘，跨重启复用。
 async fn compute_semantic_recall(agent: &AgentSessionDto, query: &str) -> Vec<String> {
@@ -28113,7 +28111,9 @@ async fn compute_semantic_recall(agent: &AgentSessionDto, query: &str) -> Vec<St
                 .map(|(id, _)| id.clone())
                 .zip(embedded.iter().cloned())
                 .collect();
-            save_memory_vectors(&db_path, &agent.id, &used_model, &to_save);
+            if let Err(error) = save_memory_vectors(&db_path, &agent.id, &used_model, &to_save) {
+            diag_log(&format!("本轮使用临时记忆向量，持久化失败。{error}"));
+        }
             for ((id, _), vector) in missing.iter().zip(embedded) {
                 vectors.insert(id.clone(), vector);
             }
@@ -28253,7 +28253,9 @@ async fn build_session_edges(agent: &AgentSessionDto) -> usize {
                 .map(|(id, _)| id.clone())
                 .zip(embedded.iter().cloned())
                 .collect();
-            save_memory_vectors(&db_path, &agent.id, &used_model, &to_save);
+            if let Err(error) = save_memory_vectors(&db_path, &agent.id, &used_model, &to_save) {
+            diag_log(&format!("本轮使用临时记忆向量，持久化失败。{error}"));
+        }
             for ((id, _), vector) in missing.iter().zip(embedded) {
                 vectors.insert(id.clone(), vector);
             }
@@ -28291,7 +28293,10 @@ const MEMORY_CONSOLIDATE_THRESHOLD: f32 = 0.62;
 /// 仅作用于 active/L1·L2/非 pinned 源 bead；幂等（源标 superseded 后下次排除）。返回新产出簇数。
 async fn consolidate_session_memory(agent: &AgentSessionDto) -> usize {
     // 1. 候选：排除已 superseded、pinned，仅取 L1/L2（L0 核心 / L3 产物 / L4 原始不参与）。
-    let superseded = load_superseded_bead_ids(&agent.id);
+    let Some(db_path) = session_store().lock().ok().map(|store| store.path.clone()) else {
+        return 0;
+    };
+    let superseded = load_superseded_bead_ids(&db_path, &agent.id);
     let candidates: Vec<(String, String, f32)> = agent
         .memory_beads
         .iter()
@@ -28307,9 +28312,6 @@ async fn consolidate_session_memory(agent: &AgentSessionDto) -> usize {
         return 0;
     }
     let (_, _, model) = semantic_embedder_config();
-    let Some(db_path) = session_store().lock().ok().map(|store| store.path.clone()) else {
-        return 0;
-    };
 
     // 2. ensure vectors（真 bge-m3，缺失补嵌落盘；与召回/建边共用 memory_vectors）。
     let mut vectors = load_memory_vectors(&db_path, &agent.id, &model);
@@ -28327,7 +28329,9 @@ async fn consolidate_session_memory(agent: &AgentSessionDto) -> usize {
                 .map(|(id, _)| id.clone())
                 .zip(embedded.iter().cloned())
                 .collect();
-            save_memory_vectors(&db_path, &agent.id, &used_model, &to_save);
+            if let Err(error) = save_memory_vectors(&db_path, &agent.id, &used_model, &to_save) {
+            diag_log(&format!("本轮使用临时记忆向量，持久化失败。{error}"));
+        }
             for ((id, _), vector) in missing.iter().zip(embedded) {
                 vectors.insert(id.clone(), vector);
             }
@@ -28353,6 +28357,7 @@ async fn consolidate_session_memory(agent: &AgentSessionDto) -> usize {
 
     // 4. 每簇 → 一条 L3 经验 bead + 收集要 supersede 的源 id。
     let now = unix_timestamp_millis();
+    let Ok(batch) = random_hex_identifier(12, "memory-consolidation") else { return 0; };
     let mut new_beads: Vec<MemoryBeadDto> = Vec::new();
     let mut to_supersede: Vec<String> = Vec::new();
     for (offset, cluster) in clusters.iter().enumerate() {
@@ -28369,7 +28374,7 @@ async fn consolidate_session_memory(agent: &AgentSessionDto) -> usize {
         let rep_summary = usable[rep].1.clone();
         let max_conf = cluster.iter().map(|&i| usable[i].2).fold(0.0_f32, f32::max);
         new_beads.push(MemoryBeadDto {
-            id: format!("bead-{now}-c{offset}"),
+            id: format!("bead-{now}-{batch}-c{offset}"),
             kind: "experience".to_string(),
             layer: "L3".to_string(),
             summary: format!("{rep_summary}（巩固自 {} 条近义记忆）", cluster.len()),
@@ -28387,29 +28392,25 @@ async fn consolidate_session_memory(agent: &AgentSessionDto) -> usize {
     }
     let consolidated = new_beads.len();
 
-    // 5. push L3 beads 到真实 session + 落盘（短暂锁 store，无 await 持锁）。
-    {
-        let Ok(mut store) = session_store().lock() else {
-            return 0;
-        };
-        let Some(session) = store
-            .state
-            .sessions
-            .iter_mut()
-            .find(|session| session.id == agent.id)
-        else {
-            return 0;
-        };
-        for bead in new_beads {
-            session.memory_beads.push(bead);
-        }
-        session.prune_memory_beads();
-        session.updated_at = now;
-        let _ = store.save();
+    // 等待嵌入结果期间，工程、会话和源内容都可能变化。只提交仍匹配的结果。
+    let Ok(mut store) = session_store().lock() else { return 0; };
+    if store.path != db_path { return 0; }
+    let Some(session) = store.state.sessions.iter_mut().find(|s| s.id == agent.id) else {
+        return 0;
+    };
+    for id in &to_supersede {
+        let Some(original) = agent.memory_beads.iter().find(|b| &b.id == id) else { return 0; };
+        if !session.memory_beads.contains(original) { return 0; }
     }
-
-    // 6. 源 bead 标 superseded（独立 sqlite，召回剔除、不删除、可回溯）。
-    mark_beads_superseded(&db_path, &agent.id, &to_supersede);
+    let outputs: Vec<_> = new_beads.iter().map(|b| b.id.clone()).collect();
+    session.memory_beads.extend(new_beads);
+    session.prune_memory_beads();
+    session.updated_at = now;
+    if store.save_with_action(SessionWrite::Consolidate {
+        session: &agent.id, sources: &to_supersede, outputs: &outputs,
+    }).is_err() {
+        return 0;
+    }
     consolidated
 }
 
@@ -30534,7 +30535,7 @@ fn select_context_memory_beads(
         .cloned()
         .collect::<Vec<_>>();
     // C 冲突消解：剔除被取代（superseded）的旧 bead。
-    let superseded = load_superseded_bead_ids(&agent.id);
+    let superseded = load_superseded_bead_ids(&default_session_sqlite_path(), &agent.id);
     let before_superseded_ids = candidates
         .iter()
         .map(|bead| bead.id.clone())
@@ -32781,6 +32782,7 @@ fn looks_like_secret(value: &str) -> bool {
         || value.len() >= 32 && !value.contains(['/', '\\']) && !value.ends_with(".txt")
 }
 
+#[cfg(test)]
 fn persist_auto_memory_beads(messages: &[ChatMessageDto]) {
     persist_auto_memory_beads_at_path(None, messages);
 }
@@ -33006,6 +33008,7 @@ struct PreparedChatDispatch {
     calls_tool: bool,
     reference_context: ChatReferenceContext,
     goal_trigger: Option<PreparedGoalTrigger>,
+    submission: Option<runtime::MessageSubmissionKey>,
     /// 幂等窗口指纹；由包装层写入，明确失败时释放以放行重试。
     dedup_key: Option<u64>,
 }
@@ -36377,7 +36380,9 @@ fn append_goal_trigger_consultation(
             trigger.consultation_required && !roles_ready
         ),
     });
-    record_goal_trigger_consultation_event(db_path, &goal.id, trigger, roles_ready);
+    record_goal_trigger_consultation_event(
+        db_path, &goal.id, trigger, roles_ready, goal.originating_user_msg_id.as_deref(),
+    )?;
     Ok(vec![message])
 }
 
@@ -36533,14 +36538,11 @@ fn record_goal_trigger_consultation_event(
     goal_id: &str,
     trigger: &PreparedGoalTrigger,
     roles_ready: bool,
-) {
-    let Ok(connection) = open_session_connection(db_path) else {
-        return;
-    };
-    if initialize_session_schema(&connection).is_err() {
-        return;
-    }
-    let _ = insert_goal_event_connection(
+    originating_user_msg_id: Option<&str>,
+) -> ApiResult<()> {
+    let connection = open_session_connection(db_path).map_err(sqlite_api_error)?;
+    initialize_session_schema(&connection).map_err(sqlite_api_error)?;
+    insert_goal_event_connection(
         &connection,
         goal_id,
         "goal-role-consultation",
@@ -36551,8 +36553,10 @@ fn record_goal_trigger_consultation_event(
             "candidate_sessions": trigger.candidate_sessions,
             "roles_ready": roles_ready,
             "reason": trigger.reason,
+            "originating_user_msg_id": originating_user_msg_id,
         }),
-    );
+    ).map_err(sqlite_api_error)?;
+    Ok(())
 }
 
 fn tool_messages_from_summary(
@@ -37481,9 +37485,9 @@ async fn invoke_through_runtime_for_session_in_workspace(
         }
     } else { None };
 
-    let timeout_ms = tool_timeout_ms_for(name, input);
-    let outcome = runtime_tool_supervision::execute_with_executor(invoke.clone(), workspace_root.clone(),
-        timeout_ms, chat_room_id.map(str::to_string), plugin_executor).await;
+    let outcome = runtime_tool_supervision::execute(
+        invoke.clone(), workspace_root.clone(), chat_room_id.map(str::to_string), plugin_executor,
+    ).await;
 
     diagnostics::info(
         "perm",
@@ -37538,15 +37542,6 @@ async fn invoke_through_runtime_for_session_in_workspace(
     outcome
 }
 
-async fn execute_runtime_tool_with_timeout(
-    invoke: ToolInvoke,
-    workspace_root: PathBuf,
-    timeout_ms: u64,
-    chat_room_id: Option<String>,
-) -> ToolOutcome {
-    runtime_tool_supervision::execute(invoke, workspace_root, timeout_ms, chat_room_id).await
-}
-
 fn execute_runtime_tool_blocking(
     invoke: ToolInvoke,
     workspace_root: PathBuf,
@@ -37566,7 +37561,6 @@ fn execute_runtime_tool_blocking_with_executor(
     scheduled_grant: Option<Arc<scheduled_execution::ScheduledExecutionGrant>>,
     exec: &dyn ToolInvocationExecutor,
 ) -> ToolOutcome {
-    tools::set_project_config_root(Some(workspace_root.clone()));
     if let Some(policy) = devin_acp::bridge::worker_policy() {
         if let Some(outcome) = policy.gate(&invoke, &workspace_root) { return outcome; }
     }
@@ -39149,9 +39143,9 @@ fn target_name(target: UiTargetKind) -> &'static str {
     }
 }
 
-async fn git_output<const N: usize>(args: [&str; N]) -> Option<String> {
+async fn git_output<const N: usize>(workspace: &Path, args: [&str; N]) -> Option<String> {
     let mut command = Command::new("git");
-    command.args(args);
+    command.current_dir(workspace).args(args);
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW);
 
@@ -39682,8 +39676,12 @@ impl SessionStore {
     }
 
     fn save_with_config_operation(&mut self, config_operation: Option<&str>) -> ApiResult<()> {
+        self.save_with_action(config_operation.map_or(SessionWrite::Plain, SessionWrite::Config))
+    }
+
+    fn save_with_action(&mut self, action: SessionWrite<'_>) -> ApiResult<()> {
         // 未改变的启动/刷新不触发写事务；缓存淘汰不删除数据库历史。
-        if config_operation.is_none() && self.history_edits.is_empty()
+        if matches!(action, SessionWrite::Plain) && self.history_edits.is_empty()
             && self.committed_state.as_ref() == Some(&self.state) {
             self.enforce_capacity();
             self.committed_state = Some(self.state.clone());
@@ -39697,13 +39695,13 @@ impl SessionStore {
                 writer.claim_epoch(&mut connection).map_err(|message| api_error(StatusCode::CONFLICT, &message))?;
                 self.writer = Some(writer);
             }
-            if config_operation.is_none() {
+            if !matches!(action, SessionWrite::Config(_)) {
                 session_config_journal::ensure_resolved(&self.path)
                     .map_err(|message| api_error(StatusCode::CONFLICT, &message))?;
             }
             let epoch = self.writer.as_ref().unwrap().epoch()
                 .map_err(|message| api_error(StatusCode::CONFLICT, &message))?;
-            save_session_state_to_sqlite_with_epoch(&self.path, &self.state, self.capacity, &self.history_edits, Some(epoch), config_operation, self.committed_state.as_ref())
+            save_session_state_to_sqlite_with_epoch(&self.path, &self.state, self.capacity, &self.history_edits, Some(epoch), self.committed_state.as_ref(), action)
         })();
         if let Err(error) = result {
             // 所有可见读写都持有同一存储锁；失败时撤销缓存暂存，禁止幽灵消息流入下一次提交。
@@ -42104,21 +42102,6 @@ impl SessionStore {
         Ok(summary)
     }
 
-    fn activate_chat_room(&mut self, room_id: &str) -> ApiResult<ChatRoomSummaryDto> {
-        if is_scheduled_task_system_room(room_id) {return Err(api_error(StatusCode::BAD_REQUEST,"历史定时任务消息请在任务页查看"));}
-        let Some(position) = self
-            .state
-            .chat_rooms
-            .iter()
-            .position(|room| room.id == room_id)
-        else {
-            return Err(api_error(StatusCode::NOT_FOUND, "聊天室不存在"));
-        };
-        self.state.active_chat_room_id = Some(room_id.to_string());
-        self.save()?;
-        Ok(self.state.chat_rooms[position].summary(true))
-    }
-
     fn update_chat_room(
         &mut self,
         room_id: &str,
@@ -43359,6 +43342,17 @@ impl SessionStore {
         targets: &[AgentSessionDto],
         messages: Vec<ChatMessageDto>,
     ) -> ApiResult<usize> {
+        self.append_chat_dispatch_with_join(chat_room_id, conversation_session_id, targets, messages, None)
+    }
+
+    fn append_chat_dispatch_with_join(
+        &mut self,
+        chat_room_id: &str,
+        conversation_session_id: Option<&str>,
+        targets: &[AgentSessionDto],
+        messages: Vec<ChatMessageDto>,
+        join: Option<chat_submissions::Join<'_>>,
+    ) -> ApiResult<usize> {
         if messages.is_empty() {
             return Ok(0);
         }
@@ -43375,7 +43369,7 @@ impl SessionStore {
             }
         }
         if changed {
-            self.save()?;
+            self.save_with_action(join.map_or(SessionWrite::Plain, SessionWrite::Join))?;
             Ok(1)
         } else {
             Ok(0)
@@ -43556,11 +43550,17 @@ impl SessionStore {
         let signature = memory_bead_signature(&layer, &kind, &source, &summary);
         let now = unix_timestamp_millis();
 
-        if let Some(existing) = session
-            .memory_beads
-            .iter_mut()
-            .find(|bead| bead.signature() == signature)
-        {
+        let entity = payload.entity_key.as_deref().map(str::trim).filter(|key| !key.is_empty());
+        let mut duplicate = session.memory_beads.iter().position(|bead| bead.signature() == signature);
+        if let (Some(key), Some(_)) = (entity, duplicate) {
+            let ids = memory_index_store::entity_bead_ids(&self.path, session_id, key)
+                .map_err(sqlite_api_error)?;
+            duplicate = session.memory_beads.iter().position(|bead| {
+                ids.contains(&bead.id) && bead.signature() == signature
+            });
+        }
+        if let Some(index) = duplicate {
+            let existing = &mut session.memory_beads[index];
             existing.pinned = existing.pinned || payload.pinned.unwrap_or(false);
             existing.confidence = existing.confidence.max(
                 payload
@@ -43569,13 +43569,17 @@ impl SessionStore {
                     .clamp(0.0, 1.0),
             );
             existing.created_at = existing.created_at.max(now);
+            let bead_id = existing.id.clone();
             session.updated_at = now;
             let response = session_beads_response(session, is_active);
-            self.save()?;
+            // 用户把规则从 A 改为 B，再改回 A，也必须原子地恢复 A 的生效状态。
+            self.save_with_action(SessionWrite::memory(session_id, entity, &bead_id))?;
             return Ok(Json(response));
         }
 
-        let bead_id = format!("bead-{}", unix_timestamp_millis());
+        let suffix = random_hex_identifier(12, "memory-bead")
+            .map_err(|message| api_error(StatusCode::INTERNAL_SERVER_ERROR, &message))?;
+        let bead_id = format!("bead-{now}-{suffix}");
         let bead = MemoryBeadDto {
             id: bead_id.clone(),
             kind,
@@ -43593,17 +43597,9 @@ impl SessionStore {
         session.memory_beads.push(bead);
         session.prune_memory_beads();
         session.updated_at = now;
-        // C 冲突消解（安全版）：仅显式提供 entity_key 时取代同实体旧 active bead（零误删）。
-        if let Some(entity_key) = payload
-            .entity_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            record_entity_supersede(session_id, entity_key, &bead_id);
-        }
+        let action = SessionWrite::memory(session_id, entity, &bead_id);
         let response = session_beads_response(session, is_active);
-        self.save()?;
+        self.save_with_action(action)?;
         Ok(Json(response))
     }
 
@@ -43787,11 +43783,16 @@ fn initialize_session_schema(connection: &Connection) -> rusqlite::Result<()> {
             "SELECT session_id,id,origin_message_id,origin_table FROM memory_beads LIMIT 0",
             "SELECT active_run_id,claim_token,retry_count,human_ack FROM goal_phases LIMIT 0",
             "SELECT id,state FROM runtime_runs LIMIT 0",
+            "INSERT INTO chat_submissions(scope,client_message_id,content_digest,run_id,turn_id) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(scope,client_message_id) DO NOTHING",
             "SELECT record_seq,record_subject FROM fact_log_records LIMIT 0",
             "SELECT provider_tool_call_id,source_request_key FROM tool_calls LIMIT 0",
             "SELECT id,workspace_id,spec_json,state,run_id FROM execution_index LIMIT 0",
             "SELECT room_id,session_id,todos_json,source,revision FROM chat_room_todos LIMIT 0",
             "SELECT scope_id,session_id,seq,summary FROM context_fold_blocks LIMIT 0",
+            // 仅 prepare，确保按任务限定的唯一键存在，不实际插入。
+            "INSERT INTO fusion_work_items(task_id,id) VALUES(?1,?2) ON CONFLICT(task_id,id) DO NOTHING",
+            "SELECT decision_id,state,finished_at FROM fusion_decision_resumes LIMIT 0",
+            "SELECT id,claimed_run_id,delivered_run_id FROM fusion_recovery_notices LIMIT 0",
         ] { connection.prepare(query)?; }
         Ok(())
     })
@@ -43922,6 +43923,10 @@ fn apply_session_schema_steps(connection: &Connection) -> rusqlite::Result<()> {
     context_fold::apply_session_migration_v32(connection)?;
     // F02／F03：恢复通知与决策续跑待办。
     fusion::store::apply_session_migration_v33(connection)?;
+    // 通知投递归属与续跑终态。
+    fusion::store::apply_session_migration_v34(connection)?;
+    fusion::store::apply_session_migration_v35(connection)?;
+    chat_submissions::migrate(connection)?;
     Ok(())
 }
 
@@ -44193,7 +44198,7 @@ fn apply_session_migration_v20(connection: &Connection) -> rusqlite::Result<()> 
 /// 断言"阶梯已完整应用"的测试请引用本常量，不要硬编码数字。
 /// **注意**：各步的推进守卫必须写"本步自己的版本号"（`current < 21` / `current < 22` …），
 /// 不得写成 `current < SESSION_SCHEMA_VERSION`——后者会让已迁移的库被前面的步骤**回写**成旧版本号。
-pub(crate) const SESSION_SCHEMA_VERSION: i64 = 33;
+pub(crate) const SESSION_SCHEMA_VERSION: i64 = 36;
 
 /// 事实日志表（第二轮裁决第 2 项）：由迁移阶梯统一创建，**禁止**在请求里自行 CREATE/ALTER。
 ///
@@ -44538,16 +44543,6 @@ fn chat_room_capabilities_sqlite(
         .map(|record| record.unwrap_or((true, true, true)))
 }
 
-fn delete_chat_room_diagnostics_sqlite(path: &Path, room_id: &str) -> rusqlite::Result<()> {
-    let connection = open_session_connection(path)?;
-    initialize_session_schema(&connection)?;
-    connection.execute(
-        "DELETE FROM chat_room_diagnostics WHERE room_id = ?1",
-        params![room_id],
-    )?;
-    Ok(())
-}
-
 /// REQ-WEB-SESSION-007 / REQ-MEM-006：Schema v2 迁移。
 ///
 /// - `memory_beads` 增加 `origin_message_id / origin_table / token_count`。
@@ -44852,50 +44847,6 @@ fn apply_session_migration_v9(connection: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// C 冲突消解（安全版）：新 bead 取代同 `entity_key` 的旧 active bead（仅显式 entity_key 触发，零误删）。
-fn record_entity_supersede(session_id: &str, entity_key: &str, new_bead_id: &str) {
-    let path = default_session_sqlite_path();
-    let Ok(connection) = open_session_connection(&path) else {
-        return;
-    };
-    let now = unix_timestamp_millis() as i64;
-    let _ = connection.execute(
-        "UPDATE memory_meta SET status='superseded', updated_at=?1 \
-         WHERE session_id=?2 AND entity_key=?3 AND status='active' AND bead_id<>?4",
-        rusqlite::params![now, session_id, entity_key, new_bead_id],
-    );
-    let _ = connection.execute(
-        "INSERT OR REPLACE INTO memory_meta(session_id, bead_id, entity_key, status, updated_at) \
-         VALUES (?1, ?2, ?3, 'active', ?4)",
-        rusqlite::params![session_id, new_bead_id, entity_key, now],
-    );
-    session_db::superseded_cache_invalidate(&path, session_id);
-}
-
-/// C 冲突消解：读取会话中被取代（superseded）的 bead id 集合，召回时剔除。
-fn load_superseded_bead_ids(session_id: &str) -> HashSet<String> {
-    let path = default_session_sqlite_path();
-    if let Some(cached) = session_db::cached_superseded_bead_ids(&path, session_id) {
-        return cached;
-    }
-    let mut set = HashSet::new();
-    let Ok(connection) = open_session_connection(&path) else {
-        return set;
-    };
-    let Ok(mut stmt) = connection
-        .prepare("SELECT bead_id FROM memory_meta WHERE session_id = ?1 AND status = 'superseded'")
-    else {
-        return set;
-    };
-    if let Ok(rows) = stmt.query_map(rusqlite::params![session_id], |row| row.get::<_, String>(0)) {
-        for id in rows.flatten() {
-            set.insert(id);
-        }
-    }
-    session_db::store_superseded_bead_ids(&path, session_id, set.clone());
-    set
-}
-
 /// Schema v10（E 关联图）：新增 `memory_edges` 表，持久化记忆 bead 间的语义相似边。
 fn apply_session_migration_v10(connection: &Connection) -> rusqlite::Result<()> {
     let current: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -44992,31 +44943,6 @@ fn load_edge_neighbors(path: &Path, session_id: &str, ids: &HashSet<String>) -> 
             .then_with(|| a.0.cmp(&b.0))
     });
     ranked
-}
-
-/// D 巩固晋升：把一组源 bead 直接标记为 superseded（被巩固，召回剔除但**不删除、可回溯**）。
-/// 复用 C 的 `memory_meta` 表；幂等（UPDATE 已存在行 + INSERT OR IGNORE 新行，不产生重复）。
-fn mark_beads_superseded(path: &Path, session_id: &str, bead_ids: &[String]) {
-    if bead_ids.is_empty() {
-        return;
-    }
-    let Ok(connection) = open_session_connection(path) else {
-        return;
-    };
-    let now = unix_timestamp_millis() as i64;
-    for bead_id in bead_ids {
-        let _ = connection.execute(
-            "UPDATE memory_meta SET status='superseded', updated_at=?3 \
-             WHERE session_id=?1 AND bead_id=?2",
-            rusqlite::params![session_id, bead_id, now],
-        );
-        let _ = connection.execute(
-            "INSERT OR IGNORE INTO memory_meta(session_id, bead_id, entity_key, status, updated_at) \
-             VALUES (?1, ?2, NULL, 'superseded', ?3)",
-            rusqlite::params![session_id, bead_id, now],
-        );
-    }
-    session_db::superseded_mark_cached(path, session_id, bead_ids);
 }
 
 fn ensure_session_column(
@@ -45833,7 +45759,18 @@ fn mark_goal_phase_dispatch_in_doubt(claim: &GoalPhaseClaim, reason: &str) -> Ap
 
 /// 创建聊天 durable run。run 行与 `run.accepted` 必须在同一个 Immediate 事务中提交，
 /// 事务提交前不向广播总线发送任何事件。
+#[cfg(test)]
 fn create_chat_runtime_run_sqlite(
+    path: &Path, run_id: &str, claim_token: &str, workspace_id: &str, session_id: Option<&str>,
+    chat_room_id: &str, turn_id: &str,
+) -> ApiResult<RuntimeRunRecord> {
+    match admit_chat_runtime_run(path, run_id, claim_token, workspace_id, session_id, chat_room_id, turn_id, None)? {
+        Admission::New(run) => Ok(run),
+        Admission::Replay(_) => unreachable!("无提交 ID 的旧调用不会命中收据"),
+    }
+}
+
+fn admit_chat_runtime_run(
     path: &Path,
     run_id: &str,
     claim_token: &str,
@@ -45841,9 +45778,10 @@ fn create_chat_runtime_run_sqlite(
     session_id: Option<&str>,
     chat_room_id: &str,
     turn_id: &str,
-) -> rusqlite::Result<RuntimeRunRecord> {
-    let mut connection = open_session_connection(path)?;
-    initialize_session_schema(&connection)?;
+    submission: Option<&runtime::MessageSubmissionKey>,
+) -> ApiResult<Admission<RuntimeRunRecord>> {
+    let mut connection = open_session_connection(path).map_err(sqlite_api_error)?;
+    initialize_session_schema(&connection).map_err(sqlite_api_error)?;
     let now = u64_to_i64(unix_timestamp_millis());
     let run = RuntimeRunRecord {
         id: run_id.to_string(),
@@ -45867,8 +45805,14 @@ fn create_chat_runtime_run_sqlite(
         finished_at: None,
     };
     let transaction =
-        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    insert_runtime_run_connection(&transaction, &run)?;
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(sqlite_api_error)?;
+    if let Some(key) = submission {
+        if let Some(receipt) = chat_submissions::lookup(&transaction, key)? {
+            return Ok(Admission::Replay(receipt));
+        }
+        chat_submissions::insert(&transaction, key, run_id, turn_id)?;
+    }
+    insert_runtime_run_connection(&transaction, &run).map_err(sqlite_api_error)?;
     let event = append_runtime_run_event_deferred(
         &transaction,
         run_id,
@@ -45877,10 +45821,10 @@ fn create_chat_runtime_run_sqlite(
             "kind": "chat_turn",
             "legacy_turn_id": turn_id,
         }),
-    )?;
-    transaction.commit()?;
+    ).map_err(sqlite_api_error)?;
+    transaction.commit().map_err(sqlite_api_error)?;
     broadcast_runtime_run_event(event);
-    Ok(run)
+    Ok(Admission::New(run))
 }
 
 /// worker 启动时仅允许自己的 accepted run CAS 为 running，并在 commit 后追加 started 事件。
@@ -46700,25 +46644,19 @@ fn load_chat_room_messages(
     connection: &Connection,
     room_id: &str,
 ) -> rusqlite::Result<Vec<PersistedChatMessage>> {
-    let cache_path = connection.path().map(std::path::PathBuf::from);
-    if let Some(path) = cache_path.as_deref() {
-        if let Some(cached) = session_db::cached_room_messages(path, room_id) {
-            return Ok(cached);
-        }
+    let load = || {
+        let mut stmt = connection.prepare(
+            "SELECT id, author, role, target, content, kind, attachments_json, created_at
+             FROM chat_room_messages WHERE room_id=?1 ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map(params![room_id], persisted_message_from_row)?;
+        collect_messages(rows)
+    };
+    // 事务内必须读自己的 SQLite 快照，不能发布尚未提交的消息。内存库也不能共用空路径。
+    if let Some(path) = connection.path().filter(|p| !p.is_empty() && connection.is_autocommit()) {
+        return session_snapshots::room_messages(Path::new(path), room_id, load);
     }
-    let mut stmt = connection.prepare(
-        r#"
-        SELECT id, author, role, target, content, kind, attachments_json, created_at
-        FROM chat_room_messages
-        WHERE room_id = ?1
-        ORDER BY created_at, id
-        "#,
-    )?;
-    let messages = collect_messages(stmt.query_map(params![room_id], persisted_message_from_row)?)?;
-    if let Some(path) = cache_path.as_deref() {
-        session_db::store_room_messages(path, room_id, messages.clone());
-    }
-    Ok(messages)
+    load()
 }
 
 fn collect_messages<I>(rows: I) -> rusqlite::Result<Vec<PersistedChatMessage>>
@@ -51792,7 +51730,7 @@ fn insert_goal_phase_messages_transaction(
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
     // 外层事务提交点才可知成败；冷路径宁可全失效，也不留脏缓存。
-    session_db::room_messages_invalidate_everywhere();
+    session_snapshots::room_messages_invalidate_everywhere();
     Ok(())
 }
 
@@ -51874,6 +51812,9 @@ fn delete_chat_room_sqlite(
     let attachment_file_names =
         attachment_file_names_for_message_ids(&tx, "chat_room_messages", message_ids)
             .map_err(sqlite_api_error)?;
+    // 房间和诊断属于同一个会话库。不能在删除后按全局工程再清理一次。
+    tx.execute("DELETE FROM chat_room_diagnostics WHERE room_id = ?1", params![room_id])
+        .map_err(sqlite_api_error)?;
     tx.execute("DELETE FROM chat_rooms WHERE id = ?1", params![room_id])
         .map_err(sqlite_api_error)?;
     // 显式删除该房间清单：不能依赖外键级联——save 路径在 foreign_keys=OFF 下删房间。
@@ -51895,7 +51836,7 @@ fn delete_chat_room_sqlite(
     )
     .map_err(sqlite_api_error)?;
     tx.commit().map_err(sqlite_api_error)?;
-    session_db::room_messages_invalidate_all(path);
+    session_snapshots::room_messages_invalidate_all(path);
     gc_unreferenced_attachment_files(&connection, attachment_dir, attachment_file_names)
 }
 
@@ -51929,7 +51870,7 @@ fn delete_chat_room_message_sqlite(
     )
     .map_err(sqlite_api_error)?;
     tx.commit().map_err(sqlite_api_error)?;
-    session_db::room_messages_invalidate(path, room_id);
+    session_snapshots::room_messages_invalidate(path, room_id);
     gc_unreferenced_attachment_files(&connection, attachment_dir, attachment_file_names)
 }
 
@@ -51986,7 +51927,7 @@ fn clear_chat_room_messages_sqlite(
     )
     .map_err(sqlite_api_error)?;
     tx.commit().map_err(sqlite_api_error)?;
-    session_db::room_messages_invalidate(path, room_id);
+    session_snapshots::room_messages_invalidate(path, room_id);
     for session_id in todo_sessions {
         broadcast_tool_event(ToolEvent::TodosChanged {
             room_id: room_id.to_string(),
@@ -52059,13 +52000,13 @@ fn save_session_state_to_sqlite_with_edits(
     path: &Path, state: &PersistedSessionState, capacity: SessionStoreCapacity,
     edits: &[history_persistence::HistoryEdit],
 ) -> ApiResult<()> {
-    save_session_state_to_sqlite_with_epoch(path, state, capacity, edits, None, None, None)
+    save_session_state_to_sqlite_with_epoch(path, state, capacity, edits, None, None, SessionWrite::Plain)
 }
 
 fn save_session_state_to_sqlite_with_epoch(
     path: &Path, state: &PersistedSessionState, capacity: SessionStoreCapacity,
-    edits: &[history_persistence::HistoryEdit], expected_epoch: Option<u64>, config_operation: Option<&str>,
-    previous: Option<&PersistedSessionState>,
+    edits: &[history_persistence::HistoryEdit], expected_epoch: Option<u64>,
+    previous: Option<&PersistedSessionState>, action: SessionWrite<'_>,
 ) -> ApiResult<()> {
     let started = Instant::now();
     diag!(
@@ -52410,28 +52351,34 @@ fn save_session_state_to_sqlite_with_epoch(
     history_persistence::apply(&tx, edits).map_err(sqlite_api_error)?;
     let removed_orphan_room_messages =
         history_persistence::remove_orphans(&tx).map_err(sqlite_api_error)?;
-    if let Some(operation) = config_operation {
-        session_config_journal::commit(&tx, operation)
-            .map_err(|message| api_error(StatusCode::CONFLICT, &message))?;
-    }
+    action.apply(&tx)?;
     tx.commit().map_err(sqlite_api_error)?;
+    action.committed(path);
+    if let Some(previous) = previous {
+        for old in &previous.sessions {
+            if !state.sessions.iter().any(|current| current.id == old.id) {
+                session_snapshots::invalidate_vectors(path, &old.id);
+                session_snapshots::invalidate_superseded(path, &old.id);
+            }
+        }
+    }
     {
         // apply/remove_orphans 的房消息删除不在 diff 写入集合内，提交后按房失效；
         // 孤儿清扫真删到行时才整库失效，常规 save（0 行）不付出重建成本。
         for edit in edits {
             if let history_persistence::HistoryEdit::Message { room: true, parent_id, .. } = edit {
-                session_db::room_messages_invalidate(path, parent_id);
+                session_snapshots::room_messages_invalidate(path, parent_id);
             }
         }
         if removed_orphan_room_messages > 0 {
-            session_db::room_messages_invalidate_all(path);
+            session_snapshots::room_messages_invalidate_all(path);
         }
         let mut by_room: HashMap<String, Vec<PersistedChatMessage>> = HashMap::new();
         for (room_id, message) in written_room_messages {
             by_room.entry(room_id).or_default().push(message);
         }
         for (room_id, messages) in by_room {
-            session_db::room_messages_upsert_cached(path, &room_id, messages);
+            session_snapshots::room_messages_upsert_cached(path, &room_id, messages);
         }
     }
     diag!(
@@ -55794,6 +55741,8 @@ struct SelfUpdatePlanResponse {
 
 #[derive(Debug, Deserialize)]
 struct SendMessageRequest {
+    #[serde(default)]
+    client_message_id: Option<String>,
     #[serde(default)]
     expected_workspace_id: Option<String>,
     /// 提交时可见原生面板的后端偏好；不是输入权限或宿主身份凭证。
@@ -63009,6 +62958,7 @@ pub(crate) mod tests {
             active_chat_room_id: Some("semantic-hotkey-room".to_string()),
         });
         let dispatch = super::prepare_chat_dispatch(super::SendMessageRequest {
+            client_message_id: None,
             expected_workspace_id: None,
             native_browser_panel: false,
             session_id: Some("semantic-hotkey-fixture".to_string()),
@@ -63296,6 +63246,7 @@ pub(crate) mod tests {
         });
 
         let prepared = super::prepare_chat_dispatch(super::SendMessageRequest {
+            client_message_id: None,
             expected_workspace_id: None,
             native_browser_panel: false,
             session_id: Some("agent-a".to_string()),
@@ -63558,6 +63509,7 @@ pub(crate) mod tests {
     fn chat_dedup_release_allows_retry_after_failure_but_keeps_weak_network_window() {
         let _guard = config_test_guard();
         let payload = super::SendMessageRequest {
+            client_message_id: None,
             expected_workspace_id: None,
             native_browser_panel: false,
             session_id: Some("dedup-release-session".to_string()),
@@ -63606,6 +63558,7 @@ pub(crate) mod tests {
         });
 
         let prepared = super::prepare_chat_dispatch(super::SendMessageRequest {
+            client_message_id: None,
             expected_workspace_id: None,
             native_browser_panel: false,
             session_id: Some("agent-a".to_string()),
@@ -63850,6 +63803,7 @@ pub(crate) mod tests {
         });
 
         let prepared = super::prepare_chat_dispatch(super::SendMessageRequest {
+            client_message_id: None,
             expected_workspace_id: None,
             native_browser_panel: false,
             session_id: Some("agent-commander".to_string()),
@@ -63902,6 +63856,7 @@ pub(crate) mod tests {
             active_chat_room_id: Some("room-goal-consult".to_string()),
         });
         let prepared = super::prepare_chat_dispatch(super::SendMessageRequest {
+            client_message_id: None,
             expected_workspace_id: None,
             native_browser_panel: false,
             session_id: Some("agent-commander".to_string()),
@@ -64004,7 +63959,8 @@ pub(crate) mod tests {
             }],
             active_chat_room_id: Some("room-goal-ready".to_string()),
         });
-        let prepared = super::prepare_chat_dispatch(super::SendMessageRequest {
+        let mut prepared = super::prepare_chat_dispatch(super::SendMessageRequest {
+            client_message_id: None,
             expected_workspace_id: None,
             native_browser_panel: false,
             session_id: Some("agent-planner".to_string()),
@@ -64016,6 +63972,8 @@ pub(crate) mod tests {
             attachments: None,
         })
         .expect("prepare dispatch");
+        prepared.db_path = db_path.clone();
+        prepared.workspace_id = "ws-goal-ready".into();
         let mut messages = prepared.messages.clone();
         let mut tasks = Vec::new();
 
@@ -64054,6 +64012,42 @@ pub(crate) mod tests {
         );
         assert_eq!(goals[0].phases[1].depends_on, vec!["plan".to_string()]);
         assert_eq!(goals[0].phases[2].depends_on, vec!["implement".to_string()]);
+
+        // 走实际协商事件和接纳来源，验证完成后确有一次启动。只进入单线程运行时，
+        // 不轮询后台 worker，避免执行模型或工具，再模拟重连重复通知。
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _entered = runtime.enter();
+        let super::chat_submissions::Admission::New(mut run) =
+            super::chat_run_admission::accept(&prepared, "chat").expect("接纳聊天")
+        else {
+            panic!("首次接纳不能回放");
+        };
+        let id = &goals[0].id;
+        let notify = |run_id: &str| {
+            super::chat_goal_start::after_chat(
+                super::chat_goal_start::Source::capture(&prepared),
+                run_id,
+                super::ChatTurnStatus::Completed,
+            );
+        };
+        notify(&run.run_id);
+        assert!(!super::goal_loop_status(id).running);
+        assert!(super::start_chat_runtime_run_sqlite(&db_path, &run.run_id, &run.claim_token).unwrap());
+        assert_eq!(run.guard.finish(super::ChatTurnStatus::Completed), super::ChatTurnStatus::Completed);
+        notify(&run.run_id);
+        assert!(super::goal_loop_status(id).running);
+        super::finish_goal_loop_status_scoped("ws-goal-ready", id, 0, "测试终止".into());
+        notify(&run.run_id);
+        assert!(!super::goal_loop_status(id).running);
+        let conn = super::open_session_connection(&db_path).unwrap();
+        for event in ["goal-chat-start-claimed", "goal-loop-started"] {
+            let count: i64 = conn.query_row(
+                "SELECT count(*) FROM goal_events WHERE goal_id=?1 AND event_type=?2",
+                rusqlite::params![id, event],
+                |row| row.get(0),
+            ).unwrap();
+            assert_eq!(count, 1, "{event}");
+        }
     }
 
     #[test]
@@ -64116,6 +64110,7 @@ pub(crate) mod tests {
             active_chat_room_id: Some("room-current-commander".to_string()),
         });
         let prepared = super::prepare_chat_dispatch(super::SendMessageRequest {
+            client_message_id: None,
             expected_workspace_id: None,
             native_browser_panel: false,
             session_id: Some("agent-active".to_string()),
@@ -78529,7 +78524,13 @@ attach: last_assistant
             .expect("seed session");
         drop(connection);
 
-        super::mark_beads_superseded(&db, "s1", &["bead-x".to_string(), "bead-y".to_string()]);
+        let mark = |ids: &[String]| {
+            let mut connection = super::open_session_connection(&db).unwrap();
+            let tx = connection.transaction().unwrap();
+            super::memory_index_store::mark_beads_superseded(&tx, "s1", ids).unwrap();
+            tx.commit().unwrap();
+        };
+        mark(&["bead-x".to_string(), "bead-y".to_string()]);
         let connection = super::open_session_connection(&db).expect("reopen");
         let count: i64 = connection
             .query_row(
@@ -78541,7 +78542,7 @@ attach: last_assistant
         assert_eq!(count, 2);
 
         // 幂等：再次标记 bead-x 不新增行。
-        super::mark_beads_superseded(&db, "s1", &["bead-x".to_string()]);
+        mark(&["bead-x".to_string()]);
         let count_again: i64 = connection
             .query_row(
                 "SELECT COUNT(*) FROM memory_meta WHERE session_id='s1' AND status='superseded'",
@@ -85562,16 +85563,10 @@ attach: last_assistant
             assert!(cleanup_source.contains(token), "流式标记清理契约缺失：{token}");
         }
 
-        let stream_start = WEB_APP_JS
-            .find("async function streamChat(payload, { signal } = {})")
-            .expect("聊天室 SSE 函数必须存在");
-        let stream_end = stream_start
-            + WEB_APP_JS[stream_start..]
-                .find("function parseSseFrame(frame)")
-                .expect("聊天室 SSE 函数必须有明确边界");
-        let stream_source = &WEB_APP_JS[stream_start..stream_end];
-        assert!(stream_source.contains("clearChatStreamingMarkers();"));
-        assert!(stream_source.contains("if (error?.name === \"AbortError\") throw error;"));
+        // 断流和中断行为由 tests/chat-delivery.test.cjs 驱动页面函数验证。
+        assert!(WEB_APP_JS.contains("window.CoolzhuChatDelivery.stream(payload, signal"));
+        assert!(WEB_APP_JS.contains("if (scope.current()) clearChatStreamingMarkers();"));
+        assert!(WEB_APP_JS.contains("if (error?.name === \"AbortError\")"));
 
         let event_start = WEB_APP_JS
             .find("function handleChatStreamEvent({ event, data })")
@@ -85600,7 +85595,7 @@ attach: last_assistant
                 .find("async function interruptActiveChatTurn")
                 .expect("聊天室发送函数必须有明确边界");
         let send_source = &WEB_APP_JS[send_start..send_end];
-        assert!(send_source.contains("} finally {\n    clearChatStreamingMarkers();"));
+        assert!(send_source.contains("} finally {\n    if (scope.current()) clearChatStreamingMarkers();"));
     }
 
     #[test]
@@ -87201,7 +87196,8 @@ attach: last_assistant
         assert!(WEB_APP_JS.contains("/api/diagnostics/functional"));
         assert!(WEB_APP_JS.contains("完全访问未完成双重确认"));
         assert!(WEB_APP_JS.contains("/diagnostics`"));
-        assert!(WEB_APP_JS.contains("流式响应中断，未自动递归重试"));
+        assert!(WEB_APP_JS.contains("无法确认服务端是否已接收本轮消息，请先刷新核对。未自动重发。"));
+        assert!(WEB_APP_JS.contains("requestJson(window.CoolzhuChatDelivery.receiptUrl(payload))"));
     }
 
     #[test]
@@ -88631,7 +88627,7 @@ attach: last_assistant
         assert!(WEB_APP_JS.contains("renderChatMessageText(content, message.content || \"\", {"));
         assert!(WEB_APP_JS.contains("renderChatMessageText(content, nextText, {"));
         assert!(WEB_APP_JS.contains(
-            "if (shouldRenderCompletedMessage(message)) upsertMessage(message, { sessionId: activeSessionId });"
+            "if (shouldRenderCompletedMessage(message)) upsertMessage(message, { sessionId: scope.session_id });"
         ));
         assert!(WEB_APP_JS.contains("else window.CoolzhuChatExperience?.intercept(message);"));
     }
@@ -88815,20 +88811,11 @@ attach: last_assistant
     }
 
     #[test]
-    fn web_frontend_chat_send_refreshes_goals_after_goal_trigger() {
-        assert!(
-            WEB_APP_JS.contains("renderTaskList(donePayload.tasks);\n    await refreshGoals();")
-        );
-        assert!(WEB_APP_JS.contains("renderTaskList(result.tasks);\n  await refreshGoals();"));
-    }
-
-    #[test]
-    fn web_frontend_auto_starts_chat_triggered_ready_goal_loop() {
-        assert!(WEB_APP_JS.contains("const autoStartedGoalLoopIds = new Set();"));
-        assert!(WEB_APP_JS.contains("function autoStartReadyGoalLoops"));
-        assert!(WEB_APP_JS.contains("function goalReadyForAutoLoop"));
-        assert!(WEB_APP_JS.contains("/loop/start"));
-        assert!(WEB_APP_JS.contains("await autoStartReadyGoalLoops();"));
+    fn web_frontend_chat_refreshes_goals_without_scheduling_from_the_list() {
+        assert!(WEB_APP_JS.contains("await refreshAfterChat(scope, terminal)"));
+        assert!(WEB_APP_JS.contains("updates.push(refreshGoals())"));
+        assert!(!WEB_APP_JS.contains("autoStartReadyGoalLoops"));
+        assert!(!WEB_APP_JS.contains("goalReadyForAutoLoop"));
     }
 
     #[test]
@@ -94879,5 +94866,16 @@ mod live_visibility_021_tests {
         assert_eq!(db_room_ids(&db, "r2"), ["live-t1b-a"]);
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// F03 复审（Agnes 真模型）：并发工具子任务需要在**显式**的工作线程栈预算上运行。
+    ///
+    /// 默认 2 MiB 会复现 `thread 'tokio-rt-worker' has overflowed its stack`（团队查询 →
+    /// grep/glob 并发子任务）；4 MiB 诊断栈实测通过。入口必须保持这行预算，不能退回默认值。
+    #[test]
+    fn worker_threads_use_explicit_stack_budget() {
+        assert_eq!(super::WORKER_THREAD_STACK_BYTES, 4 * 1024 * 1024);
+        let source = include_str!("main.rs");
+        assert!(source.contains("const WORKER_THREAD_STACK_BYTES: usize = 4 * 1024 * 1024;"));
+        assert!(source.contains("thread_stack_size(WORKER_THREAD_STACK_BYTES)"));
     }
 }

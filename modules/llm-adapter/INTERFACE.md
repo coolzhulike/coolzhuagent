@@ -63,6 +63,12 @@
 | DeepSeek | DeepSeek | DEEPSEEK_API_KEY |
 | Custom | 自定义OpenAI兼容 | CUSTOM_API_KEY |
 
+## 流结束与用量
+
+- OpenAI 兼容流收到 `[DONE]`、Claw 消息流收到 `message_stop` 后排空已解析事件并结束，不再等 HTTP 连接关闭。两者均支持 LF、CRLF 及跨网络分片的帧。
+- OpenAI 的 `finish_reason` 可证明远端生成结束。后续仍接收用量，直到 `[DONE]` 或流结束。没有任何结束证据就到达 EOF 时，适配器返回错误，远端结果保持未知。
+- [回环集成测试](packages/llm-adapter/tests/inflight_drain_integration.rs)覆盖保持连接、迟到用量、缺少终帧与取消后的对账。
+
 ## 接口变更审查点
 
 - Provider DTO 字段变更必须保持向后兼容。

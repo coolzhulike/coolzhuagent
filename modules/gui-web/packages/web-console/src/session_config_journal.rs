@@ -29,7 +29,11 @@ fn read(connection: &Connection) -> Result<Option<Journal>, String> {
 pub(super) fn ensure_resolved(db: &Path) -> Result<(), String> {
     if !db.exists() { return Ok(()); }
     let connection = super::open_session_connection(db).map_err(|_| "无法检查配置发布状态")?;
-    if read(&connection)?.is_some() { return Err("配置操作日志尚未恢复，暂不接受其他配置写入".into()); }
+    ensure_resolved_on(&connection)
+}
+
+pub(super) fn ensure_resolved_on(connection: &Connection) -> Result<(), String> {
+    if read(connection)?.is_some() { return Err("配置操作日志尚未恢复，暂不接受其他配置写入".into()); }
     Ok(())
 }
 

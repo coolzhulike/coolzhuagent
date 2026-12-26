@@ -17,6 +17,11 @@
 - `agents` 表示 agent definition 文件，`skills` 表示 CLI roots 可发现的 skills；二者都不是 GUI 模型会话列表。
 - Windows 用户 root 必须支持 `HOME`，并在其缺失时回退 `USERPROFILE`；`CODEX_HOME` 是额外 root。
 
+## 共享聊天
+
+- `chat`、`chat bind` 和 `chat list` 从 `GET /api/chat/context` 一次读取工程和目标。仅当旧服务返回 404 才改读原有三个接口。路径、工程身份、会话和房间必须匹配，校验失败时不提交。
+- 每次发送生成独立的 `client_message_id`。断线时只查询原收据或原运行，不重发聊天。只有收到完整原轮次身份后才允许请求停止。
+
 ## 接口变更审查点
 
 - CLI 参数变化必须同步 `docs/command-line.md`。
