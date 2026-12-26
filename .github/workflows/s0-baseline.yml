@@ -16,6 +16,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Verify chat submission and room switching
+        run: node --test modules/gui-web/packages/web-console/tests/chat-delivery.test.cjs
       - uses: dtolnay/rust-toolchain@stable
       - name: Build web console
         run: cargo build -p coolzhu-web-console

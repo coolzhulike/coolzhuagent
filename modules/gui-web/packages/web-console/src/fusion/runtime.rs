@@ -187,24 +187,29 @@ impl FusionRunSlot {
     /// 选槽与入队必须在同一临界区完成（由 `acquire_run_slot` 持有登记表锁调用），
     /// 否则收尾可能发生在两者之间，把消息投进已经退出的槽。
     fn try_enqueue_live(&self, event: &str) -> bool {
+        matches!(self.enqueue_after(event, || Ok(Admission::New(()))), Ok(Admission::New(())))
+    }
+
+    /// 与关闭握手互斥。提交前先检查运行仍可接收，只有新写入的事件才允许入队。
+    fn enqueue_after(
+        &self,
+        event: &str,
+        commit: impl FnOnce() -> ApiResult<Admission<()>>,
+    ) -> ApiResult<Admission<()>> {
         let mut inner = self.lock();
         let joinable = match inner.state {
             FusionSlotState::Live => true,
             FusionSlotState::Reserved => self.created_at.elapsed() < FUSION_RESERVATION_TTL,
             _ => false,
         };
-        if !joinable {
-            return false;
+        if !joinable || inner.cancellation.as_ref().is_some_and(|token| token.is_requested()) {
+            return Err(api_error(StatusCode::CONFLICT, "Fusion 运行已结束，未能发布本轮消息"));
         }
-        if inner
-            .cancellation
-            .as_ref()
-            .is_some_and(|token| token.is_requested())
-        {
-            return false;
+        let outcome = commit()?;
+        if matches!(outcome, Admission::New(())) {
+            inner.events.push(event.to_owned());
         }
-        inner.events.push(event.to_string());
-        true
+        Ok(outcome)
     }
 
     /// 只读的可加入判定（仍需在登记表锁内使用，保证与入队同一所有者）。
@@ -470,21 +475,41 @@ impl FusionJoined {
     }
 }
 
-/// 接纳 fusion 发送：幂等指纹 → 校验 → 持久化用户消息 → 预留归属 → 登记 turn/run。
-pub(crate) async fn admit(payload: SendMessageRequest) -> Result<FusionAdmission, ApiError> {
-    admit_with_mode(payload, JoinMode::PublishNow).await
+/// 同一工程、房间、团队只串行接纳阶段，不跨模型调用持锁。避免追问引用尚未落库的预留运行。
+fn admission_gate(key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    type Gate = tokio::sync::Mutex<()>;
+    static GATES: OnceLock<Mutex<HashMap<String, std::sync::Weak<Gate>>>> = OnceLock::new();
+    let mut gates = GATES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    gates.retain(|_, gate| gate.strong_count() > 0);
+    if let Some(gate) = gates.get(key).and_then(std::sync::Weak::upgrade) {
+        return gate;
+    }
+    let gate = Arc::new(Gate::new(()));
+    gates.insert(key.to_owned(), Arc::downgrade(&gate));
+    gate
+}
+
+pub(crate) async fn admit(
+    payload: SendMessageRequest,
+    submission: Option<::runtime::MessageSubmissionKey>,
+) -> ApiResult<Admission<FusionAdmission>> {
+    admit_with_mode(payload, JoinMode::PublishNow, submission).await
 }
 
 /// 决策续跑专用接纳：加入活动运行时**不立即发布**，由调用方在绑定/任务 CAS 后调用
 /// [`FusionJoined::publish`]（F03 复审：先校验再发布，避免失败的事件被主持消费）。
 pub(crate) async fn admit_deferred(payload: SendMessageRequest) -> Result<FusionAdmission, ApiError> {
-    admit_with_mode(payload, JoinMode::DeferPublish).await
+    match admit_with_mode(payload, JoinMode::DeferPublish, None).await? {
+        Admission::New(admission) => Ok(admission),
+        Admission::Replay(_) => unreachable!("决策使用独立的续跑记录"),
+    }
 }
 
 async fn admit_with_mode(
     payload: SendMessageRequest,
     mode: JoinMode,
-) -> Result<FusionAdmission, ApiError> {
+    submission: Option<::runtime::MessageSubmissionKey>,
+) -> ApiResult<Admission<FusionAdmission>> {
     let workspace_pin = Arc::new(
         workspace_activity::pin_workspace().map_err(|message| api_error(StatusCode::CONFLICT, &message))?,
     );
@@ -505,15 +530,16 @@ async fn admit_with_mode(
             return Err(api_error(StatusCode::CONFLICT, &reason));
         }
     }
-    match admit_inner(payload, workspace_pin, workspace_id, mode).await {
-        Ok(FusionAdmission::New(mut prepared)) => {
+    match admit_inner(payload, workspace_pin, workspace_id, mode, submission).await {
+        Ok(Admission::Replay(receipt)) => Ok(Admission::Replay(receipt)),
+        Ok(Admission::New(FusionAdmission::New(mut prepared))) => {
             prepared.dedup_key = dedup_key;
-            Ok(FusionAdmission::New(prepared))
+            Ok(Admission::New(FusionAdmission::New(prepared)))
         }
-        Ok(FusionAdmission::Joined(joined)) => {
+        Ok(Admission::New(FusionAdmission::Joined(joined))) => {
             // 追问已入队：该请求的处理在此完成，指纹随释放。
             joined.finish(dedup_key);
-            Ok(FusionAdmission::Joined(joined))
+            Ok(Admission::New(FusionAdmission::Joined(joined)))
         }
         Err(error) => {
             if let Some(key) = dedup_key {
@@ -538,7 +564,8 @@ async fn admit_inner(
     workspace_pin: Arc<workspace_activity::WorkspacePin>,
     workspace_id: String,
     mode: JoinMode,
-) -> Result<FusionAdmission, ApiError> {
+    submission: Option<::runtime::MessageSubmissionKey>,
+) -> ApiResult<Admission<FusionAdmission>> {
     let team_id = fusion_team_id_of(&payload.target_agent_ids)?;
     let db_path = default_session_sqlite_path();
     let resolved = resolve_team(&db_path, &team_id)?;
@@ -586,8 +613,6 @@ async fn admit_inner(
         },
         attachments,
     };
-    persist_chat_dispatch(&room_id, payload.session_id.as_deref(), &[], vec![user_message.clone()])?;
-
     let turn_id = new_chat_turn_id();
     let (run_id, claim_token) = new_runtime_run_identifiers()
         .map_err(|message| api_error(StatusCode::INTERNAL_SERVER_ERROR, &message))?;
@@ -595,15 +620,30 @@ async fn admit_inner(
     // F06：首轮与追问都只送**已冻结**的本轮输入（含附件正文），不再回退到裸 user_text。
     let event_text = format!("【用户新消息】{content}");
     let key = fusion_run_key(&workspace_id, &room_id, &team_id);
-    let slot = match mode {
-        JoinMode::PublishNow => acquire_run_slot(&key, &run_id, &turn_id, &event_text),
-        // 决策续跑：先选槽，绑定与任务 CAS 成功后才由调用方 publish。
-        JoinMode::DeferPublish => select_run_slot(&key, &run_id, &turn_id),
+    let gate = admission_gate(&key);
+    let _admitting = gate.lock().await;
+    let reservation = if submission.is_some() {
+        // 首发和追问都必须在最终去重判决后才写用户消息。
+        select_run_slot(&key, &run_id, &turn_id)
+    } else {
+        persist_chat_dispatch(&room_id, payload.session_id.as_deref(), &[], vec![user_message.clone()])?;
+        match mode {
+            JoinMode::PublishNow => acquire_run_slot(&key, &run_id, &turn_id, &event_text),
+            JoinMode::DeferPublish => select_run_slot(&key, &run_id, &turn_id),
+        }
     };
-    let slot = match slot {
+    let slot = match reservation {
         RunReservation::Joined(active) => {
+            if let Some(key) = submission.as_ref() {
+                let join = chat_submissions::Join { key, run: &active.run_id, turn: &active.turn_id };
+                if let Admission::Replay(receipt) = active.enqueue_after(&event_text, || {
+                    join.persist(&db_path, &room_id, payload.session_id.as_deref(), user_message.clone())
+                })? {
+                    return Ok(Admission::Replay(receipt));
+                }
+            }
             // 追问保存一次并投给活动运行；响应指向其真实 run，不新建 run 记录。
-            return Ok(FusionAdmission::Joined(FusionJoined {
+            return Ok(Admission::New(FusionAdmission::Joined(FusionJoined {
                 room_id,
                 team_id,
                 run_id: active.run_id.clone(),
@@ -613,30 +653,32 @@ async fn admit_inner(
                     JoinMode::PublishNow => None,
                     JoinMode::DeferPublish => Some((active, event_text)),
                 },
-            }));
+            })));
         }
         RunReservation::Owned(slot) => slot,
     };
+    match admit_chat_runtime_run(
+        &db_path, &run_id, &claim_token, &workspace_id, payload.session_id.as_deref(),
+        &room_id, &turn_id, submission.as_ref(),
+    ) {
+        Ok(Admission::New(_)) => {}
+        Ok(Admission::Replay(receipt)) => {
+            release_run_slot(&slot);
+            return Ok(Admission::Replay(receipt));
+        }
+        Err(error) => {
+            release_run_slot(&slot);
+            return Err(error);
+        }
+    }
     let cleanup_db_path = db_path.clone();
     let cleanup_run_id = run_id.clone();
     let cleanup_claim_token = claim_token.clone();
     let cleanup_turn_id = turn_id.clone();
     let prepared = (|| -> Result<FusionPrepared, ApiError> {
-        create_chat_runtime_run_sqlite(
-            &db_path,
-            &run_id,
-            &claim_token,
-            &workspace_id,
-            payload.session_id.as_deref(),
-            &room_id,
-            &turn_id,
-        )
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("创建运行记录失败：{error}"),
-            )
-        })?;
+        if submission.is_some() {
+            persist_chat_dispatch(&room_id, payload.session_id.as_deref(), &[], vec![user_message.clone()])?;
+        }
         let cancellation = register_chat_turn_with_run(
             &turn_id,
             Some(run_id.clone()),
@@ -702,7 +744,7 @@ async fn admit_inner(
         })
     })();
     match prepared {
-        Ok(prepared) => Ok(FusionAdmission::New(prepared)),
+        Ok(prepared) => Ok(Admission::New(FusionAdmission::New(prepared))),
         Err(error) => {
             // 失败必须释放所有权，否则同键后续请求会被投进一个不会启动的槽；
             // 已创建的 run/回合按失败收尾，不留"accepted 但永不启动"的遗留记录。
@@ -721,20 +763,26 @@ async fn admit_inner(
 
 // ── 非流式入口 ──────────────────────────────────────────────────────────────
 
-pub(crate) async fn send(payload: SendMessageRequest) -> ApiResult<axum::Json<SendMessageResponse>> {
-    match admit(payload).await? {
-        FusionAdmission::Joined(joined) => Ok(axum::Json(joined_response(&joined))),
-        FusionAdmission::New(prepared) => send_new(prepared),
+pub(crate) async fn send(
+    payload: SendMessageRequest, submission: Option<::runtime::MessageSubmissionKey>,
+) -> ApiResult<axum::Json<SendMessageResponse>> {
+    match admit(payload, submission).await? {
+        Admission::Replay(receipt) => Ok(chat_submissions::replay(receipt)),
+        Admission::New(FusionAdmission::Joined(joined)) => Ok(axum::Json(joined_response(&joined))),
+        Admission::New(FusionAdmission::New(prepared)) => send_new(prepared),
     }
 }
 
 fn send_new(prepared: FusionPrepared) -> ApiResult<axum::Json<SendMessageResponse>> {
     let user_message = prepared.user_message.clone();
     let target = format!("{}{}", FUSION_TARGET_PREFIX, prepared.resolved.team.id);
+    let receipt = chat_run_admission::ChatRunReceipt {
+        turn_id: prepared.turn_id.clone(), run_id: prepared.run_id.clone(), status: ChatTurnStatus::Running,
+    };
     start_orchestrator(prepared)?;
     Ok(axum::Json(SendMessageResponse {
         execution_failed: false,
-        runtime: None,
+        runtime: Some(receipt),
         accepted_agent_ids: vec![target],
         messages: vec![user_message],
         tasks: Vec::new(),
@@ -1862,6 +1910,7 @@ pub(crate) async fn api_fusion_decision_answer(
     };
     // 恢复推进：合成 fusion 目标的用户回合复用 admit→编排器全链路。
     let resume = SendMessageRequest {
+        client_message_id: None,
         expected_workspace_id: None,
         native_browser_panel: false,
         session_id: payload.session_id,
@@ -2072,6 +2121,51 @@ mod slot_tests {
 
     fn unique_key(tag: &str) -> String {
         format!("ws-{tag}-{}", unix_timestamp_millis())
+    }
+
+    #[test]
+    fn keyed_followup_commits_one_user_message_and_enqueues_once() {
+        let _guard = crate::tests::config_test_guard();
+        let _state = crate::multimodal_input::tests::IsolatedState::install("http://127.0.0.1:1");
+        let db = default_session_sqlite_path();
+        let room = "fusion-receipt";
+        {
+            let mut store = session_store().lock().unwrap();
+            store.state.chat_rooms.push(PersistedChatRoom {
+                id: room.into(), name: room.into(), created_at: 1, updated_at: 1, messages: Vec::new(),
+            });
+            store.save().unwrap();
+        }
+        let slot = FusionRunSlot::new(unique_key("join"), "owner".into(), "first".into());
+        create_chat_runtime_run_sqlite(&db, "owner", "token", "ws", None, room, "first").unwrap();
+        assert!(slot.arm(Arc::new(ChatTurnCancellation::new())));
+        let submit = |id: &str, digest: &str| {
+            let key = ::runtime::MessageSubmissionKey::new(id, "scope", digest);
+            let join = chat_submissions::Join { key: &key, run: "owner", turn: "first" };
+            slot.enqueue_after("追问", || {
+                let mut message = room_message_for(room, "", "text", "追问");
+                message.id = new_fusion_id("msg");
+                message.role = "user".into();
+                join.persist(&db, room, None, message)
+            })
+        };
+        assert!(matches!(submit("same", "one").unwrap(), Admission::New(())));
+        let Admission::Replay(receipt) = submit("same", "one").unwrap() else { panic!("重复入队"); };
+        assert_eq!(receipt.run_id, "owner");
+        assert_eq!(submit("same", "two").unwrap_err().0, StatusCode::CONFLICT);
+        assert_eq!(slot.drain(), ["追问"]);
+        slot.finish_close();
+        assert!(submit("late", "three").is_err());
+        let connection = open_session_connection(&db).unwrap();
+        for query in [
+            "SELECT count(*) FROM chat_room_messages WHERE room_id='fusion-receipt'",
+            "SELECT count(*) FROM chat_submissions",
+        ] {
+            assert_eq!(connection.query_row(query, [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+        }
+        let store = session_store().lock().unwrap();
+        let messages = &store.state.chat_rooms.iter().find(|r| r.id == room).unwrap().messages;
+        assert_eq!(messages.len(), 1);
     }
 
     /// F01 并发屏障：同一归属键下的并发首发只产生一个所有者，其余各入队一次。

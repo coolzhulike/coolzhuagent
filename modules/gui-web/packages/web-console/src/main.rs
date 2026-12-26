@@ -126,6 +126,8 @@ mod ha06_tests;
 #[cfg(test)]
 mod ha04_tests;
 mod chat_run_admission;
+mod chat_submissions;
+use chat_submissions::Admission;
 mod workspace_dev_command;
 mod video_job_budget;
 mod video_job_control;
@@ -2040,6 +2042,7 @@ fn app() -> Router {
         )
         .route("/api/chat/send", post(api_chat_send))
         .route("/api/chat/send/stream", post(api_chat_send_stream))
+        .route("/api/chat/submissions/{id}", get(chat_submissions::receipt))
         .route("/api/chat/turn/interrupt", post(api_chat_turn_interrupt))
         .route("/api/fusion/teams", get(fusion::runtime::api_fusion_teams_list).post(fusion::runtime::api_fusion_team_create))
         .route("/api/fusion/teams/{team_id}", axum::routing::put(fusion::runtime::api_fusion_team_update).delete(fusion::runtime::api_fusion_team_delete))
@@ -17920,6 +17923,7 @@ fn clawbot_send_request(
         .or_else(|| (!attachments.is_empty()).then_some("请描述并分析这条微信消息中的图片。"))
         .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "ClawBot 入站消息缺少文本或真实图片"))?;
     Ok(SendMessageRequest {
+        client_message_id: None,
         expected_workspace_id: None,
         native_browser_panel: false,
         session_id: preview.session_id.clone(),
@@ -19754,22 +19758,11 @@ async fn relay_dispatch(
 
 /// 两种 HTTP 传输共用持久运行接纳、取消和终态，接力只改变调度方式。
 async fn api_chat_send_relay(Json(payload): Json<SendMessageRequest>) -> ApiResult<Json<SendMessageResponse>> {
-    let prepared = prepare_chat_dispatch(payload)?;
-    let dedup_key = prepared.dedup_key;
-    let response = chat_run_admission::run_nonstream(prepared, true).await;
-    release_dedup_key_on_failure(dedup_key, &response);
-    response
+    chat_run_admission::dispatch(payload, true).await
 }
 
 async fn api_chat_send(Json(payload): Json<SendMessageRequest>) -> ApiResult<Json<SendMessageResponse>> {
-    if fusion::targets_include_fusion(&payload.target_agent_ids) {
-        return fusion::runtime::send(payload).await;
-    }
-    let prepared = prepare_chat_dispatch(payload)?;
-    let dedup_key = prepared.dedup_key;
-    let response = chat_run_admission::run_nonstream(prepared, false).await;
-    release_dedup_key_on_failure(dedup_key, &response);
-    response
+    chat_run_admission::dispatch(payload, false).await
 }
 
 async fn run_prepared_chat_dispatch(
@@ -20122,19 +20115,26 @@ async fn api_chat_turn_interrupt(
 }
 
 async fn api_chat_send_stream(
-    Json(payload): Json<SendMessageRequest>,
-) -> ApiResult<Sse<impl futures_core::Stream<Item = Result<Event, std::convert::Infallible>>>> {
+    Json(mut payload): Json<SendMessageRequest>,
+) -> ApiResult<Sse<chat_submissions::Events>> {
     let turn_clock = Instant::now();
+    let submission = match chat_submissions::prepare(&mut payload, false)? {
+        Admission::New(key) => key,
+        Admission::Replay(receipt) => return Ok(Sse::new(chat_submissions::replay_events(receipt))),
+    };
     if fusion::targets_include_fusion(&payload.target_agent_ids) {
-        let admission = fusion::runtime::admit(payload).await?;
-        return Ok(Sse::new(futures_util::future::Either::Left(
-            fusion::runtime::stream_events(admission),
-        )));
+        let events: chat_submissions::Events = match fusion::runtime::admit(payload, submission).await? {
+            Admission::New(admission) => Box::pin(fusion::runtime::stream_events(admission)),
+            Admission::Replay(receipt) => chat_submissions::replay_events(receipt),
+        };
+        return Ok(Sse::new(events));
     }
-    let result = prepare_chat_dispatch(payload)?;
+    let mut result = prepare_chat_dispatch(payload)?;
+    result.submission = submission;
     let dedup_key = result.dedup_key;
     let accepted = match chat_run_admission::accept(&result, "chat-send-stream") {
-        Ok(accepted) => accepted,
+        Ok(Admission::New(accepted)) => accepted,
+        Ok(Admission::Replay(receipt)) => return Ok(Sse::new(chat_submissions::replay_events(receipt))),
         Err(error) => {
             if let Some(key) = dedup_key {
                 release_chat_request_fingerprint(key);
@@ -21113,7 +21113,7 @@ async fn api_chat_send_stream(
         ));
     };
 
-    Ok(Sse::new(futures_util::future::Either::Right(
+    Ok(Sse::new(Box::pin(
         root_execution_budget::scope_stream(root_budget, stream),
     )))
 }
@@ -21756,6 +21756,8 @@ fn chat_idempotency_registry() -> &'static Mutex<HashMap<u64, u64>> {
 
 /// 请求指纹：session/room/目标 agent/规范化文本/附件(url+name)，不同内容不误判；纯空内容不取指纹。
 fn chat_request_fingerprint(payload: &SendMessageRequest) -> Option<u64> {
+    // 带编号的操作由 SQLite 收据判决，不能再用短时内容指纹拦截有意的第二次发送。
+    if payload.client_message_id.is_some() { return None; }
     let text = payload.text.trim();
     if text.is_empty()
         && payload
@@ -21943,7 +21945,7 @@ fn prepare_chat_dispatch_checked(payload: SendMessageRequest) -> ApiResult<Prepa
         .unwrap_or(DEFAULT_CHAT_ROOM_ID)
         .to_string();
     if let Ok((_, room_tools, room_computer_use)) =
-        chat_room_capabilities_sqlite(&default_session_sqlite_path(), &chat_room_id)
+        chat_room_capabilities_sqlite(&db_path, &chat_room_id)
     {
         // 聊天室开关是全局能力的进一步收紧，不会绕过全局关闭或审批闸门。
         calls_tool = calls_tool
@@ -22010,7 +22012,8 @@ fn prepare_chat_dispatch_checked(payload: SendMessageRequest) -> ApiResult<Prepa
         "multimedia"
     };
     let messages = vec![ChatMessageDto {
-        id: format!("msg-{}-user", unix_timestamp_millis()),
+        id: format!("msg-{}-user", random_hex_identifier(16, "chat-message")
+            .map_err(|message| api_error(StatusCode::INTERNAL_SERVER_ERROR, &message))?),
         author: "".to_string(),
         role: "user".to_string(),
         target: targets
@@ -22043,6 +22046,7 @@ fn prepare_chat_dispatch_checked(payload: SendMessageRequest) -> ApiResult<Prepa
         calls_tool,
         reference_context,
         goal_trigger,
+        submission: None,
         dedup_key: None,
     })
 }
@@ -26227,6 +26231,7 @@ fn spawn_approval_resume_turn(record: &PendingApprovalRecord, rejected: bool) {
     };
     tokio::spawn(async move {
         let request = SendMessageRequest {
+            client_message_id: None,
             expected_workspace_id: Some(workspace_id),
             native_browser_panel: false,
             session_id: Some(agent_id.clone()),
@@ -33021,6 +33026,7 @@ struct PreparedChatDispatch {
     calls_tool: bool,
     reference_context: ChatReferenceContext,
     goal_trigger: Option<PreparedGoalTrigger>,
+    submission: Option<runtime::MessageSubmissionKey>,
     /// 幂等窗口指纹；由包装层写入，明确失败时释放以放行重试。
     dedup_key: Option<u64>,
 }
@@ -39697,8 +39703,12 @@ impl SessionStore {
     }
 
     fn save_with_config_operation(&mut self, config_operation: Option<&str>) -> ApiResult<()> {
+        self.save_with_join(config_operation, None)
+    }
+
+    fn save_with_join(&mut self, config_operation: Option<&str>, join: Option<chat_submissions::Join<'_>>) -> ApiResult<()> {
         // 未改变的启动/刷新不触发写事务；缓存淘汰不删除数据库历史。
-        if config_operation.is_none() && self.history_edits.is_empty()
+        if config_operation.is_none() && join.is_none() && self.history_edits.is_empty()
             && self.committed_state.as_ref() == Some(&self.state) {
             self.enforce_capacity();
             self.committed_state = Some(self.state.clone());
@@ -39718,7 +39728,7 @@ impl SessionStore {
             }
             let epoch = self.writer.as_ref().unwrap().epoch()
                 .map_err(|message| api_error(StatusCode::CONFLICT, &message))?;
-            save_session_state_to_sqlite_with_epoch(&self.path, &self.state, self.capacity, &self.history_edits, Some(epoch), config_operation, self.committed_state.as_ref())
+            save_session_state_to_sqlite_with_epoch(&self.path, &self.state, self.capacity, &self.history_edits, Some(epoch), config_operation, self.committed_state.as_ref(), join)
         })();
         if let Err(error) = result {
             // 所有可见读写都持有同一存储锁；失败时撤销缓存暂存，禁止幽灵消息流入下一次提交。
@@ -43374,6 +43384,17 @@ impl SessionStore {
         targets: &[AgentSessionDto],
         messages: Vec<ChatMessageDto>,
     ) -> ApiResult<usize> {
+        self.append_chat_dispatch_with_join(chat_room_id, conversation_session_id, targets, messages, None)
+    }
+
+    fn append_chat_dispatch_with_join(
+        &mut self,
+        chat_room_id: &str,
+        conversation_session_id: Option<&str>,
+        targets: &[AgentSessionDto],
+        messages: Vec<ChatMessageDto>,
+        join: Option<chat_submissions::Join<'_>>,
+    ) -> ApiResult<usize> {
         if messages.is_empty() {
             return Ok(0);
         }
@@ -43390,7 +43411,7 @@ impl SessionStore {
             }
         }
         if changed {
-            self.save()?;
+            self.save_with_join(None, join)?;
             Ok(1)
         } else {
             Ok(0)
@@ -43802,6 +43823,7 @@ fn initialize_session_schema(connection: &Connection) -> rusqlite::Result<()> {
             "SELECT session_id,id,origin_message_id,origin_table FROM memory_beads LIMIT 0",
             "SELECT active_run_id,claim_token,retry_count,human_ack FROM goal_phases LIMIT 0",
             "SELECT id,state FROM runtime_runs LIMIT 0",
+            "INSERT INTO chat_submissions(scope,client_message_id,content_digest,run_id,turn_id) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(scope,client_message_id) DO NOTHING",
             "SELECT record_seq,record_subject FROM fact_log_records LIMIT 0",
             "SELECT provider_tool_call_id,source_request_key FROM tool_calls LIMIT 0",
             "SELECT id,workspace_id,spec_json,state,run_id FROM execution_index LIMIT 0",
@@ -43944,6 +43966,7 @@ fn apply_session_schema_steps(connection: &Connection) -> rusqlite::Result<()> {
     // 通知投递归属与续跑终态。
     fusion::store::apply_session_migration_v34(connection)?;
     fusion::store::apply_session_migration_v35(connection)?;
+    chat_submissions::migrate(connection)?;
     Ok(())
 }
 
@@ -44215,7 +44238,7 @@ fn apply_session_migration_v20(connection: &Connection) -> rusqlite::Result<()> 
 /// 断言"阶梯已完整应用"的测试请引用本常量，不要硬编码数字。
 /// **注意**：各步的推进守卫必须写"本步自己的版本号"（`current < 21` / `current < 22` …），
 /// 不得写成 `current < SESSION_SCHEMA_VERSION`——后者会让已迁移的库被前面的步骤**回写**成旧版本号。
-pub(crate) const SESSION_SCHEMA_VERSION: i64 = 35;
+pub(crate) const SESSION_SCHEMA_VERSION: i64 = 36;
 
 /// 事实日志表（第二轮裁决第 2 项）：由迁移阶梯统一创建，**禁止**在请求里自行 CREATE/ALTER。
 ///
@@ -45855,7 +45878,18 @@ fn mark_goal_phase_dispatch_in_doubt(claim: &GoalPhaseClaim, reason: &str) -> Ap
 
 /// 创建聊天 durable run。run 行与 `run.accepted` 必须在同一个 Immediate 事务中提交，
 /// 事务提交前不向广播总线发送任何事件。
+#[cfg(test)]
 fn create_chat_runtime_run_sqlite(
+    path: &Path, run_id: &str, claim_token: &str, workspace_id: &str, session_id: Option<&str>,
+    chat_room_id: &str, turn_id: &str,
+) -> ApiResult<RuntimeRunRecord> {
+    match admit_chat_runtime_run(path, run_id, claim_token, workspace_id, session_id, chat_room_id, turn_id, None)? {
+        Admission::New(run) => Ok(run),
+        Admission::Replay(_) => unreachable!("无提交 ID 的旧调用不会命中收据"),
+    }
+}
+
+fn admit_chat_runtime_run(
     path: &Path,
     run_id: &str,
     claim_token: &str,
@@ -45863,9 +45897,10 @@ fn create_chat_runtime_run_sqlite(
     session_id: Option<&str>,
     chat_room_id: &str,
     turn_id: &str,
-) -> rusqlite::Result<RuntimeRunRecord> {
-    let mut connection = open_session_connection(path)?;
-    initialize_session_schema(&connection)?;
+    submission: Option<&runtime::MessageSubmissionKey>,
+) -> ApiResult<Admission<RuntimeRunRecord>> {
+    let mut connection = open_session_connection(path).map_err(sqlite_api_error)?;
+    initialize_session_schema(&connection).map_err(sqlite_api_error)?;
     let now = u64_to_i64(unix_timestamp_millis());
     let run = RuntimeRunRecord {
         id: run_id.to_string(),
@@ -45889,8 +45924,14 @@ fn create_chat_runtime_run_sqlite(
         finished_at: None,
     };
     let transaction =
-        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    insert_runtime_run_connection(&transaction, &run)?;
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(sqlite_api_error)?;
+    if let Some(key) = submission {
+        if let Some(receipt) = chat_submissions::lookup(&transaction, key)? {
+            return Ok(Admission::Replay(receipt));
+        }
+        chat_submissions::insert(&transaction, key, run_id, turn_id)?;
+    }
+    insert_runtime_run_connection(&transaction, &run).map_err(sqlite_api_error)?;
     let event = append_runtime_run_event_deferred(
         &transaction,
         run_id,
@@ -45899,10 +45940,10 @@ fn create_chat_runtime_run_sqlite(
             "kind": "chat_turn",
             "legacy_turn_id": turn_id,
         }),
-    )?;
-    transaction.commit()?;
+    ).map_err(sqlite_api_error)?;
+    transaction.commit().map_err(sqlite_api_error)?;
     broadcast_runtime_run_event(event);
-    Ok(run)
+    Ok(Admission::New(run))
 }
 
 /// worker 启动时仅允许自己的 accepted run CAS 为 running，并在 commit 后追加 started 事件。
@@ -52081,13 +52122,13 @@ fn save_session_state_to_sqlite_with_edits(
     path: &Path, state: &PersistedSessionState, capacity: SessionStoreCapacity,
     edits: &[history_persistence::HistoryEdit],
 ) -> ApiResult<()> {
-    save_session_state_to_sqlite_with_epoch(path, state, capacity, edits, None, None, None)
+    save_session_state_to_sqlite_with_epoch(path, state, capacity, edits, None, None, None, None)
 }
 
 fn save_session_state_to_sqlite_with_epoch(
     path: &Path, state: &PersistedSessionState, capacity: SessionStoreCapacity,
     edits: &[history_persistence::HistoryEdit], expected_epoch: Option<u64>, config_operation: Option<&str>,
-    previous: Option<&PersistedSessionState>,
+    previous: Option<&PersistedSessionState>, join: Option<chat_submissions::Join<'_>>,
 ) -> ApiResult<()> {
     let started = Instant::now();
     diag!(
@@ -52112,6 +52153,7 @@ fn save_session_state_to_sqlite_with_epoch(
         session_writer::check_epoch(&tx, epoch)
             .map_err(|message| api_error(StatusCode::CONFLICT, &message))?;
     }
+    if let Some(join) = join { join.register(&tx)?; }
 
     for (table, ids) in [
         ("sessions", state.sessions.iter().map(|item| item.id.as_str()).collect::<HashSet<_>>()),
@@ -55816,6 +55858,8 @@ struct SelfUpdatePlanResponse {
 
 #[derive(Debug, Deserialize)]
 struct SendMessageRequest {
+    #[serde(default)]
+    client_message_id: Option<String>,
     #[serde(default)]
     expected_workspace_id: Option<String>,
     /// 提交时可见原生面板的后端偏好；不是输入权限或宿主身份凭证。
@@ -63031,6 +63075,7 @@ pub(crate) mod tests {
             active_chat_room_id: Some("semantic-hotkey-room".to_string()),
         });
         let dispatch = super::prepare_chat_dispatch(super::SendMessageRequest {
+            client_message_id: None,
             expected_workspace_id: None,
             native_browser_panel: false,
             session_id: Some("semantic-hotkey-fixture".to_string()),
@@ -63318,6 +63363,7 @@ pub(crate) mod tests {
         });
 
         let prepared = super::prepare_chat_dispatch(super::SendMessageRequest {
+            client_message_id: None,
             expected_workspace_id: None,
             native_browser_panel: false,
             session_id: Some("agent-a".to_string()),
@@ -63580,6 +63626,7 @@ pub(crate) mod tests {
     fn chat_dedup_release_allows_retry_after_failure_but_keeps_weak_network_window() {
         let _guard = config_test_guard();
         let payload = super::SendMessageRequest {
+            client_message_id: None,
             expected_workspace_id: None,
             native_browser_panel: false,
             session_id: Some("dedup-release-session".to_string()),
@@ -63628,6 +63675,7 @@ pub(crate) mod tests {
         });
 
         let prepared = super::prepare_chat_dispatch(super::SendMessageRequest {
+            client_message_id: None,
             expected_workspace_id: None,
             native_browser_panel: false,
             session_id: Some("agent-a".to_string()),
@@ -63872,6 +63920,7 @@ pub(crate) mod tests {
         });
 
         let prepared = super::prepare_chat_dispatch(super::SendMessageRequest {
+            client_message_id: None,
             expected_workspace_id: None,
             native_browser_panel: false,
             session_id: Some("agent-commander".to_string()),
@@ -63924,6 +63973,7 @@ pub(crate) mod tests {
             active_chat_room_id: Some("room-goal-consult".to_string()),
         });
         let prepared = super::prepare_chat_dispatch(super::SendMessageRequest {
+            client_message_id: None,
             expected_workspace_id: None,
             native_browser_panel: false,
             session_id: Some("agent-commander".to_string()),
@@ -64027,6 +64077,7 @@ pub(crate) mod tests {
             active_chat_room_id: Some("room-goal-ready".to_string()),
         });
         let prepared = super::prepare_chat_dispatch(super::SendMessageRequest {
+            client_message_id: None,
             expected_workspace_id: None,
             native_browser_panel: false,
             session_id: Some("agent-planner".to_string()),
@@ -64138,6 +64189,7 @@ pub(crate) mod tests {
             active_chat_room_id: Some("room-current-commander".to_string()),
         });
         let prepared = super::prepare_chat_dispatch(super::SendMessageRequest {
+            client_message_id: None,
             expected_workspace_id: None,
             native_browser_panel: false,
             session_id: Some("agent-active".to_string()),
@@ -85584,16 +85636,10 @@ attach: last_assistant
             assert!(cleanup_source.contains(token), "流式标记清理契约缺失：{token}");
         }
 
-        let stream_start = WEB_APP_JS
-            .find("async function streamChat(payload, { signal } = {})")
-            .expect("聊天室 SSE 函数必须存在");
-        let stream_end = stream_start
-            + WEB_APP_JS[stream_start..]
-                .find("function parseSseFrame(frame)")
-                .expect("聊天室 SSE 函数必须有明确边界");
-        let stream_source = &WEB_APP_JS[stream_start..stream_end];
-        assert!(stream_source.contains("clearChatStreamingMarkers();"));
-        assert!(stream_source.contains("if (error?.name === \"AbortError\") throw error;"));
+        // 断流和中断行为由 tests/chat-delivery.test.cjs 驱动页面函数验证。
+        assert!(WEB_APP_JS.contains("window.CoolzhuChatDelivery.stream(payload, signal"));
+        assert!(WEB_APP_JS.contains("if (scope.current()) clearChatStreamingMarkers();"));
+        assert!(WEB_APP_JS.contains("if (error?.name === \"AbortError\")"));
 
         let event_start = WEB_APP_JS
             .find("function handleChatStreamEvent({ event, data })")
@@ -85622,7 +85668,7 @@ attach: last_assistant
                 .find("async function interruptActiveChatTurn")
                 .expect("聊天室发送函数必须有明确边界");
         let send_source = &WEB_APP_JS[send_start..send_end];
-        assert!(send_source.contains("} finally {\n    clearChatStreamingMarkers();"));
+        assert!(send_source.contains("} finally {\n    if (scope.current()) clearChatStreamingMarkers();"));
     }
 
     #[test]
@@ -87223,7 +87269,8 @@ attach: last_assistant
         assert!(WEB_APP_JS.contains("/api/diagnostics/functional"));
         assert!(WEB_APP_JS.contains("完全访问未完成双重确认"));
         assert!(WEB_APP_JS.contains("/diagnostics`"));
-        assert!(WEB_APP_JS.contains("流式响应中断，未自动递归重试"));
+        assert!(WEB_APP_JS.contains("无法确认服务端是否已接收本轮消息，请先刷新核对。未自动重发。"));
+        assert!(WEB_APP_JS.contains("requestJson(window.CoolzhuChatDelivery.receiptUrl(payload))"));
     }
 
     #[test]
@@ -88653,7 +88700,7 @@ attach: last_assistant
         assert!(WEB_APP_JS.contains("renderChatMessageText(content, message.content || \"\", {"));
         assert!(WEB_APP_JS.contains("renderChatMessageText(content, nextText, {"));
         assert!(WEB_APP_JS.contains(
-            "if (shouldRenderCompletedMessage(message)) upsertMessage(message, { sessionId: activeSessionId });"
+            "if (shouldRenderCompletedMessage(message)) upsertMessage(message, { sessionId: scope.session_id });"
         ));
         assert!(WEB_APP_JS.contains("else window.CoolzhuChatExperience?.intercept(message);"));
     }
@@ -88837,20 +88884,11 @@ attach: last_assistant
     }
 
     #[test]
-    fn web_frontend_chat_send_refreshes_goals_after_goal_trigger() {
-        assert!(
-            WEB_APP_JS.contains("renderTaskList(donePayload.tasks);\n    await refreshGoals();")
-        );
-        assert!(WEB_APP_JS.contains("renderTaskList(result.tasks);\n  await refreshGoals();"));
-    }
-
-    #[test]
-    fn web_frontend_auto_starts_chat_triggered_ready_goal_loop() {
-        assert!(WEB_APP_JS.contains("const autoStartedGoalLoopIds = new Set();"));
-        assert!(WEB_APP_JS.contains("function autoStartReadyGoalLoops"));
-        assert!(WEB_APP_JS.contains("function goalReadyForAutoLoop"));
-        assert!(WEB_APP_JS.contains("/loop/start"));
-        assert!(WEB_APP_JS.contains("await autoStartReadyGoalLoops();"));
+    fn web_frontend_chat_refreshes_goals_without_scheduling_from_the_list() {
+        assert!(WEB_APP_JS.contains("await refreshAfterChat(scope, terminal)"));
+        assert!(WEB_APP_JS.contains("updates.push(refreshGoals())"));
+        assert!(!WEB_APP_JS.contains("autoStartReadyGoalLoops"));
+        assert!(!WEB_APP_JS.contains("goalReadyForAutoLoop"));
     }
 
     #[test]

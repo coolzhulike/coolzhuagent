@@ -1,5 +1,6 @@
 //! 聊天传输共享的真实运行接纳与非流式收尾；模型、工具和权限仍由既有执行链负责。
 use std::{path::PathBuf, sync::Arc};
+use crate::chat_submissions::Admission;
 use crate::{ApiResult, ChatTurnCancellation, ChatTurnGuard, ChatTurnStatus, FrozenParentContext,
     PreparedChatDispatch, SendMessageResponse, root_execution_budget::{self, RootExecutionBudget}};
 
@@ -22,7 +23,7 @@ pub(crate) struct AcceptedChatRun {
 }
 
 /// 在任何模型/工具执行之前建 durable run。SSE 和非流式使用同一个入口与 Drop 收尾。
-pub(crate) fn accept(result: &PreparedChatDispatch, entry: &'static str) -> ApiResult<AcceptedChatRun> {
+pub(crate) fn accept(result: &PreparedChatDispatch, entry: &'static str) -> ApiResult<Admission<AcceptedChatRun>> {
     let root_budget = root_execution_budget::current().unwrap_or_else(||
         RootExecutionBudget::for_session(result.conversation_session_id.as_deref()));
     if root_budget.is_expired() {
@@ -33,9 +34,12 @@ pub(crate) fn accept(result: &PreparedChatDispatch, entry: &'static str) -> ApiR
     let workspace_id = result.workspace_id.clone();
     let (run_id, claim_token) = crate::new_runtime_run_identifiers()
         .map_err(|error| crate::api_error(crate::StatusCode::INTERNAL_SERVER_ERROR, &error))?;
-    crate::create_chat_runtime_run_sqlite(&db_path, &run_id, &claim_token, &workspace_id,
-        result.conversation_session_id.as_deref(), &result.chat_room_id, &turn_id)
-        .map_err(crate::sqlite_api_error)?;
+    if let Admission::Replay(receipt) = crate::admit_chat_runtime_run(
+        &db_path, &run_id, &claim_token, &workspace_id, result.conversation_session_id.as_deref(),
+        &result.chat_room_id, &turn_id, result.submission.as_ref(),
+    )? {
+        return Ok(Admission::Replay(receipt));
+    }
     // 注册新回合之前清扫：仅在本房间无任何未终态回合时移除 `live-` 孤儿残留。
     crate::sweep_orphan_room_live_messages(&result.chat_room_id);
     let cancellation = crate::register_chat_turn_with_run(&turn_id, Some(run_id.clone()),
@@ -91,7 +95,7 @@ pub(crate) fn accept(result: &PreparedChatDispatch, entry: &'static str) -> ApiR
     crate::append_runtime_run_events(&db_path, &run_id, &events).map_err(crate::sqlite_api_error)?;
     crate::execution_service::ExecutionService::bind_chat(&db_path, &workspace_id, &run_id,
         Arc::clone(&cancellation)).map_err(|error|crate::api_error(crate::StatusCode::CONFLICT,&error))?;
-    Ok(AcceptedChatRun { turn_id, run_id, claim_token, db_path, cancellation, root_budget, parent, guard })
+    Ok(Admission::New(AcceptedChatRun { turn_id, run_id, claim_token, db_path, cancellation, root_budget, parent, guard }))
 }
 
 /// 主会话与发送目标是不同职责；目标只能来自本轮接纳记录，不在工具调用时补造。
@@ -113,10 +117,31 @@ pub(crate) fn target_is_admitted_on(connection: &rusqlite::Connection, run_id: &
         [agent_id], |row| row.get::<_, bool>(0))?)
 }
 
+/// 普通聊天与接力采用相同的提交判决。内部调度使用无编号的兼容入口。
+pub(crate) async fn dispatch(mut payload: crate::SendMessageRequest, relay: bool)
+    -> ApiResult<crate::Json<SendMessageResponse>> {
+    let submission = match crate::chat_submissions::prepare(&mut payload, relay)? {
+        Admission::New(key) => key,
+        Admission::Replay(receipt) => return Ok(crate::chat_submissions::replay(receipt)),
+    };
+    if !relay && crate::fusion::targets_include_fusion(&payload.target_agent_ids) {
+        return crate::fusion::runtime::send(payload, submission).await;
+    }
+    let mut prepared = crate::prepare_chat_dispatch(payload)?;
+    prepared.submission = submission;
+    let dedup_key = prepared.dedup_key;
+    let response = run_nonstream(prepared, relay).await;
+    crate::release_dedup_key_on_failure(dedup_key, &response);
+    response
+}
+
 pub(crate) async fn run_nonstream(result: PreparedChatDispatch, force_relay: bool)
     -> ApiResult<crate::Json<SendMessageResponse>> {
     let AcceptedChatRun { turn_id, run_id, claim_token, db_path, cancellation,
-        root_budget, parent, mut guard } = accept(&result, if force_relay { "chat-relay" } else { "chat-send" })?;
+        root_budget, parent, mut guard } = match accept(&result, if force_relay { "chat-relay" } else { "chat-send" })? {
+            Admission::New(run) => run,
+            Admission::Replay(receipt) => return Ok(crate::chat_submissions::replay(receipt)),
+        };
     let scoped_budget = root_budget.clone();
     root_execution_budget::scope(scoped_budget, Box::pin(async move {
         let accepted_agent_ids = result.targets.iter().map(|agent| agent.id.clone()).collect::<Vec<_>>();
@@ -206,6 +231,7 @@ mod tests {
             calls_tool: false,
             reference_context: crate::ChatReferenceContext::new(Vec::new(), Vec::new(), "r".into(), "", &[]),
             goal_trigger: None,
+            submission: None,
             dedup_key: None,
         };
         let expired = RootExecutionBudget::from_started_at(1, 1);
