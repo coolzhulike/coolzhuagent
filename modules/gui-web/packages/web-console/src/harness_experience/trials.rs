@@ -3,6 +3,7 @@
 use super::*;
 use crate::harness_trace::Verdict;
 use simulator::{Case, Feature, Guidance, Surface, Trial};
+mod budget;
 mod simulator;
 
 const STEP: &str = "多个控件同名时优先匹配完整名称";

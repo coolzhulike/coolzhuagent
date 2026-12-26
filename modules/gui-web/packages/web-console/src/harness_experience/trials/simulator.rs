@@ -252,3 +252,21 @@ fn selection_structural_validity_and_artifact_must_all_pass() {
     assert!(wrong.structure);
     assert_eq!(wrong.verdict, Verdict::WrongTarget);
 }
+
+// 成本对照使用另一组任务，不能把选候选的开发样本算作验证成功。
+pub fn cost_cases() -> Vec<Case> {
+    use Layout::*;
+    use Surface::*;
+    vec![
+        task(40, Browser, "主题", Simple),
+        task(41, Browser, "列宽", Partial),
+        task(42, Browser, "透视", Panel),
+        task(43, Browser, "预设", PanelButton),
+        task(44, Browser, "字体", Ambiguous),
+        task(45, Desktop, "列表", Simple),
+        task(46, Desktop, "字号", Partial),
+        task(47, Desktop, "换行", Window),
+        task(48, Desktop, "缩进", WindowButton),
+        task(49, Desktop, "样式", Ambiguous),
+    ]
+}
