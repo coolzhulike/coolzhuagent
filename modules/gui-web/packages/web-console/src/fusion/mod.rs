@@ -98,6 +98,8 @@ pub(crate) struct FusionToolScope {
     pub querier_is_separate: bool,
     /// 任务标题兜底（用户原始消息首行）；team_plan 未传 title 时使用。
     pub task_title_hint: Option<String>,
+    /// 本次角色轮次所属的编排 run：新交接记录以此归属，退出/取消按它收敛。
+    pub run_id: String,
 }
 
 tokio::task_local! {

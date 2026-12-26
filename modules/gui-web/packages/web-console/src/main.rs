@@ -20111,9 +20111,9 @@ async fn api_chat_send_stream(
 ) -> ApiResult<Sse<impl futures_core::Stream<Item = Result<Event, std::convert::Infallible>>>> {
     let turn_clock = Instant::now();
     if fusion::targets_include_fusion(&payload.target_agent_ids) {
-        let prepared = fusion::runtime::admit(payload).await?;
+        let admission = fusion::runtime::admit(payload).await?;
         return Ok(Sse::new(futures_util::future::Either::Left(
-            fusion::runtime::stream_events(prepared),
+            fusion::runtime::stream_events(admission),
         )));
     }
     let result = prepare_chat_dispatch(payload)?;
@@ -43920,6 +43920,8 @@ fn apply_session_schema_steps(connection: &Connection) -> rusqlite::Result<()> {
     fusion::store::apply_session_migration_v31(connection)?;
     // M1：跨轮 FoldBlock 表（冻结摘要 + 区间水位）。
     context_fold::apply_session_migration_v32(connection)?;
+    // F02／F03：恢复通知与决策续跑待办。
+    fusion::store::apply_session_migration_v33(connection)?;
     Ok(())
 }
 
@@ -44191,7 +44193,7 @@ fn apply_session_migration_v20(connection: &Connection) -> rusqlite::Result<()> 
 /// 断言"阶梯已完整应用"的测试请引用本常量，不要硬编码数字。
 /// **注意**：各步的推进守卫必须写"本步自己的版本号"（`current < 21` / `current < 22` …），
 /// 不得写成 `current < SESSION_SCHEMA_VERSION`——后者会让已迁移的库被前面的步骤**回写**成旧版本号。
-pub(crate) const SESSION_SCHEMA_VERSION: i64 = 32;
+pub(crate) const SESSION_SCHEMA_VERSION: i64 = 33;
 
 /// 事实日志表（第二轮裁决第 2 项）：由迁移阶梯统一创建，**禁止**在请求里自行 CREATE/ALTER。
 ///

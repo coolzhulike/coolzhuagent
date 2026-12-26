@@ -459,6 +459,7 @@ fn team_dispatch(scope: &FusionToolScope, input: &JsonValue) -> ApiResult<ToolDi
             status: "queued".to_string(),
             result_json: None,
         },
+        Some(scope.run_id.as_str()),
     )?;
     if let Some(work_item_id) = work_item_id.as_deref() {
         let _ = store::fusion_work_item_set_status(&scope.db_path, work_item_id, "running");
@@ -507,6 +508,7 @@ fn team_query(scope: &FusionToolScope, input: &JsonValue) -> ApiResult<ToolDispa
             status: "queued".to_string(),
             result_json: None,
         },
+        Some(scope.run_id.as_str()),
     )?;
     text_response("ok", format!("brief_id={brief_id}（查询已入队）"))
 }
@@ -962,6 +964,7 @@ mod tests {
             host_web_access: false,
             querier_is_separate: false,
             task_title_hint: None,
+            run_id: "run-test".to_string(),
         }
     }
 

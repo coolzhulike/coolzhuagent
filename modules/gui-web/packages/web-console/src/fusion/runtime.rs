@@ -128,50 +128,244 @@ fn resolve_team(db_path: &Path, team_id: &str) -> Result<ResolvedTeam, ApiError>
     })
 }
 
-// ── 活动运行登记表（同房间同团队只允许一个编排器；后续消息排队为主持事件）─────
+// ── 活动运行归属登记表（同工作区同房间同团队只允许一个编排器）─────────────────
+//
+// F01：接管新运行与加入活动运行必须是**一次原子判定**，并且发生在创建 run 记录与
+// 安装取消句柄之前。所有权归登记表里的"运行槽"：槽持有事件队列与取消句柄，后继消息
+// 只有在槽仍可加入时才入队，否则由当前请求接管。
 
-struct ActiveFusionRun {
-    cancellation: Arc<ChatTurnCancellation>,
-    pending_events: Mutex<Vec<String>>,
+fn fusion_run_key(workspace_id: &str, room_id: &str, team_id: &str) -> String {
+    format!("{workspace_id}|{room_id}|{team_id}")
 }
 
-static ACTIVE_FUSION_RUNS: OnceLock<Mutex<HashMap<String, Arc<ActiveFusionRun>>>> = OnceLock::new();
+/// 预留后迟迟未进入 Live（接纳方在建 run 前崩溃）时允许接管，避免永久占位。
+const FUSION_RESERVATION_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 
-fn fusion_runs() -> &'static Mutex<HashMap<String, Arc<ActiveFusionRun>>> {
-    ACTIVE_FUSION_RUNS.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FusionSlotState {
+    /// 已保留所有权，尚未安装取消句柄（可以入队，不能加入）。
+    Reserved,
+    Live,
+    /// 正在收尾：拒绝新加入，但允许取走迟到事件。
+    Closing,
+    Closed,
 }
 
-fn run_key(room_id: &str, team_id: &str) -> String {
-    format!("{room_id}|{team_id}")
+struct FusionSlotInner {
+    state: FusionSlotState,
+    events: Vec<String>,
+    cancellation: Option<Arc<ChatTurnCancellation>>,
 }
 
-fn drain_events(run: &ActiveFusionRun) -> Vec<String> {
-    run.pending_events
-        .lock()
-        .map(|mut events| events.split_off(0))
-        .unwrap_or_default()
+struct FusionRunSlot {
+    key: String,
+    run_id: String,
+    turn_id: String,
+    created_at: std::time::Instant,
+    inner: Mutex<FusionSlotInner>,
 }
 
-/// 已有运行则把新消息投为其主持事件并返回 true；否则返回 false（需新起编排器）。
-fn push_event_to_active_run(room_id: &str, team_id: &str, event: String) -> bool {
-    let run = fusion_runs()
-        .lock()
-        .ok()
-        .and_then(|runs| runs.get(&run_key(room_id, team_id)).cloned());
-    let Some(run) = run else {
-        return false;
-    };
-    if run.cancellation.is_requested() {
-        return false;
+impl FusionRunSlot {
+    fn new(key: String, run_id: String, turn_id: String) -> Self {
+        Self {
+            key,
+            run_id,
+            turn_id,
+            created_at: std::time::Instant::now(),
+            inner: Mutex::new(FusionSlotInner {
+                state: FusionSlotState::Reserved,
+                events: Vec::new(),
+                cancellation: None,
+            }),
+        }
     }
-    let pushed = if let Ok(mut events) = run.pending_events.lock() {
-        events.push(event);
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, FusionSlotInner> {
+        self.inner.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn joinable(&self) -> bool {
+        let state = self.lock().state;
+        match state {
+            FusionSlotState::Live => true,
+            FusionSlotState::Reserved => self.created_at.elapsed() < FUSION_RESERVATION_TTL,
+            _ => false,
+        }
+    }
+
+    fn enqueue(&self, event: String) -> bool {
+        let mut inner = self.lock();
+        if matches!(inner.state, FusionSlotState::Closing | FusionSlotState::Closed) {
+            return false;
+        }
+        inner.events.push(event);
         true
-    } else {
-        false
-    };
-    pushed
+    }
+
+    fn drain(&self) -> Vec<String> {
+        let mut inner = self.lock();
+        std::mem::take(&mut inner.events)
+    }
+
+    /// 安装取消句柄即"落成"：之后本槽对后继消息可加入。
+    fn arm(&self, cancellation: Arc<ChatTurnCancellation>) -> bool {
+        let mut inner = self.lock();
+        if inner.state == FusionSlotState::Closed {
+            return false;
+        }
+        inner.cancellation = Some(cancellation);
+        if inner.state == FusionSlotState::Reserved {
+            inner.state = FusionSlotState::Live;
+        }
+        true
+    }
+
+    fn cancellation(&self) -> Option<Arc<ChatTurnCancellation>> {
+        self.lock().cancellation.clone()
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancellation().is_some_and(|token| token.is_requested())
+    }
+
+    /// 收尾第一步：标记 Closing 并取走尚未消费的事件；返回非空表示必须继续编排。
+    fn begin_close(&self) -> Vec<String> {
+        let mut inner = self.lock();
+        if inner.state == FusionSlotState::Closed {
+            return Vec::new();
+        }
+        inner.state = FusionSlotState::Closing;
+        std::mem::take(&mut inner.events)
+    }
+
+    fn reopen(&self) {
+        let mut inner = self.lock();
+        if inner.state == FusionSlotState::Closing {
+            inner.state = FusionSlotState::Live;
+        }
+    }
+
+    fn finish_close(&self) {
+        self.lock().state = FusionSlotState::Closed;
+    }
 }
+
+static FUSION_RUN_SLOTS: OnceLock<Mutex<HashMap<String, Arc<FusionRunSlot>>>> = OnceLock::new();
+
+fn fusion_slots() -> &'static Mutex<HashMap<String, Arc<FusionRunSlot>>> {
+    FUSION_RUN_SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lock_slots() -> std::sync::MutexGuard<'static, HashMap<String, Arc<FusionRunSlot>>> {
+    fusion_slots().lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+enum RunReservation {
+    Owned(Arc<FusionRunSlot>),
+    Joined(Arc<FusionRunSlot>),
+}
+
+/// 原子判定"接管新运行 / 加入活动运行"，并在同一临界区内把消息入队。
+///
+/// 并发首发的两个请求只有一个是所有者；另一个的消息只会进活动运行的队列一次。
+fn acquire_run_slot(key: &str, run_id: &str, turn_id: &str, event: &str) -> RunReservation {
+    for _ in 0..4 {
+        let existing = {
+            let mut slots = lock_slots();
+            match slots.get(key).cloned() {
+                Some(existing) if existing.joinable() && !existing.is_cancelled() => Some(existing),
+                Some(_) => {
+                    // 旧槽已收尾/被取消/超时：直接接管，绝不复用它的队列。
+                    slots.remove(key);
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(existing) = existing {
+            if existing.enqueue(event.to_string()) {
+                return RunReservation::Joined(existing);
+            }
+            // 刚好进入收尾：重试，下一轮会因不可加入而接管。
+            continue;
+        }
+        let slot = Arc::new(FusionRunSlot::new(
+            key.to_string(),
+            run_id.to_string(),
+            turn_id.to_string(),
+        ));
+        let owned = {
+            let mut slots = lock_slots();
+            match slots.get(key) {
+                // 另一个并发请求先插入了可加入的槽：改为加入它。
+                Some(other) if other.joinable() && !other.is_cancelled() => {
+                    Some(other.clone())
+                }
+                _ => {
+                    slots.insert(key.to_string(), slot.clone());
+                    None
+                }
+            }
+        };
+        match owned {
+            Some(other) => {
+                if other.enqueue(event.to_string()) {
+                    return RunReservation::Joined(other);
+                }
+            }
+            None => return RunReservation::Owned(slot),
+        }
+    }
+    // 极端竞争：强制接管，绝不把消息投进已收尾的槽。
+    let slot = Arc::new(FusionRunSlot::new(
+        key.to_string(),
+        run_id.to_string(),
+        turn_id.to_string(),
+    ));
+    lock_slots().insert(key.to_string(), slot.clone());
+    RunReservation::Owned(slot)
+}
+
+/// 释放所有权：只有登记表仍指向自己时才移除，避免误删后继运行。
+///
+/// 加锁顺序与 `acquire_run_slot` 一致（登记表 → 槽内部），不会与收尾路径互相等待。
+fn release_run_slot(slot: &Arc<FusionRunSlot>) {
+    {
+        let mut slots = lock_slots();
+        if slots
+            .get(&slot.key)
+            .is_some_and(|existing| Arc::ptr_eq(existing, slot))
+        {
+            slots.remove(&slot.key);
+        }
+    }
+    slot.finish_close();
+}
+
+fn owns_run_slot(slot: &Arc<FusionRunSlot>) -> bool {
+    lock_slots()
+        .get(&slot.key)
+        .is_some_and(|existing| Arc::ptr_eq(existing, slot))
+}
+
+/// 本实例仍在运行的 run id（恢复清扫不能触碰它们的同房间工作）。
+fn active_run_ids() -> Vec<String> {
+    lock_slots()
+        .values()
+        .filter(|slot| !slot.is_cancelled())
+        .map(|slot| slot.run_id.clone())
+        .collect()
+}
+
+/// 房间+团队对应的活动运行槽（取消路径按真实 run 收敛，而不是按房间全量清）。
+fn find_run_slot(room_id: &str, team_id: &str) -> Option<Arc<FusionRunSlot>> {
+    let suffix = format!("|{room_id}|{team_id}");
+    lock_slots()
+        .iter()
+        .find(|(key, _)| key.ends_with(&suffix))
+        .map(|(_, slot)| slot.clone())
+}
+
 
 // ── 发送接纳 ────────────────────────────────────────────────────────────────
 
@@ -190,10 +384,55 @@ pub(crate) struct FusionPrepared {
     user_message: ChatMessageDto,
     user_text: String,
     dedup_key: Option<u64>,
+    /// 本请求预留的运行槽；编排器只在持有它时才算该键的所有者。
+    slot: Arc<FusionRunSlot>,
 }
 
-/// 接纳 fusion 发送：幂等指纹 → 校验 → 持久化用户消息 → 登记 turn/run。
-pub(crate) async fn admit(payload: SendMessageRequest) -> Result<FusionPrepared, ApiError> {
+/// 追问并入活动运行时的回执：不新建 run，响应指向真正处理它的 run。
+pub(crate) struct FusionJoined {
+    room_id: String,
+    team_id: String,
+    run_id: String,
+    turn_id: String,
+    user_message: ChatMessageDto,
+}
+
+/// 一次发送的归属结果：接管新运行，或加入已有运行。
+pub(crate) enum FusionAdmission {
+    New(FusionPrepared),
+    Joined(FusionJoined),
+}
+
+fn joined_response(joined: &FusionJoined) -> SendMessageResponse {
+    SendMessageResponse {
+        execution_failed: false,
+        runtime: Some(chat_run_admission::ChatRunReceipt {
+            turn_id: joined.turn_id.clone(),
+            run_id: joined.run_id.clone(),
+            status: ChatTurnStatus::Running,
+        }),
+        accepted_agent_ids: vec![format!("{}{}", FUSION_TARGET_PREFIX, joined.team_id)],
+        messages: vec![joined.user_message.clone()],
+        tasks: Vec::new(),
+        notes: vec![format!(
+            "已加入运行中的 Fusion 编排（run {}）；主持会按接受顺序处理这条消息。",
+            joined.run_id
+        )],
+        request_bindings: Vec::new(),
+    }
+}
+
+impl FusionJoined {
+    /// 释放该请求持有的去重指纹（追问已入队，视为处理完成）。
+    fn finish(&self, dedup_key: Option<u64>) {
+        if let Some(key) = dedup_key {
+            release_chat_request_fingerprint(key);
+        }
+    }
+}
+
+/// 接纳 fusion 发送：幂等指纹 → 校验 → 持久化用户消息 → 预留归属 → 登记 turn/run。
+pub(crate) async fn admit(payload: SendMessageRequest) -> Result<FusionAdmission, ApiError> {
     let workspace_pin = Arc::new(
         workspace_activity::pin_workspace().map_err(|message| api_error(StatusCode::CONFLICT, &message))?,
     );
@@ -215,9 +454,14 @@ pub(crate) async fn admit(payload: SendMessageRequest) -> Result<FusionPrepared,
         }
     }
     match admit_inner(payload, workspace_pin, workspace_id).await {
-        Ok(mut prepared) => {
+        Ok(FusionAdmission::New(mut prepared)) => {
             prepared.dedup_key = dedup_key;
-            Ok(prepared)
+            Ok(FusionAdmission::New(prepared))
+        }
+        Ok(FusionAdmission::Joined(joined)) => {
+            // 追问已入队：该请求的处理在此完成，指纹随释放。
+            joined.finish(dedup_key);
+            Ok(FusionAdmission::Joined(joined))
         }
         Err(error) => {
             if let Some(key) = dedup_key {
@@ -232,7 +476,7 @@ async fn admit_inner(
     payload: SendMessageRequest,
     workspace_pin: Arc<workspace_activity::WorkspacePin>,
     workspace_id: String,
-) -> Result<FusionPrepared, ApiError> {
+) -> Result<FusionAdmission, ApiError> {
     let team_id = fusion_team_id_of(&payload.target_agent_ids)?;
     let db_path = default_session_sqlite_path();
     let resolved = resolve_team(&db_path, &team_id)?;
@@ -282,84 +526,135 @@ async fn admit_inner(
     let turn_id = new_chat_turn_id();
     let (run_id, claim_token) = new_runtime_run_identifiers()
         .map_err(|message| api_error(StatusCode::INTERNAL_SERVER_ERROR, &message))?;
-    create_chat_runtime_run_sqlite(
-        &db_path,
-        &run_id,
-        &claim_token,
-        &workspace_id,
-        payload.session_id.as_deref(),
-        &room_id,
-        &turn_id,
-    )
-    .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("创建运行记录失败：{error}")))?;
-    let cancellation = register_chat_turn_with_run(
-        &turn_id,
-        Some(run_id.clone()),
-        payload.session_id.clone(),
-        room_id.clone(),
-    );
-    mark_live_turn_active(&turn_id, &room_id, cancellation.clone());
-    let mut guard = ChatTurnGuard::new_runtime(
-        turn_id.clone(),
-        run_id.clone(),
-        claim_token.clone(),
-        db_path.clone(),
-    );
-    guard = guard.with_workspace_pin(workspace_pin);
-    if let Some(scope) = chat_run_scope_for(
-        &workspace_id,
-        &room_id,
-        payload.session_id.as_deref(),
-        &turn_id,
-        &run_id,
-    ) {
-        guard = guard.with_scope(scope);
+    // F01：在创建 run 记录、安装取消句柄之前完成所有权预留。
+    // F06：首轮与追问都只送**已冻结**的本轮输入（含附件正文），不再回退到裸 user_text。
+    let event_text = format!("【用户新消息】{content}");
+    let key = fusion_run_key(&workspace_id, &room_id, &team_id);
+    let slot = match acquire_run_slot(&key, &run_id, &turn_id, &event_text) {
+        RunReservation::Joined(active) => {
+            // 追问保存一次并投给活动运行；响应指向其真实 run，不新建 run 记录。
+            return Ok(FusionAdmission::Joined(FusionJoined {
+                room_id,
+                team_id,
+                run_id: active.run_id.clone(),
+                turn_id: active.turn_id.clone(),
+                user_message,
+            }));
+        }
+        RunReservation::Owned(slot) => slot,
+    };
+    let cleanup_db_path = db_path.clone();
+    let cleanup_run_id = run_id.clone();
+    let cleanup_claim_token = claim_token.clone();
+    let cleanup_turn_id = turn_id.clone();
+    let prepared = (|| -> Result<FusionPrepared, ApiError> {
+        create_chat_runtime_run_sqlite(
+            &db_path,
+            &run_id,
+            &claim_token,
+            &workspace_id,
+            payload.session_id.as_deref(),
+            &room_id,
+            &turn_id,
+        )
+        .map_err(|error| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("创建运行记录失败：{error}"),
+            )
+        })?;
+        let cancellation = register_chat_turn_with_run(
+            &turn_id,
+            Some(run_id.clone()),
+            payload.session_id.clone(),
+            room_id.clone(),
+        );
+        mark_live_turn_active(&turn_id, &room_id, cancellation.clone());
+        if !slot.arm(cancellation.clone()) {
+            return Err(api_error(StatusCode::CONFLICT, "Fusion 运行归属已被接管"));
+        }
+        let mut guard = ChatTurnGuard::new_runtime(
+            turn_id.clone(),
+            run_id.clone(),
+            claim_token.clone(),
+            db_path.clone(),
+        );
+        guard = guard.with_workspace_pin(workspace_pin);
+        if let Some(scope) = chat_run_scope_for(
+            &workspace_id,
+            &room_id,
+            payload.session_id.as_deref(),
+            &turn_id,
+            &run_id,
+        ) {
+            guard = guard.with_scope(scope);
+        }
+        let root_budget = root_execution_budget::RootExecutionBudget::establish(
+            resolved.settings.task_timeout_ms,
+        );
+        let mut parent = frozen_parent_context_at(
+            "fusion",
+            &workspace_id,
+            Some(room_id.as_str()),
+            payload.session_id.as_deref(),
+            Some(turn_id.as_str()),
+            Some(run_id.as_str()),
+        )
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "无法冻结 Fusion 运行上下文",
+            )
+        })?;
+        // 不携带 host_model_snapshots——角色工具表由 fusion scope 精确控制，快照会绕过过滤。
+        parent.root_budget = Some(root_budget.clone());
+        parent.runtime_db_path = Some(db_path.clone());
+        Ok(FusionPrepared {
+            db_path,
+            workspace_id,
+            room_id,
+            resolved,
+            turn_id,
+            run_id,
+            claim_token,
+            cancellation,
+            root_budget,
+            parent,
+            guard,
+            user_message,
+            user_text,
+            dedup_key: None,
+            slot: slot.clone(),
+        })
+    })();
+    match prepared {
+        Ok(prepared) => Ok(FusionAdmission::New(prepared)),
+        Err(error) => {
+            // 失败必须释放所有权，否则同键后续请求会被投进一个不会启动的槽；
+            // 已创建的 run/回合按失败收尾，不留"accepted 但永不启动"的遗留记录。
+            let _ = finalize_chat_runtime_run_sqlite(
+                &cleanup_db_path,
+                &cleanup_run_id,
+                &cleanup_claim_token,
+                ChatTurnStatus::Failed,
+            );
+            let _ = set_chat_turn_status_exact(&cleanup_turn_id, ChatTurnStatus::Failed);
+            release_run_slot(&slot);
+            Err(error)
+        }
     }
-    let root_budget = root_execution_budget::RootExecutionBudget::establish(
-        resolved.settings.task_timeout_ms,
-    );
-    let mut parent = frozen_parent_context_at(
-        "fusion",
-        &workspace_id,
-        Some(room_id.as_str()),
-        payload.session_id.as_deref(),
-        Some(turn_id.as_str()),
-        Some(run_id.as_str()),
-    )
-    .ok_or_else(|| api_error(StatusCode::INTERNAL_SERVER_ERROR, "无法冻结 Fusion 运行上下文"))?;
-    // 不携带 host_model_snapshots——角色工具表由 fusion scope 精确控制，快照会绕过过滤。
-    parent.root_budget = Some(root_budget.clone());
-    parent.runtime_db_path = Some(db_path.clone());
-
-    // 同房间同团队已有编排器在跑：本轮只把新消息投为其主持事件，不起新编排器。
-    let _ = push_event_to_active_run(
-        &room_id,
-        &team_id,
-        format!("【用户新消息】{user_text}"),
-    );
-
-    Ok(FusionPrepared {
-        db_path,
-        workspace_id,
-        room_id,
-        resolved,
-        turn_id,
-        run_id,
-        claim_token,
-        cancellation,
-        root_budget,
-        parent,
-        guard,
-        user_message,
-        user_text,
-        dedup_key: None,
-    })
 }
 
 // ── 非流式入口 ──────────────────────────────────────────────────────────────
 
 pub(crate) async fn send(payload: SendMessageRequest) -> ApiResult<axum::Json<SendMessageResponse>> {
-    let mut prepared = admit(payload).await?;
+    match admit(payload).await? {
+        FusionAdmission::Joined(joined) => Ok(axum::Json(joined_response(&joined))),
+        FusionAdmission::New(prepared) => send_new(prepared),
+    }
+}
+
+fn send_new(mut prepared: FusionPrepared) -> ApiResult<axum::Json<SendMessageResponse>> {
     let user_message = prepared.user_message.clone();
     let target = format!("{}{}", FUSION_TARGET_PREFIX, prepared.resolved.team.id);
     let started = start_chat_runtime_run_sqlite(
@@ -370,6 +665,10 @@ pub(crate) async fn send(payload: SendMessageRequest) -> ApiResult<axum::Json<Se
     .unwrap_or(false);
     if !started {
         let _ = prepared.guard.finish(ChatTurnStatus::Failed);
+        release_run_slot(&prepared.slot);
+        if let Some(key) = prepared.dedup_key {
+            release_chat_request_fingerprint(key);
+        }
         return Err(api_error(StatusCode::CONFLICT, "Fusion 运行启动冲突"));
     }
     spawn_orchestrator(prepared);
@@ -387,9 +686,45 @@ pub(crate) async fn send(payload: SendMessageRequest) -> ApiResult<axum::Json<Se
 // ── 流式入口：立即 done，编排器后台运行，角色消息经聊天室 SSE 增量同步到达 ──────
 
 pub(crate) fn stream_events(
-    prepared: FusionPrepared,
+    admission: FusionAdmission,
 ) -> impl futures_core::Stream<Item = Result<Event, std::convert::Infallible>> {
     async_stream::stream! {
+        let prepared = match admission {
+            FusionAdmission::Joined(joined) => {
+                let target = format!("{}{}", FUSION_TARGET_PREFIX, joined.team_id);
+                yield Ok(sse_json_event(
+                    "started",
+                    &ChatStreamStarted {
+                        turn_id: joined.turn_id.clone(),
+                        chat_room_id: joined.room_id.clone(),
+                        run_id: Some(joined.run_id.clone()),
+                    },
+                ));
+                yield Ok(sse_json_event("message", &joined.user_message));
+                yield Ok(sse_json_event(
+                    "message",
+                    &room_message_for(
+                        &joined.room_id,
+                        "Fusion Team",
+                        "fusion-status",
+                        "已加入运行中的 Fusion 编排；主持会按接受顺序处理这条消息。",
+                    ),
+                ));
+                yield Ok(sse_json_event(
+                    "done",
+                    &ChatStreamDone {
+                        turn_id: joined.turn_id,
+                        run_id: Some(joined.run_id),
+                        status: ChatTurnStatus::Completed,
+                        accepted_agent_ids: vec![target],
+                        tasks: Vec::new(),
+                    },
+                ));
+                return;
+            }
+            FusionAdmission::New(prepared) => prepared,
+        };
+        let mut prepared = prepared;
         let turn_id = prepared.turn_id.clone();
         let run_id = prepared.run_id.clone();
         let room_id = prepared.room_id.clone();
@@ -410,6 +745,11 @@ pub(crate) fn stream_events(
         )
         .unwrap_or(false);
         if !started {
+            let _ = prepared.guard.finish(ChatTurnStatus::Failed);
+            release_run_slot(&prepared.slot);
+            if let Some(key) = prepared.dedup_key {
+                release_chat_request_fingerprint(key);
+            }
             yield Ok(sse_json_event(
                 "error",
                 &ChatStreamError { message: "Fusion 运行启动冲突".to_string() },
@@ -453,52 +793,43 @@ pub(crate) fn stream_events(
 
 fn spawn_orchestrator(prepared: FusionPrepared) {
     tokio::spawn(async move {
-        let mut prepared = prepared;
-        let key = run_key(&prepared.room_id, &prepared.resolved.team.id);
-        let run = Arc::new(ActiveFusionRun {
-            cancellation: prepared.cancellation.clone(),
-            pending_events: Mutex::new(Vec::new()),
-        });
-        let replaced = fusion_runs()
-            .lock()
-            .ok()
-            .and_then(|mut runs| runs.insert(key.clone(), run.clone()));
-        if let Some(old) = replaced {
-            // 同键旧运行残留：取消其编排器（旧 orchestrator 会在轮次边界退出）。
-            old.cancellation.request();
-        }
-        let cancellation = prepared.cancellation.clone();
-        let budget = prepared.root_budget.clone();
-        let db_path = prepared.db_path.clone();
-        let room_id = prepared.room_id.clone();
-        let team_id = prepared.resolved.team.id.clone();
-        let dedup_key = prepared.dedup_key;
-        let status = match await_chat_turn(
-            cancellation.as_ref(),
-            root_execution_budget::scope(
-                budget,
-                CHAT_CANCELLATION.scope(
-                    Arc::clone(&cancellation),
-                    orchestrate_inner(&prepared, &run),
-                ),
-            ),
-        )
-        .await
-        {
-            Ok(status) => status,
-            Err(_) => ChatTurnStatus::Interrupted,
-        };
-        let _ = store::fusion_brief_cancel_running(&db_path, &room_id, &team_id);
-        if let Ok(mut runs) = fusion_runs().lock() {
-            if runs.get(&key).map(|existing| Arc::ptr_eq(existing, &run)) == Some(true) {
-                runs.remove(&key);
-            }
-        }
-        prepared.guard.finish(status);
-        if let Some(key) = dedup_key {
-            release_chat_request_fingerprint(key);
-        }
+        run_orchestrator(prepared).await;
     });
+}
+
+async fn run_orchestrator(prepared: FusionPrepared) {
+    let slot = prepared.slot.clone();
+    let cancellation = prepared.cancellation.clone();
+    let budget = prepared.root_budget.clone();
+    let db_path = prepared.db_path.clone();
+    let room_id = prepared.room_id.clone();
+    let team_id = prepared.resolved.team.id.clone();
+    let run_id = prepared.run_id.clone();
+    let dedup_key = prepared.dedup_key;
+    let status = match await_chat_turn(
+        cancellation.as_ref(),
+        root_execution_budget::scope(
+            budget,
+            CHAT_CANCELLATION.scope(
+                Arc::clone(&cancellation),
+                orchestrate_inner(&prepared, &slot),
+            ),
+        ),
+    )
+    .await
+    {
+        Ok(status) => status,
+        Err(_) => ChatTurnStatus::Interrupted,
+    };
+    // 收尾按 run 身份：只收敛本 run 拥有的交接，旧 run 迟到退出不影响新 run 的队列。
+    slot.finish_close();
+    let _ = store::fusion_briefs_cancel(&db_path, &room_id, &team_id, Some(&run_id));
+    release_run_slot(&slot);
+    let mut guard = prepared.guard;
+    guard.finish(status);
+    if let Some(key) = dedup_key {
+        release_chat_request_fingerprint(key);
+    }
 }
 
 #[derive(Default)]
@@ -547,41 +878,47 @@ fn task_open(prepared: &FusionPrepared) -> Option<store::FusionTaskRow> {
     .flatten()
 }
 
-async fn orchestrate_inner(prepared: &FusionPrepared, run: &Arc<ActiveFusionRun>) -> ChatTurnStatus {
-    // 上次进程遗留的 running brief 收敛为 interrupted（不重放）；
-    // 受影响 brief 转为恢复事件交给主持（继续/放弃由主持决定，不自动重放）。
-    let interrupted = store::fusion_briefs_by_status(
+async fn orchestrate_inner(prepared: &FusionPrepared, slot: &Arc<FusionRunSlot>) -> ChatTurnStatus {
+    // F02：编排开始**不再**做全库清扫——恢复只发生在实例启动（startup_sweep）或确认旧 run
+    // 已终止的路径。这里只投递"归属失效 run"留下的待通知恢复记录，且只投一次。
+    let notices = store::fusion_recovery_notices_pending(
         &prepared.db_path,
         &prepared.room_id,
         &prepared.resolved.team.id,
-        "running",
     )
     .unwrap_or_default();
-    let swept = store::fusion_briefs_sweep_interrupted(&prepared.db_path).unwrap_or(0);
     let settings = &prepared.resolved.settings;
     let mut stats = OrchestrateStats::default();
-    // 首轮主持事件：用户消息（线程里由 run_role_turn 落库）。
-    let mut host_events = vec![format!("【用户消息】{}", prepared.user_text)];
-    if swept > 0 {
-        // 中断 brief 的执行者工作项回 pending；待主持决定后重新派发。
-        let _ = store::fusion_work_items_sweep_running(&prepared.db_path);
-        for brief in &interrupted {
-            host_events.push(format!(
-                "【恢复】上次进程中断的 brief {}（{} → {}，kind={}）已标记 interrupted，未重放。\
-                 请核查当前实际状态后决定：重新派发执行（新 brief）或放弃该工作项。",
-                brief.id, brief.from_role, brief.to_role, brief.kind
-            ));
-        }
+    // 首轮主持事件：只送已冻结的本轮输入（含附件正文），由 run_role_turn 落库。
+    let mut host_events = vec![format!("【用户消息】{}", prepared.user_message.content)];
+    let mut pending_notice_ids: Vec<String> = Vec::new();
+    for (notice_id, failed_run_id, payload) in &notices {
+        pending_notice_ids.push(notice_id.clone());
+        host_events.push(format!(
+            "【恢复】上次进程中断的 run {} 遗留了工作（{}）。已按 run 身份标记 interrupted 并回到 pending，\
+             未自动重放；请核查当前实际状态后决定：重新派发执行（新 brief）或放弃该工作项。",
+            failed_run_id.as_deref().unwrap_or("（未知）"),
+            payload
+        ));
+    }
+    if !pending_notice_ids.is_empty() {
         emit(
             prepared,
             "Fusion Team",
             "fusion-status",
-            &format!("检测到 {} 条上次进程中断的任务交接，已标记为 interrupted 等待主持恢复。", interrupted.len().max(swept)),
+            &format!(
+                "检测到 {} 条上次进程中断的交接，已标记为 interrupted 等待主持恢复（未重放）。",
+                pending_notice_ids.len()
+            ),
         );
     }
     loop {
         if prepared.cancellation.is_requested() {
             emit(prepared, "Fusion Team", "fusion-status", "已按用户请求停止。");
+            return ChatTurnStatus::Interrupted;
+        }
+        if !owns_run_slot(slot) {
+            emit(prepared, "Fusion Team", "fusion-status", "该运行已被新的编排接管，停止推进。");
             return ChatTurnStatus::Interrupted;
         }
         if prepared.root_budget.is_expired() {
@@ -590,7 +927,7 @@ async fn orchestrate_inner(prepared: &FusionPrepared, run: &Arc<ActiveFusionRun>
             return ChatTurnStatus::Failed;
         }
         // 合并活动期间新到的用户消息。
-        host_events.append(&mut drain_events(run));
+        host_events.append(&mut slot.drain());
 
         if !host_events.is_empty() {
             let prompt = host_events.join("\n\n");
@@ -606,6 +943,13 @@ async fn orchestrate_inner(prepared: &FusionPrepared, run: &Arc<ActiveFusionRun>
                     let trimmed = answer.trim();
                     if !trimmed.is_empty() {
                         emit(prepared, "主持", "fusion-reply", trimmed);
+                    }
+                    // 主持已看到这些恢复通知：之后不再重复投递。
+                    if !pending_notice_ids.is_empty() {
+                        let _ = store::fusion_recovery_notices_mark_delivered(
+                            &prepared.db_path,
+                            &std::mem::take(&mut pending_notice_ids),
+                        );
                     }
                 }
                 Err(outcome) => {
@@ -635,9 +979,11 @@ async fn orchestrate_inner(prepared: &FusionPrepared, run: &Arc<ActiveFusionRun>
         )
         .unwrap_or_default();
         if queued.is_empty() {
-            // 退出前再收一轮迟到事件，缩小与推送方的竞态窗口。
-            host_events.append(&mut drain_events(run));
-            if !host_events.is_empty() {
+            // 退出前原子地拒绝新加入并再收一轮迟到事件，缩小与推送方的竞态窗口。
+            let late = slot.begin_close();
+            if !late.is_empty() {
+                host_events.extend(late);
+                slot.reopen();
                 continue;
             }
             finalize_open_task(prepared, "");
@@ -646,6 +992,10 @@ async fn orchestrate_inner(prepared: &FusionPrepared, run: &Arc<ActiveFusionRun>
         for brief in queued {
             if prepared.cancellation.is_requested() {
                 emit(prepared, "Fusion Team", "fusion-status", "已按用户请求停止。");
+                return ChatTurnStatus::Interrupted;
+            }
+            if !owns_run_slot(slot) {
+                emit(prepared, "Fusion Team", "fusion-status", "该运行已被新的编排接管，停止推进。");
                 return ChatTurnStatus::Interrupted;
             }
             if prepared.root_budget.is_expired() {
@@ -817,6 +1167,7 @@ async fn run_role_turn(
             .map(str::trim)
             .filter(|line| !line.is_empty())
             .map(|line| line.chars().take(160).collect::<String>()),
+        run_id: prepared.run_id.clone(),
     };
     let response = scope(
         scope_value,
@@ -1146,15 +1497,24 @@ pub(crate) async fn api_fusion_task_cancel(
     let Some(task) = store::fusion_task_get(&db_path, &task_id)? else {
         return Err(api_error(StatusCode::NOT_FOUND, "任务不存在"));
     };
-    let key = run_key(&task.room_id, &task.team_id);
-    let run = fusion_runs()
-        .lock()
-        .ok()
-        .and_then(|runs| runs.get(&key).cloned());
-    if let Some(run) = run {
-        run.cancellation.request();
+    // 只收敛本任务所属的活动 run 拥有的交接，不按房间全量取消。
+    match find_run_slot(&task.room_id, &task.team_id) {
+        Some(slot) => {
+            if let Some(cancellation) = slot.cancellation() {
+                cancellation.request();
+            }
+            let _ = store::fusion_briefs_cancel(
+                &db_path,
+                &task.room_id,
+                &task.team_id,
+                Some(slot.run_id.as_str()),
+            );
+        }
+        None => {
+            // 没有活动 run：旧库可能留有未标 run 的交接，按房间+团队收敛一次。
+            let _ = store::fusion_brief_cancel_running(&db_path, &task.room_id, &task.team_id);
+        }
     }
-    let _ = store::fusion_brief_cancel_running(&db_path, &task.room_id, &task.team_id);
     store::fusion_task_update(&db_path, &task_id, "cancelled", None, None)?;
     Ok(axum::Json(json!({"cancelled": true})))
 }
@@ -1169,8 +1529,28 @@ pub(crate) struct FusionDecisionAnswerPayload {
     session_id: Option<String>,
 }
 
-/// 决策卡片回答：写答案 → 任务回 executing → 房间 answered 卡片 →
-/// 以合成用户回合重启编排器（点选规则直达；自由文本由主持映射）。
+/// 决策回执：同答案重复提交返回同一份回执；失败可重试时带上原因。
+fn decision_receipt(db_path: &Path, decision_id: &str, label: &str, retryable: bool) -> JsonValue {
+    let resume = store::fusion_decision_resume_get(db_path, decision_id)
+        .ok()
+        .flatten();
+    json!({
+        "answered": true,
+        "decision_id": decision_id,
+        "answer": label,
+        "resumed": resume.as_ref().is_some_and(|row| row.state == "running"),
+        "resume_state": resume.as_ref().map(|row| row.state.clone()),
+        "run_id": resume.as_ref().and_then(|row| row.run_id.clone()),
+        "retryable": retryable,
+        "fail_reason": resume.as_ref().and_then(|row| row.fail_reason.clone()),
+    })
+}
+
+/// 决策卡片回答（F03）：
+/// 1. 提交前校验任务/团队/答案；
+/// 2. 答案与"待续跑"记录**同事务**落库，按 decision 去重——同答案返回已有回执，
+///    不同答案返回冲突；
+/// 3. 提交后由宿主领取续跑，成功绑定真实 run 后才进入 executing；失败留下原因可重试。
 pub(crate) async fn api_fusion_decision_answer(
     AxumPath(decision_id): AxumPath<String>,
     axum::Json(payload): axum::Json<FusionDecisionAnswerPayload>,
@@ -1179,9 +1559,6 @@ pub(crate) async fn api_fusion_decision_answer(
     let Some(decision) = store::fusion_decision_get(&db_path, &decision_id)? else {
         return Err(api_error(StatusCode::NOT_FOUND, "决策不存在或已过期"));
     };
-    if decision.status != "pending" {
-        return Err(api_error(StatusCode::CONFLICT, "该决策已回答"));
-    }
     // options_json 形态：{options:[...], allow_free_text}（兼容历史裸数组）。
     let meta: JsonValue =
         serde_json::from_str(&decision.options_json).unwrap_or_else(|_| json!({}));
@@ -1226,26 +1603,68 @@ pub(crate) async fn api_fusion_decision_answer(
         "free_text": free_text,
     })
     .to_string();
-    if !store::fusion_decision_answer(&db_path, &decision_id, &answer_json)? {
-        return Err(api_error(StatusCode::CONFLICT, "该决策已回答"));
+
+    // 同答案重复提交且上次续跑失败：允许重试；其余重复只返回回执。
+    let mut retry = false;
+    // 提交前校验工作区：决策只能在本轮运行所属工程内续跑。
+    let workspace_id = workspace_identity(&active_workspace_path());
+    if let Some(task_workspace) = store::fusion_task_workspace(&db_path, &decision.task_id)? {
+        if task_workspace != workspace_id {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "该决策属于另一个工程的运行，未提交本轮；请切回原工程后重试",
+            ));
+        }
+    }
+    match store::fusion_decision_submit_answer(&db_path, &decision_id, &answer_json)? {
+        store::DecisionSubmitOutcome::Recorded => {}
+        store::DecisionSubmitOutcome::AlreadyAnswered { same: true, retryable } => {
+            if !retryable {
+                return Ok(axum::Json(decision_receipt(&db_path, &decision_id, &label, false)));
+            }
+            retry = true;
+        }
+        store::DecisionSubmitOutcome::AlreadyAnswered { same: false, .. } => {
+            return Err(api_error(StatusCode::CONFLICT, "该决策已用其他答案回答，不能改写"));
+        }
+        store::DecisionSubmitOutcome::TaskNotResumable { status } => {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                &format!("任务状态为 {status}，不能再续跑；答案未保存"),
+            ));
+        }
+        store::DecisionSubmitOutcome::TeamUnavailable => {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "Fusion Team 已停用或删除，答案未保存；启用团队后可用同一答案重试",
+            ));
+        }
+        store::DecisionSubmitOutcome::Missing => {
+            return Err(api_error(StatusCode::NOT_FOUND, "决策或所属任务已不存在"));
+        }
+    }
+    // 宿主领取续跑：只有一个请求真正推进。
+    if !store::fusion_decision_resume_claim(&db_path, &decision_id)? {
+        return Ok(axum::Json(decision_receipt(&db_path, &decision_id, &label, false)));
     }
     let Some(task) = store::fusion_task_get(&db_path, &decision.task_id)? else {
+        let _ = store::fusion_decision_resume_fail(&db_path, &decision_id, "决策所属任务已不存在");
         return Err(api_error(StatusCode::NOT_FOUND, "决策所属任务已不存在"));
     };
-    if task.status == "awaiting_user" {
-        store::fusion_task_update(&db_path, &decision.task_id, "executing", None, None)?;
+    if !retry {
+        // 首次提交才写可见的已答卡片，避免同一决策出现重复消息。
+        emit_room_message(
+            &task.room_id,
+            "主持",
+            "fusion-decision",
+            &format!(
+                "已收到你的决定\n{}\n选择：{}\n[fusion-decision]{}",
+                decision.question,
+                label,
+                json!({"id": decision_id, "answered": true, "answer": label})
+            ),
+        );
     }
-    emit_room_message(
-        &task.room_id,
-        "主持",
-        "fusion-decision",
-        &format!(
-            "已收到你的决定\n{}\n选择：{}\n[fusion-decision]{}",
-            decision.question,
-            label,
-            json!({"id": decision_id, "answered": true, "answer": label})
-        ),
-    );
     // 恢复推进：合成 fusion 目标的用户回合复用 admit→编排器全链路
     // （决策记录已落库，事件文本提示主持这是规则直达的回答）。
     let resume = SendMessageRequest {
@@ -1258,31 +1677,199 @@ pub(crate) async fn api_fusion_decision_answer(
         selected_message_ids: None,
         attachments: None,
     };
-    let prepared = admit(resume).await?;
-    let started =
-        start_chat_runtime_run_sqlite(&prepared.db_path, &prepared.run_id, &prepared.claim_token)
+    let admission = match admit(resume).await {
+        Ok(admission) => admission,
+        Err(error) => {
+            let reason = api_error_message(error);
+            let _ = store::fusion_decision_resume_fail(
+                &db_path,
+                &decision_id,
+                &format!("续跑接纳失败：{reason}"),
+            );
+            emit_room_message(
+                &task.room_id,
+                "Fusion Team",
+                "fusion-status",
+                &format!("决策已保存，但续跑未能接纳：{reason}。可用同一答案重试。"),
+            );
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                &format!("决策已保存，但续跑未能接纳：{reason}；可用同一答案重试"),
+            ));
+        }
+    };
+    let bound = match admission {
+        FusionAdmission::Joined(joined) => {
+            // 已并入活动运行：绑定它的真实 run，再进入 executing。
+            let _ = store::fusion_decision_resume_bind(&db_path, &decision_id, &joined.run_id);
+            let _ = store::fusion_task_transition(
+                &db_path,
+                &decision.task_id,
+                &["awaiting_user", "planning", "executing"],
+                "executing",
+            );
+            joined.run_id.clone()
+        }
+        FusionAdmission::New(mut prepared) => {
+            let started = start_chat_runtime_run_sqlite(
+                &prepared.db_path,
+                &prepared.run_id,
+                &prepared.claim_token,
+            )
             .unwrap_or(false);
-    if !started {
-        let mut prepared = prepared;
-        let _ = prepared.guard.finish(ChatTurnStatus::Failed);
-        return Err(api_error(StatusCode::CONFLICT, "恢复运行启动冲突，请稍后重试"));
-    }
-    spawn_orchestrator(prepared);
+            if !started {
+                let _ = prepared.guard.finish(ChatTurnStatus::Failed);
+                release_run_slot(&prepared.slot);
+                if let Some(key) = prepared.dedup_key {
+                    release_chat_request_fingerprint(key);
+                }
+                let _ = store::fusion_decision_resume_fail(
+                    &db_path,
+                    &decision_id,
+                    "Fusion 运行启动冲突",
+                );
+                emit_room_message(
+                    &task.room_id,
+                    "Fusion Team",
+                    "fusion-status",
+                    "决策已保存，但续跑未能启动（运行启动冲突）。可用同一答案重试。",
+                );
+                return Err(api_error(
+                    StatusCode::CONFLICT,
+                    "决策已保存，但续跑未能启动（运行启动冲突）；可用同一答案重试",
+                ));
+            }
+            // 成功绑定真实 run 后才进入 executing。
+            let _ = store::fusion_decision_resume_bind(&db_path, &decision_id, &prepared.run_id);
+            let _ = store::fusion_task_transition(
+                &db_path,
+                &decision.task_id,
+                &["awaiting_user", "planning", "executing"],
+                "executing",
+            );
+            let run_id = prepared.run_id.clone();
+            spawn_orchestrator(prepared);
+            run_id
+        }
+    };
     Ok(axum::Json(json!({
         "answered": true,
         "decision_id": decision_id,
         "answer": label,
+        "resumed": true,
+        "resume_state": "running",
+        "run_id": bound,
+        "retryable": false,
     })))
 }
 
-/// 进程启动清扫：遗留 running brief → interrupted、running 工作项 → pending。
-/// 在会话 schema 初始化完成后调用一次；不自动重放任何副作用。
+/// 进程启动清扫（F02）：只收敛**归属已失效运行**的 running brief/工作项，并把待通知
+/// 主持的恢复记录同事务落库。在会话 schema 初始化完成后调用一次；不自动重放任何副作用。
 pub(crate) fn startup_sweep(db_path: &Path) {
-    match store::fusion_briefs_sweep_interrupted(db_path) {
-        Ok(count) if count > 0 => {
-            diag_log(&format!("fusion 启动清扫：{count} 条 running brief 标记 interrupted"));
-            let _ = store::fusion_work_items_sweep_running(db_path);
+    let active = active_run_ids();
+    match store::fusion_recovery_sweep(db_path, &active) {
+        Ok(report) if report.briefs > 0 || report.work_items > 0 || report.notices > 0 => {
+            diag_log(&format!(
+                "fusion 启动清扫：{} 条 running brief 标记 interrupted、{} 条工作项回到 pending、{} 条恢复通知待投递",
+                report.briefs, report.work_items, report.notices
+            ));
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+
+    fn unique_key(tag: &str) -> String {
+        format!("ws-{tag}-{}", unix_timestamp_millis())
+    }
+
+    /// F01 并发屏障：同一归属键下的并发首发只产生一个所有者，其余各入队一次。
+    #[test]
+    fn concurrent_first_send_elects_single_owner() {
+        let key = unique_key("elect");
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for index in 0..8 {
+            let key = key.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let reservation = acquire_run_slot(
+                    &key,
+                    &format!("run-{index}"),
+                    &format!("turn-{index}"),
+                    &format!("【用户新消息】msg-{index}"),
+                );
+                match reservation {
+                    RunReservation::Owned(slot) => (true, slot),
+                    RunReservation::Joined(slot) => (false, slot),
+                }
+            }));
+        }
+        let results = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("线程不应 panic"))
+            .collect::<Vec<_>>();
+        let owned = results.iter().filter(|(owned, _)| *owned).collect::<Vec<_>>();
+        assert_eq!(owned.len(), 1, "同一归属键只能有一个所有者");
+        let slot = owned[0].1.clone();
+        assert_eq!(slot.drain().len(), 7, "其余 7 条追问各入队一次");
+        // 收尾后所有权可以被下一个请求接管，且旧槽不会被误删。
+        release_run_slot(&slot);
+        match acquire_run_slot(&key, "run-next", "turn-next", "next") {
+            RunReservation::Owned(next) => release_run_slot(&next),
+            RunReservation::Joined(_) => panic!("收尾后不应再加入旧运行"),
+        }
+    }
+
+    /// F01：取消后的运行不再接收追问，后继请求接管新运行。
+    #[test]
+    fn join_after_cancel_creates_new_owner() {
+        let key = unique_key("cancel");
+        let slot = match acquire_run_slot(&key, "run-a", "turn-a", "a") {
+            RunReservation::Owned(slot) => slot,
+            RunReservation::Joined(_) => panic!("首次请求应当接管"),
+        };
+        let token = Arc::new(ChatTurnCancellation::new());
+        assert!(slot.arm(token.clone()));
+        match acquire_run_slot(&key, "run-b", "turn-b", "b") {
+            RunReservation::Joined(joined) => assert!(Arc::ptr_eq(&joined, &slot)),
+            RunReservation::Owned(_) => panic!("活动运行应接管追问"),
+        }
+        assert_eq!(slot.drain().len(), 1);
+        token.request();
+        match acquire_run_slot(&key, "run-c", "turn-c", "c") {
+            RunReservation::Owned(fresh) => {
+                assert_ne!(fresh.run_id, slot.run_id);
+                assert!(!owns_run_slot(&slot), "旧运行不再是所有者");
+                assert!(owns_run_slot(&fresh), "新运行接管");
+                release_run_slot(&fresh);
+            }
+            RunReservation::Joined(_) => panic!("已取消的运行不再接收追问"),
+        }
+    }
+
+    /// F01：旧 run 迟到的收尾不得移除新 run 的所有权。
+    #[test]
+    fn stale_release_does_not_drop_new_owner() {
+        let key = unique_key("stale");
+        let old = match acquire_run_slot(&key, "run-old", "turn-old", "old") {
+            RunReservation::Owned(slot) => slot,
+            RunReservation::Joined(_) => panic!("首次请求应当接管"),
+        };
+        let token = Arc::new(ChatTurnCancellation::new());
+        assert!(old.arm(token.clone()));
+        token.request();
+        let fresh = match acquire_run_slot(&key, "run-fresh", "turn-fresh", "fresh") {
+            RunReservation::Owned(slot) => slot,
+            RunReservation::Joined(_) => panic!("已取消运行不应再接追问"),
+        };
+        // 旧 run 迟到收尾。
+        release_run_slot(&old);
+        assert!(owns_run_slot(&fresh), "旧 run 收尾不能移除新 run 的所有权");
+        release_run_slot(&fresh);
     }
 }
