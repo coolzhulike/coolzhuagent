@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::path::PathBuf;
 
+mod decision_delivery;
 pub(super) mod runtime;
 pub(super) mod store;
 pub(super) mod team_tools;

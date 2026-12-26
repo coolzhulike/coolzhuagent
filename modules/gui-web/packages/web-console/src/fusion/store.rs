@@ -378,7 +378,7 @@ pub(super) struct FusionRoleMessage {
     pub kind: String,
 }
 
-fn connection_for(path: &Path) -> ApiResult<session_db::PooledConnection> {
+pub(super) fn connection_for(path: &Path) -> ApiResult<session_db::PooledConnection> {
     let connection = open_session_connection(path).map_err(sqlite_api_error)?;
     initialize_session_schema(&connection).map_err(sqlite_api_error)?;
     Ok(connection)
@@ -1678,7 +1678,7 @@ pub(super) fn fusion_decision_resume_claim(path: &Path, decision_id: &str) -> Ap
     let connection = connection_for(path)?;
     let changed = connection
         .execute(
-            "UPDATE fusion_decision_resumes SET state='claimed', fail_reason=NULL, updated_at=?2
+            "UPDATE fusion_decision_resumes SET state='claimed', run_id=NULL, finished_at=NULL, fail_reason=NULL, updated_at=?2
              WHERE decision_id=?1 AND state IN ('pending','failed')",
             params![decision_id, u64_to_i64(unix_timestamp_millis())],
         )
@@ -1686,8 +1686,9 @@ pub(super) fn fusion_decision_resume_claim(path: &Path, decision_id: &str) -> Ap
     Ok(changed > 0)
 }
 
-/// 领取后成功绑定真实 run：claimed → running + run_id。
-pub(super) fn fusion_decision_resume_bind(
+/// 为旧库恢复测试构造历史绑定。线上投递由 decision_delivery 同事务推进任务和决策。
+#[cfg(test)]
+fn fusion_decision_resume_bind(
     path: &Path,
     decision_id: &str,
     run_id: &str,
@@ -1720,8 +1721,9 @@ pub(super) fn fusion_decision_resume_fail(
     Ok(changed > 0)
 }
 
-/// 任务状态的条件转移（取消/领取竞争按同一状态约束处理）。
-pub(super) fn fusion_task_transition(
+/// 用于历史夹具的条件更新。
+#[cfg(test)]
+fn fusion_task_transition(
     path: &Path,
     task_id: &str,
     allowed_from: &[&str],
@@ -1766,26 +1768,6 @@ pub(super) fn fusion_runtime_run_state(path: &Path, run_id: &str) -> ApiResult<O
         )
         .optional()
         .map_err(sqlite_api_error)
-}
-
-/// 续跑终态收敛（绑定 run 已终止）。
-pub(super) fn fusion_decision_resume_mark_terminal(
-    path: &Path,
-    decision_id: &str,
-    state: &str,
-    reason: Option<&str>,
-) -> ApiResult<bool> {
-    let connection = connection_for(path)?;
-    let now = u64_to_i64(unix_timestamp_millis());
-    let changed = connection
-        .execute(
-            "UPDATE fusion_decision_resumes
-                SET state=?2, fail_reason=?3, finished_at=?4, updated_at=?4
-              WHERE decision_id=?1 AND state IN ('running','claimed','pending','failed')",
-            params![decision_id, state, reason, now],
-        )
-        .map_err(sqlite_api_error)?;
-    Ok(changed > 0)
 }
 
 /// 绑定 run 退出时收敛该 run 的续跑记录（成功/失败/中断终态）。

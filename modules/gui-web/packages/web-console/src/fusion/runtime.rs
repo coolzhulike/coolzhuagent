@@ -1,6 +1,7 @@
 //! Fusion Team 运行时：发送接纳、宿主编排器、角色轮次、房间消息与 HTTP API。
 //! 编排由程序驱动：模型只能产出文本与 team_* 工具调用，调度/权限/预算/取消归宿主。
 use super::super::*;
+use super::decision_delivery::Delivery;
 use super::*;
 use axum::extract::{Path as AxumPath, Query};
 use axum::http::StatusCode;
@@ -428,21 +429,25 @@ enum JoinMode {
 }
 
 impl FusionJoined {
-    /// 发布尚未入队的事件（决策续跑用）。
-    ///
-    /// 返回 `Err` 表示槽在"选择→发布"之间已收尾：此时事件**没有**进入任何运行，
-    /// 调用方必须按失败处理（416/409），不能向用户宣称已受理。
-    pub(crate) fn publish(&mut self) -> Result<(), ApiError> {
-        let Some((slot, event)) = self.pending.take() else {
-            return Ok(());
-        };
-        if slot.try_enqueue_live(&event) {
-            Ok(())
-        } else {
-            Err(api_error(
-                StatusCode::CONFLICT,
-                "Fusion 运行已结束，未能发布本轮消息",
-            ))
+    /// 先检查槽是否仍接收任务，再在同一个槽锁内提交绑定并入队。
+    /// 关闭握手只能看到未绑定的领取，或已成功入队的事件。
+    fn publish_decision(&mut self, delivery: &Delivery<'_>) -> ApiResult<()> {
+        let result = self.pending.take()
+            .ok_or_else(|| api_error(StatusCode::CONFLICT, "决策没有待投递事件"))
+            .and_then(|(slot, event)| slot.enqueue_after(&event, || {
+                if run_task(&self.run_id).is_some_and(|task| task != delivery.task) {
+                    return Err(api_error(StatusCode::CONFLICT, "当前运行正在处理其他任务"));
+                }
+                delivery.activate(&self.run_id)?;
+                bind_run_task(&self.run_id, delivery.task);
+                Ok(Admission::New(()))
+            }));
+        match result {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                delivery.reject(&error.1.error)?;
+                Err(error)
+            }
         }
     }
 }
@@ -497,7 +502,7 @@ pub(crate) async fn admit(
 }
 
 /// 决策续跑专用接纳：加入活动运行时**不立即发布**，由调用方在绑定/任务 CAS 后调用
-/// [`FusionJoined::publish`]（F03 复审：先校验再发布，避免失败的事件被主持消费）。
+/// 通过 publish_decision 原子绑定与投递，避免事件进入已关闭的运行。
 pub(crate) async fn admit_deferred(payload: SendMessageRequest) -> Result<FusionAdmission, ApiError> {
     match admit_with_mode(payload, JoinMode::DeferPublish, None).await? {
         Admission::New(admission) => Ok(admission),
@@ -524,7 +529,11 @@ async fn admit_with_mode(
             "服务当前工程已变化，未提交本轮；请重新选择工程和会话",
         ));
     }
-    let dedup_key = chat_request_fingerprint(&payload);
+    // 决策由决策 ID 领取，两个问题可以具有相同的文本与答案。
+    let dedup_key = match mode {
+        JoinMode::PublishNow => chat_request_fingerprint(&payload),
+        JoinMode::DeferPublish => None,
+    };
     if let Some(key) = dedup_key {
         if let Some(reason) = check_chat_request_duplicate(key) {
             return Err(api_error(StatusCode::CONFLICT, &reason));
@@ -626,7 +635,10 @@ async fn admit_inner(
         // 首发和追问都必须在最终去重判决后才写用户消息。
         select_run_slot(&key, &run_id, &turn_id)
     } else {
-        persist_chat_dispatch(&room_id, payload.session_id.as_deref(), &[], vec![user_message.clone()])?;
+        // 决策原文已在决策事务中保存。合成的主持提示不作为第二条用户消息持久化。
+        if mode == JoinMode::PublishNow {
+            persist_chat_dispatch(&room_id, payload.session_id.as_deref(), &[], vec![user_message.clone()])?;
+        }
         match mode {
             JoinMode::PublishNow => acquire_run_slot(&key, &run_id, &turn_id, &event_text),
             JoinMode::DeferPublish => select_run_slot(&key, &run_id, &turn_id),
@@ -802,10 +814,9 @@ pub(crate) fn stream_events(
     admission: FusionAdmission,
 ) -> impl futures_core::Stream<Item = Result<Event, std::convert::Infallible>> {
     let events: Vec<Result<Event, std::convert::Infallible>> = match admission {
-        FusionAdmission::Joined(mut joined) => {
+        FusionAdmission::Joined(joined) => {
             let target = format!("{}{}", FUSION_TARGET_PREFIX, joined.team_id);
-            // 决策续跑路径可能尚未发布事件；这里发布失败就报错，绝不假装已接纳。
-            let published = joined.publish();
+            debug_assert!(joined.pending.is_none(), "决策事件只能由决策入口投递");
             let mut events = vec![Ok(sse_json_event(
                 "started",
                 &ChatStreamStarted {
@@ -815,23 +826,13 @@ pub(crate) fn stream_events(
                 },
             ))];
             events.push(Ok(sse_json_event("message", &joined.user_message)));
-            match published {
-                Ok(()) => events.push(Ok(sse_json_event(
-                    "message",
-                    &room_message_for(
-                        &joined.room_id,
-                        "Fusion Team",
-                        "fusion-status",
-                        "已加入运行中的 Fusion 编排；主持会按接受顺序处理这条消息。",
-                    ),
-                ))),
-                Err(_) => events.push(Ok(sse_json_event(
-                    "error",
-                    &ChatStreamError {
-                        message: "运行已结束，未能发布本轮消息".to_string(),
-                    },
-                ))),
-            }
+            events.push(Ok(sse_json_event(
+                "message",
+                &room_message_for(
+                    &joined.room_id, "Fusion Team", "fusion-status",
+                    "已加入运行中的 Fusion 编排；主持会按接受顺序处理这条消息。",
+                ),
+            )));
             events.push(Ok(sse_json_event(
                 "done",
                 &ChatStreamDone {
@@ -1055,8 +1056,9 @@ fn emit(prepared: &FusionPrepared, author: &str, kind: &str, content: &str) {
 /// 角色工具执行路径也会用它（team_plan 的计划卡片）。
 pub(super) fn emit_room_message(room_id: &str, author: &str, kind: &str, content: &str) {
     let message = room_message_for(room_id, author, kind, content);
-    if let Ok(mut store) = session_store().lock() {
-        let _ = store.append_chat_room_messages(room_id, vec![message]);
+    // 复用同一存储锁下的房间存在性复核，迟到的角色回复不能重建已删除的房间。
+    if let Err(error) = persist_chat_dispatch(room_id, None, &[], vec![message]) {
+        diag_log(&format!("Fusion 消息未写入原房间 {room_id}，状态 {}", error.0));
     }
 }
 
@@ -1798,6 +1800,7 @@ pub(crate) async fn api_fusion_decision_answer(
     AxumPath(decision_id): AxumPath<String>,
     axum::Json(payload): axum::Json<FusionDecisionAnswerPayload>,
 ) -> ApiResult<axum::Json<JsonValue>> {
+    let _pin = workspace_activity::pin_workspace().map_err(|e| api_error(StatusCode::CONFLICT, &e))?;
     let db_path = default_session_sqlite_path();
     let Some(decision) = store::fusion_decision_get(&db_path, &decision_id)? else {
         return Err(api_error(StatusCode::NOT_FOUND, "决策不存在或已过期"));
@@ -1904,14 +1907,22 @@ pub(crate) async fn api_fusion_decision_answer(
         let receipt = decision_receipt(&db_path, &decision_id, &label, false);
         return Ok(axum::Json(receipt));
     }
-    let Some(task) = store::fusion_task_get(&db_path, &decision.task_id)? else {
-        let _ = store::fusion_decision_resume_fail(&db_path, &decision_id, "决策所属任务已不存在");
-        return Err(api_error(StatusCode::NOT_FOUND, "决策所属任务已不存在"));
+    let delivery = Delivery { path: &db_path, decision: &decision_id, task: &decision.task_id };
+    let task = match store::fusion_task_get(&db_path, &decision.task_id) {
+        Ok(Some(task)) => task,
+        Ok(None) => {
+            delivery.reject("决策所属任务已不存在")?;
+            return Err(api_error(StatusCode::NOT_FOUND, "决策所属任务已不存在"));
+        }
+        Err(error) => {
+            delivery.reject("读取决策所属任务失败")?;
+            return Err(error);
+        }
     };
     // 恢复推进：合成 fusion 目标的用户回合复用 admit→编排器全链路。
     let resume = SendMessageRequest {
         client_message_id: None,
-        expected_workspace_id: None,
+        expected_workspace_id: Some(workspace_id),
         native_browser_panel: false,
         session_id: payload.session_id,
         chat_room_id: Some(task.room_id.clone()),
@@ -1920,15 +1931,11 @@ pub(crate) async fn api_fusion_decision_answer(
         selected_message_ids: None,
         attachments: None,
     };
-    let admission = match admit_deferred(resume).await {
+    let admission = match delivery.await_admission(admit_deferred(resume)).await {
         Ok(admission) => admission,
         Err(error) => {
             let reason = api_error_message(error);
-            let _ = store::fusion_decision_resume_fail(
-                &db_path,
-                &decision_id,
-                &format!("续跑接纳失败：{reason}"),
-            );
+            delivery.reject(&format!("续跑接纳失败：{reason}"))?;
             emit_room_message(
                 &task.room_id,
                 "Fusion Team",
@@ -1943,114 +1950,37 @@ pub(crate) async fn api_fusion_decision_answer(
     };
     let run_id = match admission {
         FusionAdmission::Joined(mut joined) => {
-            // 已并入活动运行：**先**绑定真实 run 与任务状态，**再**发布事件。
-            // 任一步失败都不会把决策事件交给主持（F03 复审）。
-            if !store::fusion_decision_resume_bind(&db_path, &decision_id, &joined.run_id)? {
-                return Err(api_error(StatusCode::CONFLICT, "续跑领取已失效，请重新提交同一答案"));
-            }
-            if !store::fusion_task_transition(
-                &db_path,
-                &decision.task_id,
-                &["awaiting_user", "planning", "executing"],
-                "executing",
-            )? {
-                let _ = store::fusion_decision_resume_mark_terminal(
-                    &db_path,
-                    &decision_id,
-                    "cancelled",
-                    Some("任务状态已变化，续跑未启动"),
-                );
-                return Err(api_error(
-                    StatusCode::CONFLICT,
-                    "任务状态已变化（可能已取消），续跑未启动",
-                ));
-            }
-            if let Err(error) = joined.publish() {
-                // 发布失败：槽已收尾，事件没有进入任何运行；回滚任务与续跑状态。
-                let _ = store::fusion_task_transition(
-                    &db_path,
-                    &decision.task_id,
-                    &["executing"],
-                    "awaiting_user",
-                );
-                let _ = store::fusion_decision_resume_fail(
-                    &db_path,
-                    &decision_id,
-                    "活动运行已结束，续跑未发布",
-                );
+            if let Err(error) = joined.publish_decision(&delivery) {
                 emit_room_message(
-                    &task.room_id,
-                    "Fusion Team",
-                    "fusion-status",
-                    "决策已保存，但活动运行已结束，续跑未发布。可用同一答案重试。",
+                    &task.room_id, "Fusion Team", "fusion-status",
+                    "决策已保存，未能投递给活动运行。请刷新决策卡片查看重试状态。",
                 );
                 return Err(error);
             }
-            joined.run_id.clone()
+            joined.run_id
         }
         FusionAdmission::New(mut prepared) => {
-            let prepared_run_id = prepared.run_id.clone();
-            // 1) 先绑定真实 run（run 记录已创建但尚未启动，没有模型副作用）。
-            if !store::fusion_decision_resume_bind(&db_path, &decision_id, &prepared_run_id)? {
-                let _ = prepared.guard.finish(ChatTurnStatus::Failed);
-                release_run_slot(&prepared.slot);
-                if let Some(key) = prepared.dedup_key {
-                    release_chat_request_fingerprint(key);
-                }
-                return Err(api_error(StatusCode::CONFLICT, "续跑领取已失效，请重新提交同一答案"));
-            }
-            // 2) 成功绑定后再做任务状态 CAS：取消/完成与领取的竞争在这里分出胜负。
-            if !store::fusion_task_transition(
-                &db_path,
-                &decision.task_id,
-                &["awaiting_user", "planning", "executing"],
-                "executing",
-            )? {
+            let run_id = prepared.run_id.clone();
+            if let Err(error) = delivery.activate(&run_id) {
                 let _ = prepared.guard.finish(ChatTurnStatus::Interrupted);
                 release_run_slot(&prepared.slot);
                 if let Some(key) = prepared.dedup_key {
                     release_chat_request_fingerprint(key);
                 }
-                let _ = store::fusion_decision_resume_mark_terminal(
-                    &db_path,
-                    &decision_id,
-                    "cancelled",
-                    Some("任务状态已变化，续跑未启动"),
-                );
-                emit_room_message(
-                    &task.room_id,
-                    "Fusion Team",
-                    "fusion-status",
-                    "任务已取消或完成，续跑未启动。",
-                );
-                return Err(api_error(
-                    StatusCode::CONFLICT,
-                    "任务已取消或完成，续跑未启动",
-                ));
+                delivery.reject(&error.1.error)?;
+                return Err(error);
             }
-            // 3) 最后启动编排；失败则把任务与续跑退回可重试状态。
+            bind_run_task(&run_id, &decision.task_id);
             if let Err(error) = start_orchestrator(prepared) {
-                let _ = store::fusion_task_transition(
-                    &db_path,
-                    &decision.task_id,
-                    &["executing"],
-                    "awaiting_user",
-                );
-                let _ = store::fusion_decision_resume_mark_terminal(
-                    &db_path,
-                    &decision_id,
-                    "failed",
-                    Some("Fusion 运行启动冲突"),
-                );
+                clear_run_task(&run_id);
+                delivery.start_failed(&run_id)?;
                 emit_room_message(
-                    &task.room_id,
-                    "Fusion Team",
-                    "fusion-status",
-                    "决策已保存，但续跑未能启动（运行启动冲突）。可用同一答案重试。",
+                    &task.room_id, "Fusion Team", "fusion-status",
+                    "决策已保存，但续跑未能启动。可用同一答案重试。",
                 );
                 return Err(error);
             }
-            prepared_run_id
+            run_id
         }
     };
     // 只有真正启动/并入运行后才写可见的已答卡片：失败路径不会禁用原卡按钮。
@@ -2166,6 +2096,150 @@ mod slot_tests {
         let store = session_store().lock().unwrap();
         let messages = &store.state.chat_rooms.iter().find(|r| r.id == room).unwrap().messages;
         assert_eq!(messages.len(), 1);
+    }
+
+    fn claim_decision(db: &Path) -> Delivery<'_> {
+        store::fusion_team_upsert(db, "team", "test", true, "{}", "host", "executor", None).unwrap();
+        store::fusion_task_insert(db, "task", "team", "room", "ws", None, None, "{}").unwrap();
+        store::fusion_task_update(db, "task", "awaiting_user", None, None).unwrap();
+        store::fusion_decision_insert(db, "decision", "task", "问题", "[]").unwrap();
+        assert_eq!(
+            store::fusion_decision_submit_answer(db, "decision", r#"{"label":"A"}"#).unwrap(),
+            store::DecisionSubmitOutcome::Recorded
+        );
+        assert!(store::fusion_decision_resume_claim(db, "decision").unwrap());
+        Delivery { path: db, task: "task", decision: "decision" }
+    }
+
+    fn pending_join(db: &Path, run: &str) -> (Arc<FusionRunSlot>, FusionJoined) {
+        let turn = format!("turn-{run}");
+        create_chat_runtime_run_sqlite(db, run, "claim", "ws", None, "room", &turn).unwrap();
+        assert!(start_chat_runtime_run_sqlite(db, run, "claim").unwrap());
+        let slot = Arc::new(FusionRunSlot::new(unique_key(run), run.into(), turn.clone()));
+        assert!(slot.arm(Arc::new(ChatTurnCancellation::new())));
+        let joined = FusionJoined {
+            room_id: "room".into(), team_id: "team".into(), run_id: run.into(), turn_id: turn,
+            user_message: room_message_for("room", "", "text", "A"),
+            pending: Some((slot.clone(), "回答 A".into())),
+        };
+        (slot, joined)
+    }
+
+    #[test]
+    fn dropped_decision_waiter_allows_retry_without_releasing_the_next_claim() {
+        use std::future::Future;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("session.db");
+        let delivery = claim_decision(&db);
+        let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
+        {
+            let mut waiting = Box::pin(delivery.await_admission(std::future::pending::<()>()));
+            assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        }
+        let failed = store::fusion_decision_resume_get(&db, "decision").unwrap().unwrap();
+        assert_eq!(failed.state, "failed");
+        assert!(failed.run_id.is_none());
+        assert!(store::fusion_decision_resume_claim(&db, "decision").unwrap());
+        {
+            let mut accepted = Box::pin(delivery.await_admission(std::future::ready(())));
+            assert!(accepted.as_mut().poll(&mut cx).is_ready());
+        }
+        assert!(!store::fusion_decision_resume_claim(&db, "decision").unwrap());
+        assert_eq!(store::fusion_decision_resume_get(&db, "decision").unwrap().unwrap().state, "claimed");
+    }
+
+    #[test]
+    fn closed_slot_never_completes_an_undelivered_decision_and_same_answer_can_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("session.db");
+        let delivery = claim_decision(&db);
+        let (slot, mut old) = pending_join(&db, "decision-old");
+        assert!(matches!(run_close_handshake(&slot, ChatTurnStatus::Completed), CloseDecision::Exit { .. }));
+        assert_eq!(old.publish_decision(&delivery).unwrap_err().0, StatusCode::CONFLICT);
+        assert_eq!(store::fusion_decision_resumes_finalize_run(&db, &old.run_id, "done", None).unwrap(), 0);
+        let failed = store::fusion_decision_resume_get(&db, "decision").unwrap().unwrap();
+        assert_eq!(failed.state, "failed");
+        assert!(failed.run_id.is_none());
+        assert!(slot.drain().is_empty());
+        assert_eq!(store::fusion_task_get(&db, "task").unwrap().unwrap().status, "awaiting_user");
+        assert!(matches!(
+            store::fusion_decision_submit_answer(&db, "decision", r#"{"label":"A"}"#).unwrap(),
+            store::DecisionSubmitOutcome::AlreadyAnswered { same: true, retryable: true, .. }
+        ));
+        assert!(store::fusion_decision_resume_claim(&db, "decision").unwrap());
+        let (next, mut current) = pending_join(&db, "decision-current");
+        current.publish_decision(&delivery).unwrap();
+        assert_eq!(store::fusion_decision_resumes_finalize_run(&db, &old.run_id, "done", None).unwrap(), 0);
+        assert!(delivery.start_failed(&old.run_id).is_err());
+        assert_eq!(store::fusion_task_get(&db, "task").unwrap().unwrap().status, "executing");
+        assert_eq!(store::fusion_decision_resume_get(&db, "decision").unwrap().unwrap().state, "running");
+        match run_close_handshake(&next, ChatTurnStatus::Completed) {
+            CloseDecision::Continue(events) => assert_eq!(events, ["回答 A"]),
+            _ => panic!("已投递的决策不能被关闭握手跳过"),
+        }
+        assert_eq!(store::fusion_decision_resumes_finalize_run(&db, &current.run_id, "done", None).unwrap(), 1);
+        clear_run_task(&current.run_id);
+    }
+
+    #[test]
+    fn rejected_task_transition_rolls_back_binding_before_unlocking_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("session.db");
+        let delivery = claim_decision(&db);
+        let (slot, mut joined) = pending_join(&db, "cancel-decision");
+        store::fusion_task_update(&db, "task", "cancelled", None, None).unwrap();
+        assert!(joined.publish_decision(&delivery).is_err());
+        assert!(slot.drain().is_empty());
+        let receipt = store::fusion_decision_resume_get(&db, "decision").unwrap().unwrap();
+        assert!(receipt.run_id.is_none());
+        assert_ne!(receipt.state, "running");
+        assert_eq!(store::fusion_task_get(&db, "task").unwrap().unwrap().status, "cancelled");
+    }
+
+    #[test]
+    fn only_the_bound_run_can_compensate_startup_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("session.db");
+        let delivery = claim_decision(&db);
+        create_chat_runtime_run_sqlite(&db, "new", "claim", "ws", None, "room", "turn").unwrap();
+        delivery.activate("new").unwrap();
+        assert!(delivery.start_failed("unrelated").is_err());
+        delivery.start_failed("new").unwrap();
+        assert_eq!(store::fusion_task_get(&db, "task").unwrap().unwrap().status, "awaiting_user");
+        assert!(store::fusion_decision_resume_claim(&db, "decision").unwrap());
+        let row = store::fusion_decision_resume_get(&db, "decision").unwrap().unwrap();
+        assert_eq!(row.state, "claimed");
+        assert!(row.run_id.is_none());
+        assert!(delivery.start_failed("new").is_err());
+    }
+
+    #[test]
+    fn late_fusion_reply_does_not_recreate_a_deleted_room() {
+        let _guard = crate::tests::config_test_guard();
+        let _state = crate::multimodal_input::tests::IsolatedState::install("http://127.0.0.1:1");
+        let id = "deleted-fusion-room";
+        {
+            let mut store = session_store().lock().unwrap();
+            store.state.chat_rooms.push(PersistedChatRoom {
+                id: id.into(), name: id.into(), created_at: 1, updated_at: 1, messages: Vec::new(),
+            });
+            store.save().unwrap();
+        }
+        emit_room_message(id, "主持", "fusion-status", "正常投递");
+        {
+            let mut store = session_store().lock().unwrap();
+            assert_eq!(store.state.chat_rooms.iter().find(|r| r.id == id).unwrap().messages.len(), 1);
+            store.state.chat_rooms.retain(|r| r.id != id);
+            store.save().unwrap();
+        }
+        emit_room_message(id, "主持", "fusion-status", "迟到回复");
+        assert!(!session_store().lock().unwrap().state.chat_rooms.iter().any(|r| r.id == id));
+        let connection = open_session_connection(&default_session_sqlite_path()).unwrap();
+        let count: i64 = connection.query_row(
+            "SELECT count(*) FROM chat_room_messages WHERE room_id=?1 AND content='迟到回复'",
+            [id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 0);
     }
 
     /// F01 并发屏障：同一归属键下的并发首发只产生一个所有者，其余各入队一次。
