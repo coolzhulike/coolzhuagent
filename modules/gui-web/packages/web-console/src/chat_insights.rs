@@ -224,7 +224,11 @@ pub(super) async fn insights(AxumPath(room_id): AxumPath<String>, Query(query): 
 /// 返回待追加的事件载荷；空列表不产生事件（接入方决定是否并入同事务批量写）。
 pub(super) fn source_messages_event(messages: &[ChatMessageDto]) -> Option<(&'static str, JsonValue)> {
     let ids=messages.iter().filter(|message| message.role=="user").map(|message|message.id.as_str()).collect::<Vec<_>>();
-    (!ids.is_empty()).then(|| ("chat.source_messages",json!({"message_ids":ids})))
+    (!ids.is_empty()).then(|| {
+        let proofs = messages.iter().filter(|message| message.role == "user")
+            .map(crate::memory_facts::proof).collect::<Vec<_>>();
+        ("chat.source_messages",json!({"message_ids":ids, "messages":proofs}))
+    })
 }
 
 #[derive(Debug, Default, Deserialize)]

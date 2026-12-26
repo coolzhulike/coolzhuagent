@@ -42,7 +42,7 @@ pub(super) fn migrate(connection: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn validate_id(id: &str) -> ApiResult<()> {
+pub(super) fn validate_id(id: &str) -> ApiResult<()> {
     if !(1..=128).contains(&id.len())
         || !id
             .bytes()
@@ -57,7 +57,7 @@ fn validate_id(id: &str) -> ApiResult<()> {
     Ok(())
 }
 
-fn scope(workspace: &str, session: Option<&str>, room: Option<&str>, targets: &[String]) -> String {
+pub(super) fn scope(workspace: &str, session: Option<&str>, room: Option<&str>, targets: &[String]) -> String {
     let room = room
         .map(str::trim)
         .filter(|s| !s.is_empty())

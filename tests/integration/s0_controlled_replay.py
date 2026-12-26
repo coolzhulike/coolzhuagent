@@ -481,6 +481,28 @@ def verify_submission(initial, first_events):
     return {"same_receipt": True, "replayed_model_calls": len(REQUESTS) - before}
 
 
+def register_source_facts(target, room_id, workspace, first, messages):
+    # 只对临时回放库内已完成的真实运行登记来源。工具原文不进入规则接口。
+    route = f"/api/sessions/{target}/memory/facts"
+    base = {"workspace_id": workspace, "entity_key": "fixture.preference", "scope": "project"}
+    check = route + "?" + urllib.parse.urlencode({"workspace_id": workspace,
+                                                "entity_key": base["entity_key"], "room_id": room_id})
+    for version, (kind, quoted, expected) in enumerate([
+            ("text", "请读取受控文件", "user_rule"),
+            ("tool-result", "read_file", "tool_evidence"),
+            ("assistant-reply", "S0-CROSS-TURN-FIRST-FINAL", "assistant_inference")]):
+        source = next(m for m in messages if m["kind"] == kind and quoted in m["content"])
+        record = request(route, "POST", {**base, "run_id": first["run_id"],
+                        "message_id": source["id"], "quote": quoted, "expected_version": version})
+        if record["source"] != expected:
+            raise RuntimeError("消息来源分类错误")
+    current = request(check)
+    if (current["desired"] != "请读取受控文件" or current["comparison"] != "differs"
+            or current["version"] != 3 or "S0-CROSS-TURN-FIRST-FINAL" in json.dumps(current)):
+        raise RuntimeError("观测值或推断越权改写用户期望，或接口泄漏了推断正文")
+    return route, base, check, current
+
+
 def verify_policy_after_restart(target, room_id, first, restart_web):
     # 夹具两轮结束后再变更策略，避免用修改后的策略跑原基线。
     route = "/api/harness/policy"
@@ -554,7 +576,17 @@ def run_cross_turn(case_id, restart_web):
             or not facts["raw_tool_result_stored"] or facts["raw_tool_result_in_next_request"]):
         raise RuntimeError("跨轮原始工具审计投影不符合实际请求/存储契约")
     # 保留原跨轮断言，再使进程内的短时指纹、取消表和缓存一起失效。
+    route, base, check, before = register_source_facts(target, room_id, context["workspace_id"], first_run, messages)
     facts["policy_versions"] = verify_policy_after_restart(target, room_id, first_run, restart_web)
+    preview_path = f"/api/sessions/{target}/context-preview?room_id={room_id}&prompt=policy"
+    active = request(preview_path)["memory_selection"]["selected_ids"]
+    if request(check) != before or "fact-fixture.preference-1" not in active:
+        raise RuntimeError("重启后来源或生效规则丢失")
+    request(route, "POST", {**base, "run_id": second_run["run_id"], "message_id": second_run["source_message_id"],
+                             "expected_version": 3, "quote": "接着简短回复", "revoke": True})
+    if request(check)["desired"] is not None or "fact-fixture.preference-1" in request(preview_path)["memory_selection"]["selected_ids"]:
+        raise RuntimeError("规则撤销后仍进入上下文")
+    facts["memory_fact_versions"] = 4
     facts["submission_after_restart"] = verify_submission(initial, first_events)
     return facts
 

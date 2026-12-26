@@ -41,6 +41,7 @@ mod computer_use_turn_scope;
 mod chat_insights;
 mod harness_trace;
 mod harness_policy;
+mod memory_facts;
 mod session_db;
 mod session_snapshots;
 mod session_write;
@@ -2081,6 +2082,7 @@ fn app() -> Router {
         .route("/api/harness/metrics", get(api_harness_metrics))
         .route("/api/harness/policy", get(harness_policy::get).post(harness_policy::publish))
         .route("/api/harness/policy/preview", post(harness_policy::preview))
+        .route("/api/sessions/{session_id}/memory/facts", get(memory_facts::get).post(memory_facts::post))
         .route(
             "/api/pet/pending-attachments",
             get(api_pet_pending_attachments),
@@ -20002,6 +20004,7 @@ async fn run_prepared_chat_dispatch_inner(
     // 宿主失败提示不是远端自己的输出，下一轮仍须作为新增历史回送。
     if !execution_failed {
         devin_acp::context::record_replies(parent.as_ref(), &result.chat_room_id, &auto_handoff_candidates);
+        memory_facts::tool_outputs(parent.as_ref(), &result, &messages);
     }
     let auto_handoffs =
         process_auto_handoff_candidates(&result.chat_room_id, &auto_handoff_candidates)?;
@@ -21080,6 +21083,7 @@ async fn api_chat_send_stream(
         }
         if terminal_status == ChatTurnStatus::Completed {
             devin_acp::context::record_replies(parent.as_ref(), &result.chat_room_id, &auto_handoff_candidates);
+            memory_facts::tool_outputs(parent.as_ref(), &result, &messages);
         }
         if cancellation.is_requested() {
             terminal_status = ChatTurnStatus::Interrupted;
@@ -28085,19 +28089,14 @@ async fn embed_memory_texts(texts: &[String]) -> (String, Vec<Vec<f32>>) {
 async fn compute_semantic_recall(agent: &AgentSessionDto, query: &str) -> Vec<String> {
     use runtime::SemanticIndex;
 
-    let beads: Vec<(String, String)> = agent
-        .memory_beads
-        .iter()
-        .filter(|bead| !bead.layer.eq_ignore_ascii_case("L4"))
-        .map(|bead| (bead.id.clone(), bead.summary.clone()))
-        .collect();
+    let Some(db_path) = session_store().lock().ok().map(|store| store.path.clone()) else {
+        return Vec::new();
+    };
+    let beads = memory_facts::indexable(&db_path, agent);
     if beads.is_empty() {
         return Vec::new();
     }
     let (_, _, model) = semantic_embedder_config();
-    let Some(db_path) = session_store().lock().ok().map(|store| store.path.clone()) else {
-        return Vec::new();
-    };
 
     // 1. 从 sqlite 载入该 model 已有向量。
     let mut vectors = load_memory_vectors(&db_path, &agent.id, &model);
@@ -28229,19 +28228,14 @@ fn extract_session_memory(session_id: &str) -> Result<usize, String> {
 /// E 关联图：为会话当前记忆构建语义相似边（真 bge-m3 向量，cosine ≥ 阈值），覆盖式写入，返回边数。
 /// 复用 `memory_vectors`（与召回共库）；缺失向量先嵌入落盘。<2 个 bead 直接返回 0。
 async fn build_session_edges(agent: &AgentSessionDto) -> usize {
-    let beads: Vec<(String, String)> = agent
-        .memory_beads
-        .iter()
-        .filter(|bead| !bead.layer.eq_ignore_ascii_case("L4"))
-        .map(|bead| (bead.id.clone(), bead.summary.clone()))
-        .collect();
+    let Some(db_path) = session_store().lock().ok().map(|store| store.path.clone()) else {
+        return 0;
+    };
+    let beads = memory_facts::indexable(&db_path, agent);
     if beads.len() < 2 {
         return 0;
     }
     let (_, _, model) = semantic_embedder_config();
-    let Some(db_path) = session_store().lock().ok().map(|store| store.path.clone()) else {
-        return 0;
-    };
 
     // 1. 载入已有向量，缺失的嵌入并落盘（与召回共用 memory_vectors）。
     let mut vectors = load_memory_vectors(&db_path, &agent.id, &model);
@@ -28303,10 +28297,12 @@ async fn consolidate_session_memory(agent: &AgentSessionDto) -> usize {
         return 0;
     };
     let superseded = load_superseded_bead_ids(&db_path, &agent.id);
+    let ws = workspace_identity(&active_workspace_path());
+    let Ok(rules) = memory_facts::rules(&db_path, &ws, &agent.id, None, None) else { return 0; };
     let candidates: Vec<(String, String, f32)> = agent
         .memory_beads
         .iter()
-        .filter(|bead| !superseded.contains(&bead.id))
+        .filter(|bead| rules.allows(bead) && !superseded.contains(&bead.id))
         .filter(|bead| !bead.pinned)
         .filter(|bead| {
             let layer = bead.layer.to_ascii_uppercase();
@@ -29758,15 +29754,21 @@ fn host_shell_tool_guidance() -> &'static str {
 }
 
 fn select_prompt_beads(agent: &AgentSessionDto) -> Vec<MemoryBeadDto> {
+    if memory_mode_for_session(&agent.id) != DEFAULT_MEMORY_MODE { return Vec::new(); }
     // 过滤早期 bug 时期沉淀的「工具只读/dry-run/不可用/blocked」旧能力判断 beads：它们会污染
     // system prompt，让模型（tool_choice=auto）误判工具不可用而放弃调用，是 goal 无法推进的根因之一。
+    let path = default_session_sqlite_path();
+    let ws = workspace_identity(&active_workspace_path());
+    let Ok(rules) = memory_facts::rules(&path, &ws, &agent.id, None, None) else { return Vec::new(); };
+    let superseded = load_superseded_bead_ids(&path, &agent.id);
     let clean = agent
         .memory_beads
         .iter()
+        .filter(|bead| rules.allows(bead) && !superseded.contains(&bead.id))
         .filter_map(chat_tool_history::project_memory)
         .filter(|bead| bead.pinned || bead.source != "chat-room:auto-extract" || stale_tool_denial_hits(&bead.summary) == 0)
         .collect::<Vec<_>>();
-    select_prompt_memory_beads(&clean, 8)
+    rules.active.into_iter().chain(select_prompt_memory_beads(&clean, 8)).take(8).collect()
 }
 
 fn render_prompt_memory_context(beads: &[MemoryBeadDto]) -> String {
@@ -30017,9 +30019,11 @@ fn build_context_with_parent(
     );
     let max_prompt_tokens = options.max_prompt_tokens.max(1);
     let mut truncated = false;
-    let memory_mode = memory_mode_for_session(&agent.id);
+    let memory_mode = parent.and_then(|p| p.runtime_db_path.as_deref())
+        .map(|path| memory_mode_at(path, &agent.id))
+        .unwrap_or_else(|| memory_mode_for_session(&agent.id));
     let (mut memory_beads, mut memory_selection) =
-        select_context_memory_beads(agent, current_user_text, &options, &memory_mode);
+        select_context_memory_beads(agent, current_user_text, &options, &memory_mode, parent);
     let memory_revision = context_memory_revision(agent);
     let build_system_prompt = |beads: &[MemoryBeadDto]| {
         let mut prompt = build_agent_system_prompt_with_beads(agent, beads);
@@ -30475,6 +30479,7 @@ fn select_context_memory_beads(
     current_user_text: &str,
     options: &ContextBuildOptions,
     memory_mode: &str,
+    parent: Option<&FrozenParentContext>,
 ) -> (Vec<MemoryBeadDto>, ContextMemorySelectionEvidence) {
     let mut recall_span = diagnostics::start_span("memory.recall", "memory");
     diagnostics::info(
@@ -30521,7 +30526,20 @@ fn select_context_memory_beads(
         limit: options.max_memory_beads,
     };
     // P1.5：真实语义召回命中（task_local，由 async 层在启用时注入）优先；否则 keyword + hash 回退。
-    let memory_beads = agent.memory_beads.iter().filter_map(chat_tool_history::project_memory).collect::<Vec<_>>();
+    let path = parent.and_then(|p| p.runtime_db_path.clone()).unwrap_or_else(default_session_sqlite_path);
+    let ws = parent.map(|p| p.workspace_id.as_str().to_owned())
+        .unwrap_or_else(|| workspace_identity(&active_workspace_path()));
+    let run = parent.and_then(|p| p.parent_run_id.as_deref());
+    let Ok(rules) = memory_facts::rules(&path, &ws, &agent.id, options.chat_room_id.as_deref(), run) else {
+        recall_span.record("outcome", "unavailable");
+        return (Vec::new(), ContextMemorySelectionEvidence {
+            strategy: "facts_unavailable".into(), candidate_ids: Vec::new(), selected_ids: Vec::new(),
+            expired_or_invalid_ids: Vec::new(), superseded_ids: Vec::new(), budget_skipped_ids: Vec::new(),
+            used_tokens: 0, token_budget: options.memory_token_budget,
+        });
+    };
+    let memory_beads = agent.memory_beads.iter().filter(|b| rules.allows(b))
+        .filter_map(chat_tool_history::project_memory).collect::<Vec<_>>();
     let semantic_ids = current_semantic_ids();
     let (candidates, strategy) = if semantic_ids.is_empty() {
         let query_hits = runtime::query_memory_beads(&memory_beads, &query);
@@ -30547,8 +30565,7 @@ fn select_context_memory_beads(
     };
 
     // F 时效：按 kind 规则过滤已过期的瞬时记忆（chat/会话等 7 天 TTL），不污染召回。
-    let candidate_ids = candidates
-        .iter()
+    let candidate_ids = rules.active.iter().chain(candidates.iter())
         .map(|bead| bead.id.clone())
         .collect::<Vec<_>>();
     let mut candidates = runtime::filter_unexpired(&candidates, unix_timestamp_millis());
@@ -30557,12 +30574,12 @@ fn select_context_memory_beads(
         .map(|bead| bead.id.clone())
         .collect::<HashSet<_>>();
     let expired_or_invalid_ids = candidate_ids
-        .iter()
+        .iter().skip(rules.active.len())
         .filter(|id| !unexpired_ids.contains(*id))
         .cloned()
         .collect::<Vec<_>>();
     // C 冲突消解：剔除被取代（superseded）的旧 bead。
-    let superseded = load_superseded_bead_ids(&default_session_sqlite_path(), &agent.id);
+    let superseded = load_superseded_bead_ids(&path, &agent.id);
     let before_superseded_ids = candidates
         .iter()
         .map(|bead| bead.id.clone())
@@ -30586,7 +30603,8 @@ fn select_context_memory_beads(
     let mut selected = Vec::new();
     let mut used_tokens = 0_u32;
     let mut budget_skipped_ids = Vec::new();
-    for bead in candidates {
+    // 用户期望先占有限预算，工具证据和推断不自动提升为规则。
+    for bead in rules.active.into_iter().chain(candidates) {
         let tokens = bead
             .token_count
             .unwrap_or_else(|| estimate_bead_tokens(&bead.summary));
@@ -43463,7 +43481,6 @@ impl SessionStore {
         session_id: &str,
         query: MemoryBeadQuery,
     ) -> ApiResult<Json<SessionBeadsResponse>> {
-        let is_active = self.is_active(session_id);
         let Some(session) = self
             .state
             .sessions
@@ -43473,8 +43490,21 @@ impl SessionStore {
             return Err(api_error(StatusCode::NOT_FOUND, "会话不存"));
         };
 
-        let beads =
-            runtime::query_memory_beads(&session.memory_beads, &query.to_runtime_options(8, 64));
+        let options = query.to_runtime_options(8, 64);
+        let beads = if options.prompt_only && memory_mode_at(&self.path, session_id) != DEFAULT_MEMORY_MODE {
+            Vec::new()
+        } else if options.prompt_only {
+            let ws = workspace_identity(&active_workspace_path());
+            let rules = memory_facts::rules(&self.path, &ws, session_id, None, None).map_err(sqlite_api_error)?;
+            let superseded = load_superseded_bead_ids(&self.path, session_id);
+            let mut available = session.memory_beads.iter()
+                .filter(|bead| rules.allows(bead) && !superseded.contains(&bead.id))
+                .cloned().collect::<Vec<_>>();
+            available.extend(rules.active);
+            runtime::query_memory_beads(&available, &options)
+        } else {
+            runtime::query_memory_beads(&session.memory_beads, &options)
+        };
         let summary = memory_beads_summary(
             &beads,
             session.memory_beads.len(),
@@ -43524,7 +43554,19 @@ impl SessionStore {
         else {
             return Err(api_error(StatusCode::NOT_FOUND, "会话不存"));
         };
-        let beads = session.query_prompt_memory_beads(query);
+        let ws = workspace_identity(&active_workspace_path());
+        let rules = memory_facts::rules(&self.path, &ws, session_id, None, None).map_err(sqlite_api_error)?;
+        let superseded = load_superseded_bead_ids(&self.path, session_id);
+        let beads = if memory_mode_at(&self.path, session_id) != DEFAULT_MEMORY_MODE {
+            Vec::new()
+        } else if rules.is_empty() && superseded.is_empty() {
+            session.query_prompt_memory_beads(query)
+        } else {
+            let mut available = session.explicit_or_default_memory_beads();
+            available.retain(|bead| rules.allows(bead) && !superseded.contains(&bead.id));
+            available.extend(rules.active);
+            runtime::query_memory_beads(&available, &query.to_runtime_options(8, 32))
+        };
         let context = render_prompt_memory_context(&beads);
         Ok(Json(PromptMemoryResponse {
             session: session.summary(self.is_active(session_id)),
@@ -43816,6 +43858,7 @@ fn initialize_session_schema(connection: &Connection) -> rusqlite::Result<()> {
             "SELECT record_seq,record_subject FROM fact_log_records LIMIT 0",
             "SELECT provider_tool_call_id,source_request_key,input_fields,output_bytes FROM tool_calls LIMIT 0",
             "SELECT workspace_id,revision,body,digest,restored_from,created_at FROM harness_policies LIMIT 0",
+            "SELECT workspace_id,session_id,entity_key,version,source,digest,quote_start,quote_bytes,scope,submission_id,source_at,received_at,effective_at,expires_at,revoked,room_id,run_id,message_id FROM memory_facts LIMIT 0",
             "SELECT id,workspace_id,spec_json,state,run_id FROM execution_index LIMIT 0",
             "SELECT room_id,session_id,todos_json,source,revision FROM chat_room_todos LIMIT 0",
             "SELECT scope_id,session_id,seq,summary FROM context_fold_blocks LIMIT 0",
@@ -43959,6 +44002,7 @@ fn apply_session_schema_steps(connection: &Connection) -> rusqlite::Result<()> {
     chat_submissions::migrate(connection)?;
     harness_trace::migrate(connection)?;
     harness_policy::migrate(connection)?;
+    memory_facts::migrate(connection)?;
     Ok(())
 }
 
@@ -44230,7 +44274,7 @@ fn apply_session_migration_v20(connection: &Connection) -> rusqlite::Result<()> 
 /// 断言"阶梯已完整应用"的测试请引用本常量，不要硬编码数字。
 /// **注意**：各步的推进守卫必须写"本步自己的版本号"（`current < 21` / `current < 22` …），
 /// 不得写成 `current < SESSION_SCHEMA_VERSION`——后者会让已迁移的库被前面的步骤**回写**成旧版本号。
-pub(crate) const SESSION_SCHEMA_VERSION: i64 = 38;
+pub(crate) const SESSION_SCHEMA_VERSION: i64 = 39;
 
 /// 事实日志表（第二轮裁决第 2 项）：由迁移阶梯统一创建，**禁止**在请求里自行 CREATE/ALTER。
 ///
@@ -44271,7 +44315,11 @@ fn normalize_memory_mode(value: Option<&str>) -> &'static str {
 }
 
 fn memory_mode_for_session(session_id: &str) -> String {
-    let Ok(connection) = open_session_connection(&default_session_sqlite_path()) else {
+    memory_mode_at(&default_session_sqlite_path(), session_id)
+}
+
+fn memory_mode_at(path: &Path, session_id: &str) -> String {
+    let Ok(connection) = open_session_connection(path) else {
         return DEFAULT_MEMORY_MODE.to_string();
     };
     let mode = connection
@@ -52369,6 +52417,7 @@ fn save_session_state_to_sqlite_with_epoch(
         "memory_vectors",
         "memory_access",
         "memory_meta",
+        "memory_facts",
         "memory_edges",
         "memory_settings",
         "memory_jobs",
@@ -65782,7 +65831,7 @@ pub(crate) mod tests {
         };
 
         let (beads, evidence) =
-            super::select_context_memory_beads(&agent, "alpha click target", &options, "disabled");
+            super::select_context_memory_beads(&agent, "alpha click target", &options, "disabled", None);
 
         assert!(beads.is_empty());
         assert_eq!(evidence.strategy, "disabled_blocked");
