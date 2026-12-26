@@ -3665,6 +3665,7 @@ fn active_workspace_path() -> PathBuf {
 /// 权限仍由 runtime gate 统一决定。
 struct RegistryExecutor {
     allowlist: Vec<&'static str>,
+    web_search: Option<tools::WorkspaceWebSearch>,
     /// 宿主侧工具（TodoWrite）的聊天室归属；非房间调用保持 None。
     room_id: Option<String>,
 }
@@ -3674,7 +3675,7 @@ impl RegistryExecutor {
     fn from_registry() -> Self {
         let mut allowlist: Vec<_> = mvp_tool_specs().into_iter().map(|spec| spec.name).collect();
         allowlist.push("Skill");
-        Self { allowlist, room_id: None }
+        Self { allowlist, room_id: None, web_search: None }
     }
 
     /// 聊天室调用路径：TodoWrite 由宿主按 (room, session) 落 sqlite。
@@ -3686,7 +3687,7 @@ impl RegistryExecutor {
 
     #[cfg(test)]
     fn with_allowlist(names: Vec<&'static str>) -> Self {
-        Self { allowlist: names, room_id: None }
+        Self { allowlist: names, room_id: None, web_search: None }
     }
 }
 
@@ -3699,8 +3700,15 @@ impl ToolInvocationExecutor for RegistryExecutor {
         #[cfg(test)]
         ha04_tests::record_executor_entry(&invoke.tool_name);
         let start = std::time::Instant::now();
-        let (status, summary, output) = match if invoke.tool_name == "Skill" { skill_catalog::execute(invoke) } else if invoke.tool_name == "TodoWrite" { chat_todos::execute(invoke, self.room_id.as_deref()) } else { tools::execute_tool(&invoke.tool_name, &invoke.input) }
-        {
+        let result = match invoke.tool_name.as_str() {
+            "Skill" => skill_catalog::execute(invoke),
+            "TodoWrite" => chat_todos::execute(invoke, self.room_id.as_deref()),
+            "WebSearch" => self.web_search.as_ref()
+                .ok_or_else(|| "缺少本轮搜索的工程配置，未执行".to_string())
+                .and_then(|search| search.execute(&invoke.input)),
+            _ => tools::execute_tool(&invoke.tool_name, &invoke.input),
+        };
+        let (status, summary, output) = match result {
             Ok(text) => {
                 if let Ok(value) = serde_json::from_str::<JsonValue>(&text) {
                     if let Some(receipt) = value.get("executionReceipt")
@@ -7262,12 +7270,11 @@ async fn execute_approved_pending_record(
     }
     // 一次性批准只允许当前 call_id 的一次 runtime 权限消费，不写入会话 grant。
     record_once_approval(&invoke.call_id);
-    let timeout_ms = tool_timeout_ms_for(&invoke.tool_name, &invoke.input);
-    let mut outcome = execute_runtime_tool_with_timeout(
+    let mut outcome = runtime_tool_supervision::execute(
         invoke.clone(),
         record.workspace_root.clone(),
-        timeout_ms,
         record.chat_room_id.clone(),
+        None,
     )
     .await;
     // post-hook 只记录目标已执行后的事实；不能撤销已发生效果，也不能把它伪装成未执行。
@@ -7422,9 +7429,8 @@ async fn api_tools_runtime_execute(
         user_confirmed_twice: payload.user_confirmed_twice,
     };
 
-    let timeout_ms = tool_timeout_ms_for(&payload.tool_name, &normalized_input);
     let outcome =
-        execute_runtime_tool_with_timeout(invoke.clone(), workspace_root.clone(), timeout_ms, None)
+        runtime_tool_supervision::execute(invoke.clone(), workspace_root.clone(), None, None)
             .await;
 
     let pending_call_id = if matches!(outcome.status, ToolOutcomeStatus::DryRunOnly)
@@ -8880,7 +8886,18 @@ const WEB_SEARCH_TIMEOUT_SLACK_MS: u64 = 5_000;
 /// 不额外延长业务等待。
 const WAIT_TOOL_BUDGET_SLACK_MS: u64 = 5_000;
 
+#[cfg(test)]
 fn tool_timeout_ms_for(tool_name: &str, input: &JsonValue) -> u64 {
+    let search = is_web_search_tool(tool_name)
+        .then(|| tools::WorkspaceWebSearch::capture(&active_workspace_path()));
+    tool_timeout_for_snapshot(tool_name, input, search.as_ref())
+}
+
+fn tool_timeout_for_snapshot(
+    tool_name: &str,
+    input: &JsonValue,
+    search: Option<&tools::WorkspaceWebSearch>,
+) -> u64 {
     // timeout_ms 字段语义为毫秒；timeout 字段语义为秒（PowerShell/bash schema 已标 SECONDS），需 ×1000。
     // 否则模型传 timeout:10（秒）会被外层 tokio 超时当 10ms，几十毫秒内杀掉命令 → runtime-timeout。
     let normalized = tool_name.replace('-', "_");
@@ -8899,14 +8916,11 @@ fn tool_timeout_ms_for(tool_name: &str, input: &JsonValue) -> u64 {
         ms
     } else if let Some(secs) = input.get("timeout").and_then(JsonValue::as_u64) {
         secs.saturating_mul(1000)
-    } else if is_web_search_tool(tool_name) {
+    } else if let Some(search) = search {
         // 固定 30s 默认值小于"多后端探测"的真实耗时：工具还没跑出可读失败原因就被强杀，
         // 模型只拿到 runtime-timeout、看不到哪个后端不可达。改为按工具声明的预算发时间。
         // 取 max 而不是直接覆盖：用户把 default_timeout_ms 调大时不应被这里改小。
-        // 这里只读目标 workspace 的配置、不改全局 config root：设 root 是执行器（
-        // execute_runtime_tool_blocking）的职责，在这里改会覆盖调用方指定的 workspace。
-        let declared = tools::web_search_total_budget_ms_at(&active_workspace_path())
-            .saturating_add(WEB_SEARCH_TIMEOUT_SLACK_MS);
+        let declared = search.total_budget_ms().saturating_add(WEB_SEARCH_TIMEOUT_SLACK_MS);
         declared.max(tool_execution_policy().default_timeout_ms)
     } else {
         tool_execution_policy().default_timeout_ms
@@ -18065,6 +18079,8 @@ async fn api_update_chat_room_diagnostics(
 async fn api_create_chat_room(
     Json(payload): Json<CreateChatRoomRequest>,
 ) -> ApiResult<Json<ChatRoomMutationResponse>> {
+    let _pin = workspace_activity::pin_workspace()
+        .map_err(|error| api_error(StatusCode::CONFLICT, &error))?;
     let mut store = session_store()
         .lock()
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "会话存储锁已损坏"))?;
@@ -18079,6 +18095,8 @@ async fn api_update_chat_room(
     AxumPath(room_id): AxumPath<String>,
     Json(payload): Json<UpdateChatRoomRequest>,
 ) -> ApiResult<Json<ChatRoomMutationResponse>> {
+    let _pin = workspace_activity::pin_workspace()
+        .map_err(|error| api_error(StatusCode::CONFLICT, &error))?;
     let mut store = session_store()
         .lock()
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "会话存储锁已损坏"))?;
@@ -18089,6 +18107,8 @@ async fn api_update_chat_room(
 async fn api_activate_chat_room(
     AxumPath(room_id): AxumPath<String>,
 ) -> ApiResult<Json<ChatRoomMutationResponse>> {
+    let _pin = workspace_activity::pin_workspace()
+        .map_err(|error| api_error(StatusCode::CONFLICT, &error))?;
     let mut store = session_store()
         .lock()
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "会话存储锁已损坏"))?;
@@ -18102,12 +18122,12 @@ async fn api_activate_chat_room(
 async fn api_delete_chat_room(
     AxumPath(room_id): AxumPath<String>,
 ) -> ApiResult<Json<ChatRoomDeleteResponse>> {
+    let _pin = workspace_activity::pin_workspace()
+        .map_err(|error| api_error(StatusCode::CONFLICT, &error))?;
     let mut store = session_store()
         .lock()
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "会话存储锁已损坏"))?;
     let report = store.delete_chat_room(&room_id)?;
-    delete_chat_room_diagnostics_sqlite(&default_session_sqlite_path(), &room_id)
-        .map_err(sqlite_api_error)?;
     let response = ChatRoomDeleteResponse {
         report,
         rooms: store.chat_room_list_response(),
@@ -26156,9 +26176,8 @@ async fn execute_authorized_webui_runtime_dispatch(
         user_authorized: true,
         user_confirmed_twice: true,
     };
-    let timeout_ms = tool_timeout_ms_for(tool_name, &input);
     let outcome =
-        execute_runtime_tool_with_timeout(invoke.clone(), workspace_root.clone(), timeout_ms, None)
+        runtime_tool_supervision::execute(invoke.clone(), workspace_root.clone(), None, None)
             .await;
     append_tool_audit_record(&invoke, &outcome);
     emit_pet_event_for_tool_outcome(&invoke.tool_name, &outcome);
@@ -37466,9 +37485,9 @@ async fn invoke_through_runtime_for_session_in_workspace(
         }
     } else { None };
 
-    let timeout_ms = tool_timeout_ms_for(name, input);
-    let outcome = runtime_tool_supervision::execute_with_executor(invoke.clone(), workspace_root.clone(),
-        timeout_ms, chat_room_id.map(str::to_string), plugin_executor).await;
+    let outcome = runtime_tool_supervision::execute(
+        invoke.clone(), workspace_root.clone(), chat_room_id.map(str::to_string), plugin_executor,
+    ).await;
 
     diagnostics::info(
         "perm",
@@ -37523,15 +37542,6 @@ async fn invoke_through_runtime_for_session_in_workspace(
     outcome
 }
 
-async fn execute_runtime_tool_with_timeout(
-    invoke: ToolInvoke,
-    workspace_root: PathBuf,
-    timeout_ms: u64,
-    chat_room_id: Option<String>,
-) -> ToolOutcome {
-    runtime_tool_supervision::execute(invoke, workspace_root, timeout_ms, chat_room_id).await
-}
-
 fn execute_runtime_tool_blocking(
     invoke: ToolInvoke,
     workspace_root: PathBuf,
@@ -37551,7 +37561,6 @@ fn execute_runtime_tool_blocking_with_executor(
     scheduled_grant: Option<Arc<scheduled_execution::ScheduledExecutionGrant>>,
     exec: &dyn ToolInvocationExecutor,
 ) -> ToolOutcome {
-    tools::set_project_config_root(Some(workspace_root.clone()));
     if let Some(policy) = devin_acp::bridge::worker_policy() {
         if let Some(outcome) = policy.gate(&invoke, &workspace_root) { return outcome; }
     }
@@ -44532,16 +44541,6 @@ fn chat_room_capabilities_sqlite(
         )
         .optional()
         .map(|record| record.unwrap_or((true, true, true)))
-}
-
-fn delete_chat_room_diagnostics_sqlite(path: &Path, room_id: &str) -> rusqlite::Result<()> {
-    let connection = open_session_connection(path)?;
-    initialize_session_schema(&connection)?;
-    connection.execute(
-        "DELETE FROM chat_room_diagnostics WHERE room_id = ?1",
-        params![room_id],
-    )?;
-    Ok(())
 }
 
 /// REQ-WEB-SESSION-007 / REQ-MEM-006：Schema v2 迁移。
@@ -51813,6 +51812,9 @@ fn delete_chat_room_sqlite(
     let attachment_file_names =
         attachment_file_names_for_message_ids(&tx, "chat_room_messages", message_ids)
             .map_err(sqlite_api_error)?;
+    // 房间和诊断属于同一个会话库。不能在删除后按全局工程再清理一次。
+    tx.execute("DELETE FROM chat_room_diagnostics WHERE room_id = ?1", params![room_id])
+        .map_err(sqlite_api_error)?;
     tx.execute("DELETE FROM chat_rooms WHERE id = ?1", params![room_id])
         .map_err(sqlite_api_error)?;
     // 显式删除该房间清单：不能依赖外键级联——save 路径在 foreign_keys=OFF 下删房间。

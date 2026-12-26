@@ -214,6 +214,50 @@ mod tests {
     }
 
     #[test]
+    fn deleting_room_and_diagnostics_rolls_back_together_and_never_changes_a_second_project() {
+        let (root_a, mut a, id, _) = fixture();
+        let (_root_b, b, other_id, _) = fixture();
+        assert_eq!(id, other_id);
+        let db_a = open_session_connection(&a.path).unwrap();
+        let db_b = open_session_connection(&b.path).unwrap();
+        for db in [&db_a, &db_b] {
+            db.execute(
+                "INSERT INTO chat_room_diagnostics(room_id,updated_at) VALUES (?1,1)
+                 ON CONFLICT(room_id) DO UPDATE SET updated_at=1",
+                [&id],
+            )
+            .unwrap();
+        }
+        let present = |db: &rusqlite::Connection| {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM chat_room_diagnostics d JOIN chat_rooms r ON r.id=d.room_id
+                 WHERE d.room_id=?1)", [&id], |row| row.get::<_, bool>(0),
+            ).unwrap()
+        };
+        db_a.execute_batch(
+            "CREATE TRIGGER reject_delete BEFORE DELETE ON chat_rooms
+             BEGIN SELECT RAISE(ABORT, 'room in use'); END",
+        )
+        .unwrap();
+        assert!(a
+            .delete_chat_room_with_attachment_dir(&id, root_a.path())
+            .is_err());
+        assert!(present(&db_a) && present(&db_b));
+        db_a.execute_batch("DROP TRIGGER reject_delete;").unwrap();
+        a.delete_chat_room_with_attachment_dir(&id, root_a.path())
+            .unwrap();
+        let remaining: i64 = db_a
+            .query_row(
+                "SELECT COUNT(*) FROM chat_room_diagnostics WHERE room_id=?1",
+                [&id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
+        assert!(present(&db_b));
+    }
+
+    #[test]
     #[ignore = "在同一进程中比较两条持久化路径，单独运行以排除并发测试的影响"]
     fn compare_room_switch_lock_time() {
         let (_root, store, first, second) = fixture();

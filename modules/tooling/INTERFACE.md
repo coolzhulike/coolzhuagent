@@ -14,6 +14,7 @@
 ## 稳定接口
 
 - `tools::GlobalToolRegistry`
+- `tools::WorkspaceWebSearch::capture(root)` 只解析一次指定工程的 `coolzhu.toml`。同一调用的 `total_budget_ms()` 和 `execute(input)` 共享快照。缺失时使用默认值，配置错误由执行入口返回，后续调用重新加载。
 - `plugins::PluginManager`
 - `plugins::PluginHooks`
 - `commands::SlashCommand`

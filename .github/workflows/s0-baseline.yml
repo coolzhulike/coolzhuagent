@@ -55,6 +55,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Test tool registry and workspace-bound WebSearch
+        run: cargo test --locked -p coolzhu-tool-registry -- --test-threads=1
       - name: Run runtime and client tests
         run: cargo test --locked -p coolzhu-core-runtime -p coolzhu-llm-adapter -p coolzhu-command-line -- --test-threads=1
       - uses: actions/setup-python@v5
