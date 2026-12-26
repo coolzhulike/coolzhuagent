@@ -1333,8 +1333,23 @@ fn tts_audio_file_registry() -> &'static Mutex<HashMap<String, PathBuf>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// 显式的工作线程栈预算（默认启动即生效，不依赖环境覆盖）。
+///
+/// Agnes 真模型复验：`team_query → 查询者 grep_search/glob_search` 的**并发工具子任务**
+/// 在 Windows 默认 2 MiB tokio 工作线程栈上溢出
+/// （`thread 'tokio-rt-worker' has overflowed its stack`）；4 MiB 诊断栈实测通过。
+/// 这里把多线程运行时的 worker 栈固定为 4 MiB，让默认启动就落在已验证的预算上。
+const WORKER_THREAD_STACK_BYTES: usize = 4 * 1024 * 1024;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(WORKER_THREAD_STACK_BYTES)
+        .build()?;
+    runtime.block_on(run_web_console())
+}
+
+async fn run_web_console() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -43922,6 +43937,7 @@ fn apply_session_schema_steps(connection: &Connection) -> rusqlite::Result<()> {
     context_fold::apply_session_migration_v32(connection)?;
     // F02／F03：恢复通知与决策续跑待办。
     fusion::store::apply_session_migration_v33(connection)?;
+    // 通知投递归属与续跑终态。
     fusion::store::apply_session_migration_v34(connection)?;
     Ok(())
 }
@@ -94880,5 +94896,16 @@ mod live_visibility_021_tests {
         assert_eq!(db_room_ids(&db, "r2"), ["live-t1b-a"]);
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// F03 复审（Agnes 真模型）：并发工具子任务需要在**显式**的工作线程栈预算上运行。
+    ///
+    /// 默认 2 MiB 会复现 `thread 'tokio-rt-worker' has overflowed its stack`（团队查询 →
+    /// grep/glob 并发子任务）；4 MiB 诊断栈实测通过。入口必须保持这行预算，不能退回默认值。
+    #[test]
+    fn worker_threads_use_explicit_stack_budget() {
+        assert_eq!(super::WORKER_THREAD_STACK_BYTES, 4 * 1024 * 1024);
+        let source = include_str!("main.rs");
+        assert!(source.contains("const WORKER_THREAD_STACK_BYTES: usize = 4 * 1024 * 1024;"));
+        assert!(source.contains("thread_stack_size(WORKER_THREAD_STACK_BYTES)"));
     }
 }
