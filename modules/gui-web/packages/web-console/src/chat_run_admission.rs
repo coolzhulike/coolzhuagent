@@ -147,6 +147,7 @@ pub(crate) async fn run_nonstream(result: PreparedChatDispatch, force_relay: boo
         let accepted_agent_ids = result.targets.iter().map(|agent| agent.id.clone()).collect::<Vec<_>>();
         let initial_messages = result.messages.clone();
         let initial_tasks = result.tasks.clone();
+        let goal_source = crate::chat_goal_start::Source::capture(&result);
         let work = async {
             if !crate::start_chat_runtime_run_sqlite(&db_path, &run_id, &claim_token).map_err(crate::sqlite_api_error)? {
                 return Err(crate::api_error(crate::StatusCode::CONFLICT, "聊天运行已停止或不再属于当前执行者"));
@@ -184,6 +185,7 @@ pub(crate) async fn run_nonstream(result: PreparedChatDispatch, force_relay: boo
         };
         // 收尾不放进已到期的业务 timeout；提交失败明确返回 commit_pending。
         let status = guard.finish(if expired { ChatTurnStatus::Failed } else { requested });
+        crate::chat_goal_start::after_chat(goal_source, &run_id, status);
         response.runtime = Some(ChatRunReceipt { turn_id, run_id, status });
         if status == ChatTurnStatus::Completed {
             crate::emit_backend_pet_event("chat.completed", Some("Chat response completed"), "chat");

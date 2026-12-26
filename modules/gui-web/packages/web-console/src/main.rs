@@ -125,6 +125,7 @@ mod ha05_tests;
 mod ha06_tests;
 #[cfg(test)]
 mod ha04_tests;
+mod chat_goal_start;
 mod chat_run_admission;
 mod chat_submissions;
 use chat_submissions::Admission;
@@ -18866,11 +18867,25 @@ async fn api_goal_loop_start(
     AxumPath(goal_id): AxumPath<String>,
     Json(payload): Json<GoalLoopStartRequest>,
 ) -> ApiResult<Json<GoalLoopStatusResponse>> {
+    let pin = Arc::new(workspace_activity::pin_workspace()
+        .map_err(|e| api_error(StatusCode::CONFLICT, &e))?);
     let workspace = active_workspace_path();
     let workspace_id = workspace_identity(&workspace);
     let db_path = default_session_sqlite_path();
-    refresh_goal_runtime_role_heartbeats(&db_path, &workspace_id);
+    get_goal_sqlite(&db_path, &workspace_id, &goal_id)?;
     let max_steps = goal_loop_start_step_limit(&payload);
+    Ok(Json(start_goal_loop_at(db_path, workspace_id, goal_id, max_steps, pin)))
+}
+
+/// 自动与手动入口共用运行登记、取消和后台执行。工作区归属随后台循环一起释放。
+fn start_goal_loop_at(
+    db_path: PathBuf,
+    workspace_id: String,
+    goal_id: String,
+    max_steps: usize,
+    pin: Arc<workspace_activity::WorkspacePin>,
+) -> GoalLoopStatusResponse {
+    refresh_goal_runtime_role_heartbeats(&db_path, &workspace_id);
     let (status, cancel) = register_goal_loop_start(&workspace_id, &goal_id, max_steps);
     if let Some(cancel) = cancel {
         record_goal_loop_event_sqlite(
@@ -18886,14 +18901,12 @@ async fn api_goal_loop_start(
                 "started_at": status.started_at,
             }),
         );
-        let workspace_id = workspace_id.clone();
-        let goal_id = goal_id.clone();
-        let db_path = db_path.clone();
         tokio::spawn(async move {
+            let _pin = pin;
             run_goal_loop_background(workspace_id, goal_id, db_path, max_steps, cancel).await;
         });
     }
-    Ok(Json(status))
+    status
 }
 
 async fn api_goal_loop_stop(
@@ -19791,7 +19804,7 @@ async fn run_prepared_chat_dispatch_inner(
     // 取消广播：多目标群发统一走接力（后一个会话可见前面所有会话的回复），单目标保持原逻辑。
     if force_relay || result.targets.len() > 1 {
         execution_failed = relay_dispatch(&result, &mut messages, &mut tasks, parent.as_ref()).await;
-        persist_auto_memory_beads(&messages);
+        persist_auto_memory_beads_at_path(Some(&result.db_path), &messages);
         chat_insights::record_timing(&result.chat_room_id, &chat_insights::reply_ids(&messages), elapsed_millis(turn_clock));
         return Ok(Json(SendMessageResponse { execution_failed,
         runtime: None,
@@ -19936,12 +19949,9 @@ async fn run_prepared_chat_dispatch_inner(
         // 工具执行只能来自本轮模型的结构化调用；文本意图不得在模型未调用工具时自行派发。
     }
 
-    let db_path = default_session_sqlite_path();
-    let workspace = active_workspace_path();
-    let workspace_id = workspace_identity(&workspace);
     if let Err(error) = append_goal_trigger_consultation(
-        &db_path,
-        &workspace_id,
+        &result.db_path,
+        &result.workspace_id,
         &result,
         &mut messages,
         &mut tasks,
@@ -19966,7 +19976,7 @@ async fn run_prepared_chat_dispatch_inner(
             messages.push(chat_message_dto_from_persisted(&inbound));
         }
     }
-    persist_auto_memory_beads(&messages);
+    persist_auto_memory_beads_at_path(Some(&result.db_path), &messages);
     persist_reference_forward_memory(&result.reference_context, &result.targets);
     persist_group_send_shared_memory(&result.reference_context, &result.targets);
     chat_insights::record_timing(&result.chat_room_id, &chat_insights::reply_ids(&messages), elapsed_millis(turn_clock));
@@ -20249,7 +20259,7 @@ async fn api_chat_send_stream(
                 messages.extend(step_msgs);
                 tasks.extend(step_tasks);
             }
-            persist_auto_memory_beads(&messages);
+            persist_auto_memory_beads_at_path(Some(&result.db_path), &messages);
             persist_reference_forward_memory(&result.reference_context, &result.targets);
             persist_group_send_shared_memory(&result.reference_context, &result.targets);
             break 'chat_turn;
@@ -20978,16 +20988,13 @@ async fn api_chat_send_stream(
             }
         }
 
-        let db_path = default_session_sqlite_path();
-        let workspace = active_workspace_path();
-        let workspace_id = workspace_identity(&workspace);
         if cancellation.is_requested() {
             terminal_status = ChatTurnStatus::Interrupted;
             break 'chat_turn;
         }
         let goal_consultation = append_goal_trigger_consultation(
-            &db_path,
-            &workspace_id,
+            &result.db_path,
+            &result.workspace_id,
             &result,
             &mut messages,
             &mut tasks,
@@ -21071,7 +21078,7 @@ async fn api_chat_send_stream(
             terminal_status = ChatTurnStatus::Interrupted;
             break 'chat_turn;
         }
-        persist_auto_memory_beads(&messages);
+        persist_auto_memory_beads_at_path(Some(&result.db_path), &messages);
         persist_reference_forward_memory(&result.reference_context, &result.targets);
         persist_group_send_shared_memory(&result.reference_context, &result.targets);
 
@@ -21091,6 +21098,7 @@ async fn api_chat_send_stream(
         } else {
             terminal_status
         });
+        chat_goal_start::after_chat(chat_goal_start::Source::capture(&result), &run_id, status);
         // 失败与中断是明确终态：客户端已知结果，释放指纹放行人工重试；完成态保留弱网窗口。
         if matches!(status, ChatTurnStatus::Failed | ChatTurnStatus::Interrupted) {
             if let Some(key) = dedup_key {
@@ -36398,7 +36406,9 @@ fn append_goal_trigger_consultation(
             trigger.consultation_required && !roles_ready
         ),
     });
-    record_goal_trigger_consultation_event(db_path, &goal.id, trigger, roles_ready);
+    record_goal_trigger_consultation_event(
+        db_path, &goal.id, trigger, roles_ready, goal.originating_user_msg_id.as_deref(),
+    )?;
     Ok(vec![message])
 }
 
@@ -36554,14 +36564,11 @@ fn record_goal_trigger_consultation_event(
     goal_id: &str,
     trigger: &PreparedGoalTrigger,
     roles_ready: bool,
-) {
-    let Ok(connection) = open_session_connection(db_path) else {
-        return;
-    };
-    if initialize_session_schema(&connection).is_err() {
-        return;
-    }
-    let _ = insert_goal_event_connection(
+    originating_user_msg_id: Option<&str>,
+) -> ApiResult<()> {
+    let connection = open_session_connection(db_path).map_err(sqlite_api_error)?;
+    initialize_session_schema(&connection).map_err(sqlite_api_error)?;
+    insert_goal_event_connection(
         &connection,
         goal_id,
         "goal-role-consultation",
@@ -36572,8 +36579,10 @@ fn record_goal_trigger_consultation_event(
             "candidate_sessions": trigger.candidate_sessions,
             "roles_ready": roles_ready,
             "reason": trigger.reason,
+            "originating_user_msg_id": originating_user_msg_id,
         }),
-    );
+    ).map_err(sqlite_api_error)?;
+    Ok(())
 }
 
 fn tool_messages_from_summary(
@@ -64076,7 +64085,7 @@ pub(crate) mod tests {
             }],
             active_chat_room_id: Some("room-goal-ready".to_string()),
         });
-        let prepared = super::prepare_chat_dispatch(super::SendMessageRequest {
+        let mut prepared = super::prepare_chat_dispatch(super::SendMessageRequest {
             client_message_id: None,
             expected_workspace_id: None,
             native_browser_panel: false,
@@ -64089,6 +64098,8 @@ pub(crate) mod tests {
             attachments: None,
         })
         .expect("prepare dispatch");
+        prepared.db_path = db_path.clone();
+        prepared.workspace_id = "ws-goal-ready".into();
         let mut messages = prepared.messages.clone();
         let mut tasks = Vec::new();
 
@@ -64127,6 +64138,42 @@ pub(crate) mod tests {
         );
         assert_eq!(goals[0].phases[1].depends_on, vec!["plan".to_string()]);
         assert_eq!(goals[0].phases[2].depends_on, vec!["implement".to_string()]);
+
+        // 走实际协商事件和接纳来源，验证完成后确有一次启动。只进入单线程运行时，
+        // 不轮询后台 worker，避免执行模型或工具，再模拟重连重复通知。
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _entered = runtime.enter();
+        let super::chat_submissions::Admission::New(mut run) =
+            super::chat_run_admission::accept(&prepared, "chat").expect("接纳聊天")
+        else {
+            panic!("首次接纳不能回放");
+        };
+        let id = &goals[0].id;
+        let notify = |run_id: &str| {
+            super::chat_goal_start::after_chat(
+                super::chat_goal_start::Source::capture(&prepared),
+                run_id,
+                super::ChatTurnStatus::Completed,
+            );
+        };
+        notify(&run.run_id);
+        assert!(!super::goal_loop_status(id).running);
+        assert!(super::start_chat_runtime_run_sqlite(&db_path, &run.run_id, &run.claim_token).unwrap());
+        assert_eq!(run.guard.finish(super::ChatTurnStatus::Completed), super::ChatTurnStatus::Completed);
+        notify(&run.run_id);
+        assert!(super::goal_loop_status(id).running);
+        super::finish_goal_loop_status_scoped("ws-goal-ready", id, 0, "测试终止".into());
+        notify(&run.run_id);
+        assert!(!super::goal_loop_status(id).running);
+        let conn = super::open_session_connection(&db_path).unwrap();
+        for event in ["goal-chat-start-claimed", "goal-loop-started"] {
+            let count: i64 = conn.query_row(
+                "SELECT count(*) FROM goal_events WHERE goal_id=?1 AND event_type=?2",
+                rusqlite::params![id, event],
+                |row| row.get(0),
+            ).unwrap();
+            assert_eq!(count, 1, "{event}");
+        }
     }
 
     #[test]
