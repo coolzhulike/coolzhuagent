@@ -1,6 +1,6 @@
 use super::*;
 
-fn db() -> Connection {
+pub(super) fn db() -> Connection {
     let db = Connection::open_in_memory().unwrap();
     crate::initialize_session_schema(&db).unwrap();
     seed(&db);
@@ -16,14 +16,14 @@ fn seed(db: &Connection) {
     action(db, 3, "r", "desktop", "关闭窗口", Some("wrong_target"));
 }
 
-fn reference(n: i64) -> Reference {
+pub(super) fn reference(n: i64) -> Reference {
     Reference {
         run_id: format!("run-{n}"),
         call_id: format!("host-{n}"),
     }
 }
 
-fn action(
+pub(super) fn action(
     db: &Connection,
     n: i64,
     room: &str,
@@ -57,7 +57,7 @@ fn action(
         .unwrap();
 }
 
-fn register(key: &str, expected: i64, step: &str) -> Request {
+pub(super) fn register(key: &str, expected: i64, step: &str) -> Request {
     Request {
         workspace_id: "ws".into(),
         key: key.into(),

@@ -375,3 +375,5 @@ pub(super) async fn post(Json(request): Json<Request>) -> ApiResult<Json<Value>>
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod trials;
