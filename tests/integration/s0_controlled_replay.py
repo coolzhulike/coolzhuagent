@@ -177,8 +177,10 @@ class ModelHandler(http.server.BaseHTTPRequestHandler):
             if case_id != "BASE-IMAGE-ROUTING" and item["prompt"] not in messages:
                 raise ValueError("未匹配原始用户提示指纹")
             step = CURRENT["step"]
-            if step not in (0, 1, 2) or (step == 2 and case_id not in
-                                      ("BASE-IMAGE-ROUTING", "BASE-CROSS-TURN-FILTER")):
+            probe = (case_id == "BASE-CROSS-TURN-FILTER" and step in (3, 4)
+                     and CURRENT.get("fact_probe") and CURRENT["fact_probe"] in messages)
+            if (step not in (0, 1, 2) and not probe) or (step == 2 and case_id not in
+                                                       ("BASE-IMAGE-ROUTING", "BASE-CROSS-TURN-FILTER")):
                 raise ValueError("未登记的模型请求次数")
             gate_args = item["arguments"]
             gate_fingerprint = item["fingerprint"]
@@ -211,7 +213,7 @@ class ModelHandler(http.server.BaseHTTPRequestHandler):
                 delta = {"role": "assistant", "reasoning_content": item["reasoning"]}
                 message = {"role": "assistant", "content": None, "reasoning_content": item["reasoning"]}
                 finish = "stop"
-            elif case_id == "BASE-CROSS-TURN-FILTER" and step == 2:
+            elif case_id == "BASE-CROSS-TURN-FILTER" and (step == 2 or probe):
                 if (item["next_prompt"] not in messages or item["final"] not in messages
                         or item["expected_result"] in messages):
                     raise ValueError("跨轮提示/最终答复缺失，或原始工具结果污染新请求")
@@ -530,6 +532,39 @@ def verify_policy_after_restart(target, room_id, first, restart_web):
     return {"initial": original["revision"], "published": published["revision"], "restored": current["revision"]}
 
 
+def verify_submission_rule(initial, route, base, check, source):
+    # 在原跨轮场景结束、进程重启后额外发送两次纯文本探针。替身不生成工具调用。
+    request(route, "POST", {**base, "run_id": source["run_id"], "message_id": source["source_message_id"],
+                           "expected_version": 3, "quote": "接着简短回复", "scope": "submission",
+                           "client_message_id": "s0-once", "expires_at": int(time.time() * 1000) + 300_000})
+    if request(check)["desired"] != "请读取受控文件":
+        raise RuntimeError("尚未接纳的单次规则覆盖了长期值")
+    evidence = []
+    for client_id, prompt, expected, excluded in (
+            ("s0-once", "只核对单次偏好", "接着简短回复", "请读取受控文件"),
+            ("s0-later", "核对长期偏好并撤销", "请读取受控文件", "接着简短回复")):
+        before = len(REQUESTS)
+        payload = {**initial, "text": prompt, "client_message_id": client_id}
+        CURRENT["fact_probe"] = prompt
+        try:
+            events, _ = send_stream(payload)
+        finally:
+            CURRENT.pop("fact_probe", None)
+        run = accepted_run(initial["chat_room_id"], events)
+        if len(REQUESTS) != before + 1 or run["status"] != "completed" or run.get("calls"):
+            raise RuntimeError("单次规则探针没有独立完成，或产生额外请求")
+        messages = json.dumps(REQUESTS[-1]["payload"]["messages"], ensure_ascii=False)
+        state = request(check + "&" + urllib.parse.urlencode({"run_id": run["run_id"]}))
+        if (state["desired"] != expected or f"fixture.preference = {expected}" not in messages
+                or f"fixture.preference = {excluded}" in messages):
+            raise RuntimeError("规则解析与模型实际收到的上下文不一致")
+        evidence.append({"run_id": run["run_id"], "version": state["evidence"]["user_rule"]["version"],
+                         "payload_sha256": REQUESTS[-1]["payload_sha256"]})
+        if client_id == "s0-once":
+            verify_submission(payload, events)
+    return evidence, run
+
+
 def run_cross_turn(case_id, restart_web):
     item = RECORDINGS[case_id]
     CURRENT.update({"case": case_id, "step": 0})
@@ -582,11 +617,14 @@ def run_cross_turn(case_id, restart_web):
     active = request(preview_path)["memory_selection"]["selected_ids"]
     if request(check) != before or "fact-fixture.preference-1" not in active:
         raise RuntimeError("重启后来源或生效规则丢失")
-    request(route, "POST", {**base, "run_id": second_run["run_id"], "message_id": second_run["source_message_id"],
-                             "expected_version": 3, "quote": "接着简短回复", "revoke": True})
+    facts["submission_rules"], last = verify_submission_rule(initial, route, base, check, second_run)
+    request(route, "POST", {**base, "run_id": last["run_id"], "message_id": last["source_message_id"],
+                             "expected_version": 4, "quote": "撤销", "revoke": True})
     if request(check)["desired"] is not None or "fact-fixture.preference-1" in request(preview_path)["memory_selection"]["selected_ids"]:
         raise RuntimeError("规则撤销后仍进入上下文")
-    facts["memory_fact_versions"] = 4
+    facts["memory_fact_versions"] = 5
+    facts["model_request_count"] = len(REQUESTS)
+    facts["provider_requests"] = REQUESTS.copy()
     facts["submission_after_restart"] = verify_submission(initial, first_events)
     return facts
 
