@@ -22,6 +22,23 @@ pub(crate) struct AcceptedChatRun {
     pub(crate) guard: ChatTurnGuard,
 }
 
+pub(super) fn record_sources(
+    db: &rusqlite::Connection,
+    run: &crate::RuntimeRunRecord,
+    events: &mut Vec<crate::RuntimeRunEventDto>,
+    messages: Option<(&'static str, serde_json::Value)>,
+    targets: serde_json::Value,
+) -> ApiResult<Arc<crate::harness_policy::Snapshot>> {
+    let snapshot = crate::harness_policy::capture_on(db, &run.workspace_id);
+    let policy = ("chat.harness_policy", serde_json::json!(snapshot.stamp));
+    let target = ("chat.target_agents", targets);
+    for (kind, payload) in [Some(policy), messages, Some(target)].into_iter().flatten() {
+        events.push(crate::append_runtime_run_event_deferred(db, &run.id, kind, payload)
+            .map_err(crate::sqlite_api_error)?);
+    }
+    Ok(Arc::new(snapshot))
+}
+
 /// 在任何模型/工具执行之前建 durable run。SSE 和非流式使用同一个入口与 Drop 收尾。
 pub(crate) fn accept(result: &PreparedChatDispatch, entry: &'static str) -> ApiResult<Admission<AcceptedChatRun>> {
     let root_budget = root_execution_budget::current().unwrap_or_else(||
@@ -34,12 +51,17 @@ pub(crate) fn accept(result: &PreparedChatDispatch, entry: &'static str) -> ApiR
     let workspace_id = result.workspace_id.clone();
     let (run_id, claim_token) = crate::new_runtime_run_identifiers()
         .map_err(|error| crate::api_error(crate::StatusCode::INTERNAL_SERVER_ERROR, &error))?;
-    if let Admission::Replay(receipt) = crate::admit_chat_runtime_run(
+    // 摘要计算放在写锁外。新运行、收据与策略及来源必须一起提交，重放不再采样。
+    let messages = crate::chat_insights::source_messages_event(&result.messages);
+    let targets = serde_json::json!({"agent_ids":result.targets.iter().map(|agent| &agent.id).collect::<Vec<_>>()});
+    let harness = match crate::admit_chat_with_context(
         &db_path, &run_id, &claim_token, &workspace_id, result.conversation_session_id.as_deref(),
         &result.chat_room_id, &turn_id, result.submission.as_ref(),
+        |db, run, events| record_sources(db, &run, events, messages, targets),
     )? {
-        return Ok(Admission::Replay(receipt));
-    }
+        Admission::Replay(receipt) => return Ok(Admission::Replay(receipt)),
+        Admission::New(snapshot) => snapshot,
+    };
     // 注册新回合之前清扫：仅在本房间无任何未终态回合时移除 `live-` 孤儿残留。
     crate::sweep_orphan_room_live_messages(&result.chat_room_id);
     let cancellation = crate::register_chat_turn_with_run(&turn_id, Some(run_id.clone()),
@@ -53,7 +75,6 @@ pub(crate) fn accept(result: &PreparedChatDispatch, entry: &'static str) -> ApiR
     }
     let mut parent = crate::frozen_parent_context_at(entry, &workspace_id, Some(&result.chat_room_id),
         result.conversation_session_id.as_deref(), Some(&turn_id), Some(&run_id));
-    let harness = Arc::new(crate::harness_policy::capture(&db_path, &workspace_id));
     if let Some(parent) = parent.as_mut() {
         parent.harness_policy = Some(Arc::clone(&harness));
         parent.root_budget = Some(root_budget.clone());
@@ -87,15 +108,6 @@ pub(crate) fn accept(result: &PreparedChatDispatch, entry: &'static str) -> ApiR
         crate::dsh_web::capture_target_permissions(&mut parent.dsh_permission, &parent.dsh_bindings,
             &workspace_id, &result.targets, &result.chat_room_id, &db_path);
     }
-    // 接纳事件同一事务落盘，不再各付一次连接打开+schema 探针+commit。
-    let mut events: Vec<(&str, serde_json::Value)> = Vec::with_capacity(3);
-    events.push(("chat.harness_policy", serde_json::json!(harness.stamp)));
-    if let Some(event) = crate::chat_insights::source_messages_event(&result.messages) {
-        events.push(event);
-    }
-    events.push(("chat.target_agents",
-        serde_json::json!({"agent_ids":result.targets.iter().map(|agent| &agent.id).collect::<Vec<_>>()})));
-    crate::append_runtime_run_events(&db_path, &run_id, &events).map_err(crate::sqlite_api_error)?;
     crate::execution_service::ExecutionService::bind_chat(&db_path, &workspace_id, &run_id,
         Arc::clone(&cancellation)).map_err(|error|crate::api_error(crate::StatusCode::CONFLICT,&error))?;
     Ok(Admission::New(AcceptedChatRun { turn_id, run_id, claim_token, db_path, cancellation, root_budget, parent, guard }))

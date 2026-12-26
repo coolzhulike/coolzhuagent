@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    append_runtime_run_events, create_chat_runtime_run_sqlite, create_goal_sqlite,
+    append_runtime_run_event, create_chat_runtime_run_sqlite, create_goal_sqlite,
     default_goal_trigger_plan, finalize_chat_runtime_run_sqlite, insert_goal_event_connection,
     set_goal_plan_sqlite, start_chat_runtime_run_sqlite, workspace_activity, CreateGoalRequest,
 };
@@ -29,13 +29,11 @@ fn chat(source: &Source, run: &str, status: ChatTurnStatus) {
         &format!("turn-{run}"),
     )
     .unwrap();
-    append_runtime_run_events(
+    append_runtime_run_event(
         db,
         run,
-        &[(
-            "chat.source_messages",
-            json!({"message_ids":[source.message]}),
-        )],
+        "chat.source_messages",
+        json!({"message_ids":[source.message]}),
     )
     .unwrap();
     assert!(start_chat_runtime_run_sqlite(db, run, &token).unwrap());

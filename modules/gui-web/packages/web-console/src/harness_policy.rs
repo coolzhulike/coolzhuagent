@@ -181,11 +181,14 @@ pub(super) fn read(db: &Connection, ws: &str, version: Option<i64>) -> ApiResult
     }
 }
 
+pub(super) fn capture_on(db: &Connection, ws: &str) -> Snapshot {
+    read(db, ws, None).unwrap_or_else(|_| Snapshot::baseline(ws, 0, true))
+}
+
 pub(super) fn capture(path: &Path, ws: &str) -> Snapshot {
     crate::open_session_connection(path)
-        .ok()
-        .and_then(|db| read(&db, ws, None).ok())
-        .unwrap_or_else(|| Snapshot::baseline(ws, 0, true))
+        .map(|db| capture_on(&db, ws))
+        .unwrap_or_else(|_| Snapshot::baseline(ws, 0, true))
 }
 
 pub(super) fn for_run(db: &Connection, run: &str) -> rusqlite::Result<Option<Stamp>> {

@@ -45222,13 +45222,16 @@ fn append_runtime_run_event_deferred(
     let created_at = unix_timestamp_millis();
     let payload_json = serde_json::to_string(&payload)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-    connection.execute(
+    let inserted = connection.execute(
         r#"
         INSERT INTO runtime_run_events(run_id, event_type, payload_json, created_at)
         VALUES (?1, ?2, ?3, ?4)
         "#,
         params![run_id, event_type, payload_json, u64_to_i64(created_at)],
     )?;
+    if inserted != 1 {
+        return Err(rusqlite::Error::StatementChangedRows(inserted));
+    }
     Ok(RuntimeRunEventDto {
         id: connection.last_insert_rowid(),
         run_id: run_id.to_string(),
@@ -45255,34 +45258,6 @@ fn append_runtime_run_event(
     transaction.commit()?;
     broadcast_runtime_run_event(event.clone());
     Ok(event)
-}
-
-/// 同一连接同一事务内连续写多个事件：接纳段相邻追加不再各付一次连接打开+schema 探针+commit。
-fn append_runtime_run_events(
-    path: &Path,
-    run_id: &str,
-    events: &[(&str, JsonValue)],
-) -> rusqlite::Result<Vec<RuntimeRunEventDto>> {
-    if !path.exists() {
-        return Err(rusqlite::Error::QueryReturnedNoRows);
-    }
-    let mut connection = open_session_connection(path)?;
-    initialize_session_schema(&connection)?;
-    let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let mut written = Vec::with_capacity(events.len());
-    for (event_type, payload) in events {
-        written.push(append_runtime_run_event_deferred(
-            &transaction,
-            run_id,
-            event_type,
-            payload.clone(),
-        )?);
-    }
-    transaction.commit()?;
-    for event in &written {
-        broadcast_runtime_run_event(event.clone());
-    }
-    Ok(written)
 }
 
 fn chat_turn_status_from_runtime_state(state: &str) -> Option<ChatTurnStatus> {
@@ -45825,6 +45800,22 @@ fn admit_chat_runtime_run(
     turn_id: &str,
     submission: Option<&runtime::MessageSubmissionKey>,
 ) -> ApiResult<Admission<RuntimeRunRecord>> {
+    admit_chat_with_context(path, run_id, claim_token, workspace_id, session_id, chat_room_id,
+        turn_id, submission, |_, run, _| Ok(run))
+}
+
+/// 在同一写事务内取得运行实际采用的配置，提交后按落库顺序广播。
+fn admit_chat_with_context<T>(
+    path: &Path,
+    run_id: &str,
+    claim_token: &str,
+    workspace_id: &str,
+    session_id: Option<&str>,
+    chat_room_id: &str,
+    turn_id: &str,
+    submission: Option<&runtime::MessageSubmissionKey>,
+    context: impl FnOnce(&Connection, RuntimeRunRecord, &mut Vec<RuntimeRunEventDto>) -> ApiResult<T>,
+) -> ApiResult<Admission<T>> {
     let mut connection = open_session_connection(path).map_err(sqlite_api_error)?;
     initialize_session_schema(&connection).map_err(sqlite_api_error)?;
     let now = u64_to_i64(unix_timestamp_millis());
@@ -45867,9 +45858,13 @@ fn admit_chat_runtime_run(
             "legacy_turn_id": turn_id,
         }),
     ).map_err(sqlite_api_error)?;
+    let mut events = vec![event];
+    let accepted = context(&transaction, run, &mut events)?;
     transaction.commit().map_err(sqlite_api_error)?;
-    broadcast_runtime_run_event(event);
-    Ok(Admission::New(run))
+    for event in events {
+        broadcast_runtime_run_event(event);
+    }
+    Ok(Admission::New(accepted))
 }
 
 /// worker 启动时仅允许自己的 accepted run CAS 为 running，并在 commit 后追加 started 事件。

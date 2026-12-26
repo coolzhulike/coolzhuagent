@@ -187,3 +187,82 @@ fn scope_and_payload_are_independent_and_unambiguous() {
             .content_digest
     );
 }
+
+#[test]
+fn policy_scope_and_receipt_commit_together_and_replay_never_recaptures() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("chat.db");
+    let connection = open(&db).unwrap();
+    let submit = key("同一条消息");
+    let register = |id: &str| {
+        crate::admit_chat_with_context(
+            &db,
+            id,
+            "claim",
+            "ws",
+            Some("s"),
+            "r",
+            &format!("turn-{id}"),
+            Some(&submit),
+            |tx, run, events| {
+                crate::chat_run_admission::record_sources(
+                    tx,
+                    &run,
+                    events,
+                    Some(("chat.source_messages", json!({"message_ids":["m1"]}))),
+                    json!({"agent_ids":["agent-a"]}),
+                )
+            },
+        )
+    };
+    for (kind, reject) in [
+        ("chat.harness_policy", "ABORT,'故障'"),
+        ("chat.source_messages", "IGNORE"),
+        ("chat.target_agents", "ABORT,'故障'"),
+    ] {
+        connection
+            .execute_batch(&format!(
+                "CREATE TRIGGER refuse_event BEFORE INSERT ON runtime_run_events
+            WHEN NEW.event_type='{kind}' BEGIN SELECT RAISE({reject}); END;"
+            ))
+            .unwrap();
+        assert!(register("bad").is_err());
+        for table in ["runtime_runs", "runtime_run_events", "chat_submissions"] {
+            assert_eq!(count(&connection, table), 0, "{kind} {table}");
+        }
+        connection
+            .execute_batch("DROP TRIGGER refuse_event;")
+            .unwrap();
+    }
+    let Admission::New(snapshot) = register("ok").unwrap() else {
+        panic!("应能重试")
+    };
+    let persisted = crate::harness_policy::for_run(&connection, "ok")
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted, snapshot.stamp);
+    assert_eq!(count(&connection, "runtime_run_events"), 4);
+    connection
+        .execute_batch(
+            "INSERT INTO harness_policies(workspace_id,revision,digest,body,created_at)
+         VALUES('ws',1,'damaged','{}',20);",
+        )
+        .unwrap();
+    assert!(
+        crate::harness_policy::capture_on(&connection, "ws")
+            .stamp
+            .fallback
+    );
+    let Admission::Replay(receipt) = register("ignored").unwrap() else {
+        panic!("不应新建运行")
+    };
+    assert_eq!(receipt.run_id, "ok");
+    assert_eq!(count(&connection, "runtime_runs"), 1);
+    assert_eq!(count(&connection, "runtime_run_events"), 4);
+    assert_eq!(
+        crate::harness_policy::for_run(&connection, "ok")
+            .unwrap()
+            .unwrap(),
+        persisted
+    );
+}
