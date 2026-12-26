@@ -41,6 +41,7 @@ mod computer_use_turn_scope;
 mod chat_insights;
 mod harness_trace;
 mod harness_policy;
+mod harness_experience;
 mod memory_facts;
 mod session_db;
 mod session_snapshots;
@@ -2082,6 +2083,7 @@ fn app() -> Router {
         .route("/api/harness/metrics", get(api_harness_metrics))
         .route("/api/harness/policy", get(harness_policy::get).post(harness_policy::publish))
         .route("/api/harness/policy/preview", post(harness_policy::preview))
+        .route("/api/harness/experiences", get(harness_experience::get).post(harness_experience::post))
         .route("/api/sessions/{session_id}/memory/facts", get(memory_facts::get).post(memory_facts::post))
         .route(
             "/api/pet/pending-attachments",
@@ -43858,6 +43860,7 @@ fn initialize_session_schema(connection: &Connection) -> rusqlite::Result<()> {
             "SELECT record_seq,record_subject FROM fact_log_records LIMIT 0",
             "SELECT provider_tool_call_id,source_request_key,input_fields,output_bytes FROM tool_calls LIMIT 0",
             "SELECT workspace_id,revision,body,digest,restored_from,created_at FROM harness_policies LIMIT 0",
+            "SELECT workspace_id,lesson_key,version,selector,body,digest,created_at FROM harness_experiences LIMIT 0",
             "SELECT workspace_id,session_id,entity_key,version,source,digest,quote_start,quote_bytes,scope,submission_id,source_at,received_at,effective_at,expires_at,revoked,room_id,run_id,message_id FROM memory_facts LIMIT 0",
             "SELECT id,workspace_id,spec_json,state,run_id FROM execution_index LIMIT 0",
             "SELECT room_id,session_id,todos_json,source,revision FROM chat_room_todos LIMIT 0",
@@ -44003,6 +44006,7 @@ fn apply_session_schema_steps(connection: &Connection) -> rusqlite::Result<()> {
     harness_trace::migrate(connection)?;
     harness_policy::migrate(connection)?;
     memory_facts::migrate(connection)?;
+    harness_experience::migrate(connection)?;
     Ok(())
 }
 
@@ -44274,7 +44278,7 @@ fn apply_session_migration_v20(connection: &Connection) -> rusqlite::Result<()> 
 /// 断言"阶梯已完整应用"的测试请引用本常量，不要硬编码数字。
 /// **注意**：各步的推进守卫必须写"本步自己的版本号"（`current < 21` / `current < 22` …），
 /// 不得写成 `current < SESSION_SCHEMA_VERSION`——后者会让已迁移的库被前面的步骤**回写**成旧版本号。
-pub(crate) const SESSION_SCHEMA_VERSION: i64 = 39;
+pub(crate) const SESSION_SCHEMA_VERSION: i64 = 40;
 
 /// 事实日志表（第二轮裁决第 2 项）：由迁移阶梯统一创建，**禁止**在请求里自行 CREATE/ALTER。
 ///

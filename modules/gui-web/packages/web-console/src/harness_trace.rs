@@ -1,6 +1,6 @@
 //! 轨迹从宿主登记、派发收尾和动作验收联合读取。只读投影，不授予重试资格。
 use rusqlite::{params, Connection};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub(super) fn migrate(db: &Connection) -> rusqlite::Result<()> {
@@ -23,7 +23,7 @@ pub(super) fn migrate(db: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Verdict {
     Verified,
@@ -145,60 +145,96 @@ fn computer_steps(
     Ok((*success, *criteria, steps))
 }
 
-pub(super) fn calls(db: &Connection, run: &str) -> rusqlite::Result<Vec<Value>> {
-    let mut tools = db.prepare_cached(
-        "SELECT tool_call_id,tool_name,status,created_at_unix_ms,updated_at_unix_ms,input_fields,output_bytes
-         FROM tool_calls WHERE run_id=?1 ORDER BY created_at_unix_ms,tool_call_id",
-    )?;
-    let rows = tools.query_map([run], |row| {
-        use Verdict::*;
-        let id: String = row.get(0)?;
-        let name: String = row.get(1)?;
-        let status: String = row.get(2)?;
-        let start: i64 = row.get(3)?;
-        let end: i64 = row.get(4)?;
-        let cu = matches!(
-            name.replace('-', "_").as_str(),
-            "computer_use_perform" | "computer_use.perform"
-        );
-        let (succeeded, criteria_count, steps) = if cu {
-            computer_steps(db, run, &id)?
+#[derive(Serialize)]
+pub(super) struct Call {
+    call_id: String,
+    pub tool_name: String,
+    pub status: String,
+    pub started_at: i64,
+    pub updated_at: i64,
+    verification: Verification,
+}
+
+impl Call {
+    pub(super) fn settled_verdict(&self) -> Option<Verdict> {
+        let v = &self.verification;
+        (matches!(self.status.as_str(), "completed" | "failed")
+            && v.elapsed_ms.is_some()
+            && v.criteria_count.unwrap_or(0) > 0
+            && !v.steps.is_empty()
+            && v.steps.iter().all(|s| s.delivery_settled))
+        .then_some(v.verdict)
+    }
+}
+
+const CALL_SQL: &str = "SELECT tool_call_id,tool_name,status,created_at_unix_ms,updated_at_unix_ms,input_fields,output_bytes
+         FROM tool_calls WHERE run_id=?1";
+
+fn read_call(db: &Connection, run: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<Call> {
+    use Verdict::*;
+    let id: String = row.get(0)?;
+    let name: String = row.get(1)?;
+    let status: String = row.get(2)?;
+    let start: i64 = row.get(3)?;
+    let end: i64 = row.get(4)?;
+    let cu = matches!(
+        name.replace('-', "_").as_str(),
+        "computer_use_perform" | "computer_use.perform"
+    );
+    let (succeeded, criteria_count, steps) = if cu {
+        computer_steps(db, run, &id)?
+    } else {
+        (false, None, vec![])
+    };
+    let last = steps.last().map(|s| s.verdict);
+    let verdict = match (status.as_str(), last) {
+        ("unknown" | "timed_out_outcome_unknown" | "cancelled_outcome_unknown", _) => {
+            DeliveryUnknown
+        }
+        (_, Some(v @ (StaleObservation | WrongTarget))) => v,
+        _ if steps.iter().any(|s| !s.delivery_settled) => DeliveryUnknown,
+        ("completed", Some(Verified)) if succeeded && criteria_count.unwrap_or(0) > 0 => Verified,
+        (_, Some(GoalFailed)) => GoalFailed,
+        ("failed", _) | (_, Some(ExecutionFailed)) => ExecutionFailed,
+        _ => Unverified,
+    };
+    let pending = matches!(status.as_str(), "awaiting_approval" | "dispatched");
+    let verification = Verification {
+        expected: if cu {
+            "computer_use_goal"
         } else {
-            (false, None, vec![])
-        };
-        let last = steps.last().map(|s| s.verdict);
-        let verdict = match (status.as_str(), last) {
-            ("unknown" | "timed_out_outcome_unknown" | "cancelled_outcome_unknown", _) => {
-                DeliveryUnknown
-            }
-            (_, Some(v @ (StaleObservation | WrongTarget))) => v,
-            _ if steps.iter().any(|s| !s.delivery_settled) => DeliveryUnknown,
-            ("completed", Some(Verified)) if succeeded && criteria_count.unwrap_or(0) > 0 => {
-                Verified
-            }
-            (_, Some(GoalFailed)) => GoalFailed,
-            ("failed", _) | (_, Some(ExecutionFailed)) => ExecutionFailed,
-            _ => Unverified,
-        };
-        let pending = matches!(status.as_str(), "awaiting_approval" | "dispatched");
-        let verification = Verification {
-            expected: if cu {
-                "computer_use_goal"
-            } else {
-                "independent_check"
-            },
-            verdict,
-            criteria_count,
-            input_fields: row.get(5)?,
-            output_bytes: row.get(6)?,
-            elapsed_ms: elapsed(start, (!pending).then_some(end)),
-            steps,
-        };
-        Ok(json!({
-            "call_id": id, "tool_name": name, "status": status,
-            "started_at": start, "updated_at": end, "verification": verification
-        }))
-    })?;
+            "independent_check"
+        },
+        verdict,
+        criteria_count,
+        input_fields: row.get(5)?,
+        output_bytes: row.get(6)?,
+        elapsed_ms: elapsed(start, (!pending).then_some(end)),
+        steps,
+    };
+
+    Ok(Call {
+        call_id: id,
+        tool_name: name,
+        status,
+        started_at: start,
+        updated_at: end,
+        verification,
+    })
+}
+
+pub(super) fn find(db: &Connection, run: &str, id: &str) -> rusqlite::Result<Option<Call>> {
+    use rusqlite::OptionalExtension;
+    db.prepare_cached(&format!("{CALL_SQL} AND tool_call_id=?2"))?
+        .query_row(params![run, id], |row| read_call(db, run, row))
+        .optional()
+}
+
+pub(super) fn calls(db: &Connection, run: &str) -> rusqlite::Result<Vec<Value>> {
+    let mut tools = db.prepare_cached(&format!(
+        "{CALL_SQL} ORDER BY created_at_unix_ms,tool_call_id"
+    ))?;
+    let rows = tools.query_map([run], |row| read_call(db, run, row).map(|item| json!(item)))?;
     rows.collect()
 }
 
