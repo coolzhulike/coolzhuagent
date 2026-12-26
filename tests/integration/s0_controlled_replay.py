@@ -15,6 +15,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import zlib
@@ -435,20 +437,76 @@ def run_empty(case_id):
     return facts
 
 
-def run_cross_turn(case_id):
+def verify_submission(initial, first_events):
+    """跨传输重放只能返回原收据。校验失败不能产生新运行或再次调用模型。"""
+    run = next(data for kind, data in first_events if kind == "started")
+    identity = {key: run[key] for key in ("turn_id", "run_id")}
+    expected = {**identity, "status": "completed"}
+    before = len(REQUESTS)
+    room_path = f"/api/chat/rooms/{initial['chat_room_id']}"
+    messages = request(room_path + "/messages")["messages"]
+    runs = [item["run_id"] for item in request(room_path + "/trace")["runs"]]
+    if identity["run_id"] not in runs:
+        raise RuntimeError("收据引用的原始运行缺失")
+    query = {key: initial[key] for key in ("expected_workspace_id", "session_id", "chat_room_id")}
+    query["target_agent_ids"] = json.dumps(initial["target_agent_ids"])
+    receipt_path = f"/api/chat/submissions/{initial['client_message_id']}?"
+    receipt = request(receipt_path + urllib.parse.urlencode(query))
+    duplicate = request("/api/chat/send", "POST", initial)
+    replay, _ = send_stream(initial)
+    if receipt != expected:
+        raise RuntimeError("提交查询与原始运行的身份或终态不符")
+    # SendMessageResponse 展开运行字段，保持既有 HTTP 响应格式。
+    if ({key: duplicate.get(key) for key in expected} != expected or duplicate["messages"]
+            or duplicate["tasks"] or duplicate["accepted_agent_ids"] or duplicate.get("request_bindings")):
+        raise RuntimeError("非流式重放应只返回原提交的运行收据")
+    if replay != [("done", {**expected, "replayed": True})]:
+        raise RuntimeError("流式重放应只返回原提交的 done 事件")
+    for status, path, payload in [
+        (409, "/api/chat/send", {**initial, "text": "changed"}),
+        (409, "/api/chat/send", {**initial, "expected_workspace_id": "wrong"}),
+        (404, receipt_path + urllib.parse.urlencode({**query, "chat_room_id": "wrong"}), None),
+    ]:
+        try:
+            request(path, "GET" if payload is None else "POST", payload)
+        except urllib.error.HTTPError as error:
+            if error.code != status:
+                raise
+            error.close()
+        else:
+            raise RuntimeError(f"应拒绝越界或冲突请求，预期 HTTP {status}")
+    if (len(REQUESTS) != before or request(room_path + "/messages")["messages"] != messages
+            or [item["run_id"] for item in request(room_path + "/trace")["runs"]] != runs):
+        raise RuntimeError("重试产生了额外模型调用、消息或运行")
+    return {"same_receipt": True, "replayed_model_calls": len(REQUESTS) - before}
+
+
+def run_cross_turn(case_id, restart_web):
     item = RECORDINGS[case_id]
     CURRENT.update({"case": case_id, "step": 0})
     target = session(item)
     room_id = room(case_id)
     initial = {"session_id": target, "target_agent_ids": [target],
                "chat_room_id": room_id, "text": item["prompt"]}
+    context = request("/api/chat/context")
+    if (pathlib.Path(context["workspace"]).resolve() != RUN.resolve()
+            or target not in {entry["id"] for entry in context["sessions"]}
+            or room_id not in {entry["id"] for entry in context["rooms"]}
+            or any(set(entry) - {"id", "name", "model"} for entry in context["sessions"])
+            or any(set(entry) - {"id", "name"} for entry in context["rooms"])):
+        raise RuntimeError("轻量聊天上下文缺少目标或包含额外字段")
+    initial.update(expected_workspace_id=context["workspace_id"], client_message_id="s0-first")
     first_events, first_raw = send_stream(initial)
     first_run = accepted_run(room_id, first_events)
-    second_events, second_raw = send_stream({**initial, "text": item["next_prompt"]})
+    submission = verify_submission(initial, first_events)
+    second_events, second_raw = send_stream({
+        **initial, "text": item["next_prompt"], "client_message_id": "s0-second",
+    })
     second_run = accepted_run(room_id, second_events)
     messages = request(f"/api/chat/rooms/{room_id}/messages")["messages"]
     facts = {"case": case_id, "fingerprint": item["fingerprint"],
              "room_id": room_id, "run_ids": [first_run["run_id"], second_run["run_id"]],
+             "submission": submission,
              "response_status": [first_run["status"], second_run["status"]],
              "model_request_count": len(REQUESTS),
              "final_seen": item["final"] in first_raw and item["next_final"] in second_raw,
@@ -468,6 +526,9 @@ def run_cross_turn(case_id):
             or facts["tool_call_status"][0]["status"] != "completed"
             or not facts["raw_tool_result_stored"] or facts["raw_tool_result_in_next_request"]):
         raise RuntimeError("跨轮原始工具审计投影不符合实际请求/存储契约")
+    # 保留原跨轮断言，再使进程内的短时指纹、取消表和缓存一起失效。
+    restart_web()
+    facts["submission_after_restart"] = verify_submission(initial, first_events)
     return facts
 
 
@@ -531,13 +592,34 @@ def extract_facts(case_id, room_id, result, raw):
             "call_id_seen_in_provider": len(provider) == 2 and item["call_id"] in json.dumps(provider[1]["payload"], ensure_ascii=False)}
 
 
-def run_case(case_id):
+def measure_room_switches():
+    """仅在显式选择时测量真实 HTTP 切房，不将宿主调度和磁盘延迟当成 CI 门槛。"""
+    room_ids = [room("switch-a"), room("switch-b")]
+    count_before = len(REQUESTS)
+    samples = []
+    for index in range(110):
+        target = room_ids[index % 2]
+        start = time.perf_counter_ns()
+        response = request(f"/api/chat/rooms/{target}/activate", "POST", {})
+        elapsed = time.perf_counter_ns() - start
+        if response["room"]["id"] != target or not response["room"]["active"]:
+            raise RuntimeError("切房响应指向了其他房间")
+        if index >= 10:
+            samples.append(elapsed)
+    if request("/api/chat/rooms")["active_room_id"] != target or len(REQUESTS) != count_before:
+        raise RuntimeError("切换结果与房间列表不一致或触发了模型请求")
+    samples.sort()
+    return {"samples": len(samples), "warmup": 10, "p50_us": samples[49] // 1000,
+            "p95_us": samples[94] // 1000, "extra_model_calls": len(REQUESTS) - count_before}
+
+
+def run_case(case_id, restart_web):
     if case_id == "BASE-IMAGE-ROUTING":
         return run_image(case_id)
     if case_id == "BASE-EMPTY-SUMMARY":
         return run_empty(case_id)
     if case_id == "BASE-CROSS-TURN-FILTER":
-        return run_cross_turn(case_id)
+        return run_cross_turn(case_id, restart_web)
     item = RECORDINGS[case_id]
     CURRENT.update({"case": case_id, "step": 0})
     start = len(REQUESTS)
@@ -683,10 +765,19 @@ def run_one(args, source_web, output_root):
     env["no_proxy"] = "127.0.0.1,localhost"
 
     model = log = web = None
-    try:
-        model = http.server.ThreadingHTTPServer(("127.0.0.1", MODEL_PORT), ModelHandler)
-        threading.Thread(target=model.serve_forever, daemon=True).start()
-        log = (RUN / "web.log").open("wb")
+
+    def stop_web():
+        if web is not None and web.poll() is None:
+            web.terminate()
+            try:
+                web.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                web.kill()
+                web.wait(timeout=5)
+
+    def start_web():
+        nonlocal web
+        stop_web()
         web = subprocess.Popen([str(binary)], cwd=RUN, env=env, stdout=log,
                                stderr=subprocess.STDOUT,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -704,6 +795,12 @@ def run_one(args, source_web, output_root):
             raise RuntimeError("Web 工作区不是本次临时目录")
         if not (RUN / "logs" / "coolzhu-web-console.jsonl").is_file():
             raise RuntimeError("诊断日志未落到本次临时目录")
+
+    try:
+        model = http.server.ThreadingHTTPServer(("127.0.0.1", MODEL_PORT), ModelHandler)
+        threading.Thread(target=model.serve_forever, daemon=True).start()
+        log = (RUN / "web.log").open("wb")
+        start_web()
         if args.negative:
             facts = run_negative(args.case, args.negative)
             write_evidence("negative-result.json", facts)
@@ -712,7 +809,9 @@ def run_one(args, source_web, output_root):
                               "persisted_call_count": facts["persisted_call_count"]},
                              ensure_ascii=False), flush=True)
             return
-        facts = run_case(args.case)
+        facts = run_case(args.case, start_web)
+        if args.measure_room_switches:
+            facts["room_switches"] = measure_room_switches()
         result = {"kind": "new_s0_controlled_recording", "web_sha256": digest(binary),
                   "workspace": str(RUN), "web_port": WEB_PORT, "model_port": MODEL_PORT,
                   "case": facts, "gate_negatives": negatives,
@@ -732,14 +831,7 @@ def run_one(args, source_web, output_root):
                                                         "rejections": REJECTIONS})
         finally:
             try:
-                if web is not None:
-                    if web.poll() is None:
-                        web.terminate()
-                    try:
-                        web.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        web.kill()
-                        web.wait(timeout=5)
+                stop_web()
             finally:
                 try:
                     if log is not None:
@@ -759,7 +851,11 @@ def main():
     parser.add_argument("--all", action="store_true", help="运行六类录制及三种白名单拒绝")
     parser.add_argument("--case", choices=CASE_IDS)
     parser.add_argument("--negative", choices=NEGATIVE_IDS)
+    parser.add_argument("--measure-room-switches", action="store_true",
+                        help="在单次 BASE-STREAM-TOOL-PAIR 成功后测量 100 次切房")
     args = parser.parse_args()
+    if args.measure_room_switches and (args.case != "BASE-STREAM-TOOL-PAIR" or args.negative or args.all):
+        parser.error("切房基线仅支持 --case BASE-STREAM-TOOL-PAIR 正例")
     if args.all and (args.case or args.negative):
         parser.error("--all 不能与 --case/--negative 混用")
     if args.negative and not args.case:
