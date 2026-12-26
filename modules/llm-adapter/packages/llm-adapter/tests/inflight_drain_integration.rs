@@ -463,3 +463,95 @@ async fn read_http_request(socket: &mut tokio::net::TcpStream) {
         body_read += read;
     }
 }
+
+/// 终帧已送达，但 HTTP 声明还有数据，服务器故意不关闭。只等待协议终帧。
+#[tokio::test]
+async fn openai_done_drains_buffered_events_without_waiting_for_http_eof() {
+    let body = format!("{}{}", OPENAI_SSE_PREFIX.replace('\n', "\r\n"), OPENAI_SSE_SUFFIX);
+    let (base, server) = spawn_slow_sse_server(&body, ": keepalive\n\n", Duration::from_secs(30)).await;
+    let client = openai_client(&base);
+    let mut stream = client.stream_message(&sample_request(true)).await.unwrap();
+    let (mut stops, mut deltas) = (0, 0);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(event) = stream.next_event().await.unwrap() {
+            match event {
+                api::StreamEvent::MessageStop(_) => stops += 1,
+                api::StreamEvent::ContentBlockDelta(_) => deltas += 1,
+                _ => {}
+            }
+        }
+        assert!(stream.next_event().await.unwrap().is_none());
+    }).await.expect("已收到 DONE，不应等待连接关闭");
+    server.abort();
+    assert_eq!((stops, deltas), (1, 2));
+    assert_eq!(local_endpoint_drain(&client.endpoint_identity(), Duration::from_secs(1)).await.verdict, DrainVerdict::ClientSettled);
+}
+
+#[tokio::test]
+async fn claw_message_stop_returns_without_waiting_for_http_eof() {
+    let body = format!("{}{}", CLAW_SSE_PREFIX.replace('\n', "\r\n"), CLAW_SSE_SUFFIX);
+    let (base, server) = spawn_slow_sse_server(&body, ": keepalive\n\n", Duration::from_secs(30)).await;
+    let client = api::ApiClient::from_auth(AuthSource::None).with_base_url(base);
+    let mut request = sample_request(true);
+    request.model = "claude-sonnet-4-6".into();
+    let mut stream = client.stream_message(&request).await.unwrap();
+    let mut stops = 0;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(event) = stream.next_event().await.unwrap() {
+            if matches!(event, api::StreamEvent::MessageStop(_)) { stops += 1; }
+        }
+        assert!(stream.next_event().await.unwrap().is_none());
+    }).await.expect("已收到 message_stop，不应等待连接关闭");
+    server.abort();
+    assert_eq!(stops, 1);
+    assert_eq!(local_endpoint_drain(&client.endpoint_identity(), Duration::from_secs(1)).await.verdict, DrainVerdict::ClientSettled);
+}
+
+#[tokio::test]
+async fn finish_reason_keeps_late_usage_until_the_done_marker() {
+    let prefix = format!("{}{}", OPENAI_SSE_PREFIX, OPENAI_SSE_SUFFIX.split("data: [DONE]").next().unwrap());
+    let suffix = concat!(
+        "data: {\"id\":\"chunk-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":19,\"completion_tokens\":7}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let (base, server) = spawn_slow_sse_server(&prefix, suffix, Duration::from_millis(120)).await;
+    let mut stream = openai_client(&base).stream_message(&sample_request(true)).await.unwrap();
+    while stream.next_event().await.unwrap().is_some() {}
+    let usage = stream.usage_evidence();
+    assert_eq!(usage.input_tokens, Some(19));
+    assert_eq!(usage.output_tokens, Some(7));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn eof_without_a_protocol_end_fails_closed_for_both_providers() {
+    for (prefix, anthropic) in [(OPENAI_SSE_PREFIX, false), (CLAW_SSE_PREFIX, true)] {
+        let (base, server) = spawn_slow_sse_server(prefix, "", Duration::ZERO).await;
+        let mut request = sample_request(true);
+        let identity;
+        macro_rules! expect_interruption {
+            ($client:expr) => {{
+                let client = $client;
+                identity = client.endpoint_identity();
+                let mut stream = client.stream_message(&request).await.unwrap();
+                loop {
+                    match stream.next_event().await {
+                        Ok(Some(api::StreamEvent::MessageStop(_))) | Ok(None) => panic!("不得合成正常终帧"),
+                        Ok(Some(_)) => continue,
+                        Err(api::ApiError::InvalidSseFrame(_)) => break,
+                        Err(error) => panic!("意外错误 {error}"),
+                    }
+                }
+            }};
+        }
+        if anthropic {
+            request.model = "claude-sonnet-4-6".into();
+            expect_interruption!(api::ApiClient::from_auth(AuthSource::None).with_base_url(base));
+        } else {
+            expect_interruption!(openai_client(&base));
+        }
+        let report = local_endpoint_drain(&identity, Duration::from_millis(100)).await;
+        assert_eq!(report.verdict, DrainVerdict::ClientSettledWithRemoteResultUnknown);
+        server.await.unwrap();
+    }
+}

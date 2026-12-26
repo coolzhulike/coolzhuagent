@@ -33,11 +33,16 @@ impl SseParser {
         self.buffer.extend_from_slice(chunk);
         let mut events = Vec::new();
 
-        while let Some(frame) = self.next_frame() {
+        while let Some(frame) = next_sse_frame(&mut self.buffer) {
             self.usage_evidence.merge(crate::UsageEvidence::anthropic_frame(&frame));
             if let Some(event) = parse_frame_with_compat(&frame, self.allow_missing_top_level_message_id)?
             {
+                let stopped = matches!(event, StreamEvent::MessageStop(_));
                 events.push(event);
+                if stopped {
+                    self.buffer.clear();
+                    break;
+                }
             }
         }
 
@@ -61,28 +66,25 @@ impl SseParser {
     }
 
     pub fn usage_evidence(&self) -> crate::UsageEvidence { self.usage_evidence }
+}
 
-    fn next_frame(&mut self) -> Option<String> {
-        let separator = self
-            .buffer
-            .windows(2)
-            .position(|window| window == b"\n\n")
-            .map(|position| (position, 2))
-            .or_else(|| {
-                self.buffer
-                    .windows(4)
-                    .position(|window| window == b"\r\n\r\n")
-                    .map(|position| (position, 4))
-            })?;
-
-        let (position, separator_len) = separator;
-        let frame = self
-            .buffer
-            .drain(..position + separator_len)
-            .collect::<Vec<_>>();
-        let frame_len = frame.len().saturating_sub(separator_len);
-        Some(String::from_utf8_lossy(&frame[..frame_len]).into_owned())
-    }
+/// 按字节顺序取第一个空行。不同网关可能在同一个网络分片内混用 LF 和 CRLF。
+/// 只在完整帧到齐后解码，避免分片截断 UTF-8 字符。
+pub(crate) fn next_sse_frame(buffer: &mut Vec<u8>) -> Option<String> {
+    let (position, end) = buffer.iter().enumerate().find_map(|(i, byte)| {
+        if *byte != b'\n' {
+            return None;
+        }
+        match &buffer[i + 1..] {
+            [b'\n', ..] => Some((i, i + 2)),
+            [b'\r', b'\n', ..] => Some((i, i + 3)),
+            _ => None,
+        }
+    })?;
+    let raw = &buffer[..position];
+    let frame = String::from_utf8_lossy(raw.strip_suffix(b"\r").unwrap_or(raw)).into_owned();
+    buffer.drain(..end);
+    Some(frame)
 }
 
 /// 严格模式的帧解析（等价于 `parse_frame_with_compat(frame, false)`）。
@@ -200,6 +202,26 @@ mod tests {
                 }
             )]
         );
+    }
+
+    #[test]
+    fn mixed_frame_boundaries_keep_the_first_marker_at_every_byte_split() {
+        for boundary in ["\r\n\r\n", "\n\n", "\n\r\n", "\r\n\n"] {
+            let input = format!("data: 中文{boundary}data: [DONE]\n\n");
+            for split in 0..=input.len() {
+                let (prefix, suffix) = input.as_bytes().split_at(split);
+                let mut buffer = Vec::new();
+                let mut frames = Vec::new();
+                for bytes in [prefix, suffix] {
+                    buffer.extend_from_slice(bytes);
+                    while let Some(frame) = super::next_sse_frame(&mut buffer) {
+                        frames.push(frame);
+                    }
+                }
+                assert_eq!(frames, ["data: 中文", "data: [DONE]"]);
+                assert!(buffer.is_empty());
+            }
+        }
     }
 
     #[test]
