@@ -35,10 +35,30 @@ impl Drop for CallerGuard {
 pub(super) async fn execute(
     invoke: ToolInvoke,
     workspace_root: PathBuf,
-    timeout_ms: u64,
     chat_room_id: Option<String>,
+    executor: Option<Arc<dyn ToolInvocationExecutor>>,
 ) -> ToolOutcome {
-    execute_with_executor(invoke, workspace_root, timeout_ms, chat_room_id, None).await
+    let (timeout, executor) = prepare(&invoke, &workspace_root, chat_room_id.as_deref(), executor);
+    execute_with_executor(invoke, workspace_root, timeout, chat_room_id, executor).await
+}
+
+/// 普通、审批重放和 ACP 工具调用都把同一份工程配置交给计时和执行阶段。
+pub(super) fn prepare(
+    invoke: &ToolInvoke,
+    root: &Path,
+    room: Option<&str>,
+    executor: Option<Arc<dyn ToolInvocationExecutor>>,
+) -> (u64, Option<Arc<dyn ToolInvocationExecutor>>) {
+    let search = is_web_search_tool(&invoke.tool_name)
+        .then(|| tools::WorkspaceWebSearch::capture(root));
+    let timeout = tool_timeout_for_snapshot(&invoke.tool_name, &invoke.input, search.as_ref());
+    if search.is_some() && executor.is_none() {
+        let mut registry = RegistryExecutor::for_room(room.map(str::to_owned));
+        registry.web_search = search;
+        (timeout, Some(Arc::new(registry)))
+    } else {
+        (timeout, executor)
+    }
 }
 
 pub(super) async fn execute_with_executor(
@@ -134,4 +154,39 @@ pub(super) async fn execute_with_executor(
 fn received(invoke: &ToolInvoke, result: Result<ToolOutcome, tokio::sync::oneshot::error::RecvError>) -> ToolOutcome {
     result.unwrap_or_else(|error| runtime_tool_failed_outcome(invoke,
         format!("工具监督回执丢失，执行结果未知：{error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_uses_the_requested_workspace_and_preserves_explicit_timeout() {
+        let _guard = crate::tests::config_test_guard();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("coolzhu.toml"),
+            "[web_search]\ntotal_budget_ms=55000\nbase_url='://invalid-local-test'\nfallback_urls=[]\n",
+        ).unwrap();
+        let mut invoke = ToolInvoke {
+            call_id: "search-timeout-test".into(),
+            tool_name: "WebSearch".into(),
+            input: json!({"query":"local"}),
+            caller: ToolCaller::WebUi,
+            workspace_id: workspace_identity(project.path()),
+            session_id: None,
+            user_authorized: false,
+            user_confirmed_twice: false,
+        };
+        let (timeout, executor) = prepare(&invoke, project.path(), None, None);
+        assert!(timeout >= 55_000 + WEB_SEARCH_TIMEOUT_SLACK_MS);
+        assert!(executor.unwrap().handles("WebSearch"));
+        invoke.input["timeout_ms"] = json!(1234);
+        let (timeout, executor) = prepare(&invoke, project.path(), None, None);
+        assert_eq!(timeout, 1234);
+        assert!(executor.is_some());
+        invoke.tool_name = "read_file".into();
+        let (_, executor) = prepare(&invoke, project.path(), None, None);
+        assert!(executor.is_none());
+    }
 }

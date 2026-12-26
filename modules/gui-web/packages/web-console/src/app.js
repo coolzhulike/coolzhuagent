@@ -81,7 +81,6 @@ let taskScheduleRegistry = { tasks: [], due_count: 0, dev_open_permissions: fals
 let taskScheduleGoalRegistry = { goals: [] };
 let goalEventSources = new Map();
 const seenGoalEventIds = new Set();
-const autoStartedGoalLoopIds = new Set();
 let goalEventRefreshTimer = null;
 let goalRefreshPollTimer = null;
 let visionRealtimeEventSource = null;
@@ -95,6 +94,11 @@ let visionRealtimeSelectedElementKey = "";
 let goalRoleRegistry = { roles: [], commander_session_id: null, generated_at: null };
 let activeSessionId = null;
 let activeChatRoomId = null;
+let chatRoomSwitchSerial = 0;
+function setActiveChatRoom(room) {
+  if (activeChatRoomId !== room) chatRoomSwitchSerial++;
+  activeChatRoomId = room;
+}
 let chatHistorySync = null;
 let chatHistoryLoadVersion = 0;
 const terminalWindowState = {
@@ -124,6 +128,9 @@ let showUiServiceStatus = {
 let activeOverviewVisionAgent = null;
 let visionUnderstandingAgents = [];
 let activeWorkspaceKey = "default";
+// 服务端的工程身份与草稿用的显示路径分开保存。
+let activeWorkspaceId = null;
+const chatRequestSerials = new Map();
 const CHAT_LAYOUT_STORAGE_PREFIX = "coolzhu.chat.layout.v1.";
 const CHAT_LAYOUT_COMPACT_MEDIA = "(max-width: 980px)";
 const CHAT_LAYOUT_NARROW_MEDIA = "(max-width: 980px)";
@@ -234,6 +241,7 @@ function projectRequestScopeCurrent(scope) {
 function projectInvalidateWorkspaceRequests(workspace) {
   chatHistoryLoadVersion++;
   chatHistorySync?.stop();
+  activeWorkspaceId = null;
   projectWorkspaceScope = String(workspace || "");
   projectWorkspaceGeneration += 1;
   projectTreeRequestSerial += 1;
@@ -445,7 +453,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     saveComposerDraft();
     closeTopChatPermissions();
-    activeChatRoomId = option.dataset.roomId;
+    setActiveChatRoom(option.dataset.roomId);
     await openSelectedChatRoom();
   });
 
@@ -4677,58 +4685,22 @@ async function refreshGoalRoleRisks() {
 }
 
 async function refreshGoals() {
+  const scope = chatViewScope("goals");
   try {
     const data = await requestJson("/api/goals?limit=30");
+    if (!scope.current()) return;
     taskGoals = Array.isArray(data.goals) ? data.goals : [];
     taskRenderGoals(taskGoals);
     syncTaskCardFromGoals(taskGoals, mergedRuntimeTaskItems());
     syncGoalRefreshPolling(taskGoals);
     refreshOpenGoalTaskChain();
   } catch (error) {
+    if (!scope.current()) return;
     taskRenderGoals(taskGoals, error);
     syncTaskCardFromGoals(taskGoals, mergedRuntimeTaskItems());
     syncGoalRefreshPolling(taskGoals);
     refreshOpenGoalTaskChain();
   }
-}
-
-async function autoStartReadyGoalLoops() {
-  const ready = (Array.isArray(taskGoals) ? taskGoals : []).filter(goalReadyForAutoLoop);
-  for (const goal of ready) {
-    autoStartedGoalLoopIds.add(goal.id);
-    try {
-      await requestJson(`/api/goals/${encodeURIComponent(goal.id)}/loop/start`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ max_steps: 20 }),
-      });
-      refreshOpenGoalTaskChain(goal.id);
-    } catch (error) {
-      autoStartedGoalLoopIds.delete(goal.id);
-      console.warn("Auto-start goal loop failed:", error);
-    }
-  }
-  if (ready.length) {
-    await refreshGoals();
-  }
-}
-
-function goalReadyForAutoLoop(goal) {
-  if (!goal?.id || autoStartedGoalLoopIds.has(goal.id)) {
-    return false;
-  }
-  if (["completed", "cancelled", "paused"].includes(String(goal.status || "").toLowerCase())) {
-    return false;
-  }
-  if (!Array.isArray(goal.phases) || goal.phases.length === 0) {
-    return false;
-  }
-  if (goal.phases.every((phase) => phase.status === "completed")) {
-    return false;
-  }
-  return (goal.recent_events || []).some((event) => (
-    event.event_type === "goal-role-consultation" && event.payload?.roles_ready === true
-  ));
 }
 
 async function refreshTaskSchedules() {
@@ -8381,6 +8353,7 @@ async function refreshState() {
     activeOverviewVisionAgent = visionUnderstandingAgents.find(agent => agent.id === vision.active_session_id) || null;
     renderVisionAgentSelect(activeOverviewVisionAgent);
     setText("overview.chatRoomCount", String(state.overview?.chat_room_count ?? 0));
+    activeWorkspaceId = state.workspace_id || null;
     updateActiveWorkspaceKey(composerDraftWorkspaceKey(state.workspace));
     setText("project.path", state.workspace);
     setChatWorkspacePath(state.workspace);
@@ -8979,7 +8952,7 @@ function resetWorkspaceBoundUiState(workspace) {
   taskStatusFeedbackBaseline = null;
   handoffDrawerOpen = false;
   activeSessionId = null;
-  activeChatRoomId = null;
+  setActiveChatRoom(null);
   clearStaleApprovalForActiveScope();
   activeOverviewVisionAgent = null;
   visionUnderstandingAgents = [];
@@ -9560,7 +9533,7 @@ async function loadChatRooms() {
   const registry = await requestJson("/api/chat/rooms");
   chatRoomRegistry = registry;
   closeTopChatPermissions();
-  activeChatRoomId = registry.active_room_id ?? registry.rooms[0]?.id ?? null;
+  setActiveChatRoom(registry.active_room_id ?? registry.rooms[0]?.id ?? null);
   taskRenderFullAccessStatus(activeChatRoomId ? { room_id: activeChatRoomId, loading: true } : {});
   clearStaleApprovalForActiveScope();
   renderChatRoomList(registry.rooms, activeChatRoomId);
@@ -9619,6 +9592,7 @@ function memoryWindowBeadEndpoint(beadId) {
 }
 
 async function loadSessionBeads(sessionId = memoryWindowSessionId()) {
+  const scope = chatViewScope("beads");
   if (!sessionId) {
     memoryWindowMode = "enabled";
     memoryWindowRenderMode();
@@ -9626,6 +9600,7 @@ async function loadSessionBeads(sessionId = memoryWindowSessionId()) {
     return [];
   }
   const response = await requestJson(`/api/sessions/${encodeURIComponent(sessionId)}/beads`);
+  if (!scope.current()) return [];
   memoryWindowMode = memoryWindowNormalizeMode(response.session?.memory_mode);
   memoryWindowRenderMode();
   memoryWindowSetBeads(response.beads || [], response.summary);
@@ -10467,9 +10442,19 @@ function memoryWindowRenderContextPreview(response, fallback = "暂无上下文�
   const historyExcluded = Array.isArray(historySelection.excluded_ids) ? historySelection.excluded_ids : [];
   const runtime = response.runtime_snapshot || {};
   const compaction = response.compaction_item || null;
+  const rules = [];
+  const scopes = new Map([["project", "工程规则"], ["room", "栏目规则"], ["submission", "单次规则"]]);
+  for (const id of memorySelected) {
+    const ref = memorySelection.rule_sources?.[id];
+    if (!ref?.message_id || !scopes.has(ref.scope)) continue;
+    rules.push(`${scopes.get(ref.scope)} · ${ref.entity_key} v${ref.version} · 来源消息 ${ref.message_id}`);
+  }
   const systemSnippet = String(response.system_prompt || "").slice(0, 500);
   node.textContent = [
     `上下文快照：${response.context_snapshot_id || "-"}　记忆版本：${response.memory_revision || "-"}`,
+    window.CoolzhuWorkspacePanels?.policyLabel?.(runtime.harness_policy),
+    ...rules.slice(0, 5),
+    rules.length > 5 ? `另有 ${rules.length - 5} 条规则，详见已选记忆。` : "",
     `记忆选择：${memorySelection.strategy || "-"}　候选：${memoryCandidates.join("、") || "无"}　已选：${memorySelected.join("、") || "无"}`,
     `记忆词元：${memorySelection.used_tokens ?? 0}/${memorySelection.token_budget ?? 0}　已过期或无效：${(memorySelection.expired_or_invalid_ids || []).join("、") || "无"}　已取代：${(memorySelection.superseded_ids || []).join("、") || "无"}　因预算跳过：${(memorySelection.budget_skipped_ids || []).join("、") || "无"}`,
     `运行快照：${runtime.snapshot_id || "-"}　工作区：${runtime.workspace_id || "-"}　聊天室：${runtime.chat_room_id || "-"}　权限：${runtime.permission_profile || "-"}　记忆模式：${runtime.memory_mode || memoryWindowMode || "-"}`,
@@ -11592,7 +11577,27 @@ async function loadChatRoomMessages(roomId, { before = null, appendOlder = false
   }
 }
 
+// 同一类刷新只接受最后一个请求。切走再返回时，房间 ID 相同，版本仍会变化。
+function chatViewScope(channel, room = activeChatRoomId) {
+  const project = projectRequestScope();
+  const workspace = activeWorkspaceKey;
+  const workspaceId = activeWorkspaceId;
+  const session = activeSessionId;
+  const generation = chatRoomSwitchSerial;
+  const serial = (chatRequestSerials.get(channel) || 0) + 1;
+  if (room === activeChatRoomId) chatRequestSerials.set(channel, serial);
+  return {
+    workspaceId, session_id: session, chat_room_id: room,
+    current: () => projectRequestScopeCurrent(project)
+      && workspace === activeWorkspaceKey && workspaceId === activeWorkspaceId
+      && room === activeChatRoomId && session === activeSessionId
+      && generation === chatRoomSwitchSerial && serial === chatRequestSerials.get(channel),
+  };
+}
+
 async function refreshChatCollaboration(roomId = activeChatRoomId) {
+  const scope = chatViewScope("collaboration", roomId);
+  if (!scope.current()) return;
   if (!roomId) {
     chatRoster = { room_id: null, members: [] };
     chatHandoffs = [];
@@ -11610,11 +11615,13 @@ async function refreshChatCollaboration(roomId = activeChatRoomId) {
       requestJson(rosterUrl.pathname + rosterUrl.search),
       requestJson(`/api/chat/rooms/${encodeURIComponent(roomId)}/handoffs?limit=20`),
     ]);
+    if (!scope.current()) return;
     chatRoster = roster ?? { room_id: roomId, members: [] };
     chatHandoffs = handoffs?.handoffs ?? [];
     renderChatRoster(chatRoster.members ?? []);
     renderHandoffList(chatHandoffs);
   } catch (error) {
+    if (!scope.current()) return;
     chatRoster = { room_id: roomId, members: [] };
     chatHandoffs = [];
     renderChatRoster([]);
@@ -13047,7 +13054,7 @@ async function createChatRoom() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name: "" }),
     });
-    activeChatRoomId = result.room.id;
+    setActiveChatRoom(result.room.id);
     await loadChatRooms();
   } catch (error) {
     addMessage({ author: "聊天室", text: `新建聊天室失败：${error.message}`, kind: "thought", icon: "error-log" });
@@ -13083,7 +13090,7 @@ async function renameSelectedChatRoom() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name }),
     });
-    activeChatRoomId = result.room.id;
+    setActiveChatRoom(result.room.id);
     chatRoomRegistry.rooms = chatRoomRegistry.rooms.map((item) => (
       item.id === result.room.id ? { ...item, ...result.room } : item
     ));
@@ -13117,7 +13124,7 @@ async function deleteSelectedChatRoom() {
     setBusy(button, true, "删除中");
     const result = await requestJson(`/api/chat/rooms/${encodeURIComponent(room.id)}`, { method: "DELETE" });
     chatRoomRegistry = result.rooms ?? { rooms: [], active_room_id: null, max_rooms: 8 };
-    activeChatRoomId = chatRoomRegistry.active_room_id ?? chatRoomRegistry.rooms[0]?.id ?? null;
+    setActiveChatRoom(chatRoomRegistry.active_room_id ?? chatRoomRegistry.rooms[0]?.id ?? null);
     clearStaleApprovalForActiveScope();
     renderChatRoomList(chatRoomRegistry.rooms, activeChatRoomId);
     const active = selectedChatRoom();
@@ -15176,17 +15183,22 @@ async function sendMessage({ replaceActive = false } = {}) {
     input?.focus();
     return;
   }
-  const sendTargetIds = getSelectedAgentIds();
+  const sendTargetIds = [...getSelectedAgentIds()];
   const targetError = agentTargetSelectionError(sendTargetIds);
   if (targetError) {
     addMessage({ author: "发送对象", text: targetError, kind: "thought", icon: "warn-log" });
     if (!document.querySelector('.environment-popover[aria-label="选择发送对象"]')) focusChatAgentTargets();
     return;
   }
-  const sendSessionId = activeSessionId;
-  const sendChatRoomId = activeChatRoomId;
+  const scope = chatViewScope("send");
+  if (!scope.workspaceId) {
+    addMessage({ author: "消息分发", text: "工程信息尚未就绪，请刷新后再试。", kind: "thought", icon: "warn-log" });
+    return;
+  }
+  const references = Array.from(selectedMessageIds);
+  const nativePanel = chatToolWindowId === "browser" && chatRightRailTab === "tools"
+    && chatLayoutRailOpen("right") && activeBrowserHostName === "nativePanel";
 
-  const button = actionButtons.get("send-message");
   const abortController = new AbortController();
   activeChatAbortController = abortController;
   activeServerTurnId = null;
@@ -15201,28 +15213,31 @@ async function sendMessage({ replaceActive = false } = {}) {
   setSendButtonRunning(true);
   triggerComposerSignalWave();
   let payload = null;
+  let terminal;
   try {
     const pendingAttachments = await uploadComposerAttachments();
+    if (!scope.current() || abortController.signal.aborted) return;
     payload = {
-      session_id: sendSessionId,
-      chat_room_id: sendChatRoomId,
+      client_message_id: window.CoolzhuChatDelivery.newId(),
+      expected_workspace_id: scope.workspaceId,
+      session_id: scope.session_id,
+      chat_room_id: scope.chat_room_id,
       target_agent_ids: sendTargetIds,
-      // 冻结当前可见页面的后端选择，实际宿主身份及权限仍由服务端核验。
-      native_browser_panel: chatToolWindowId === "browser" && chatRightRailTab === "tools"
-        && chatLayoutRailOpen("right") && activeBrowserHostName === "nativePanel",
+      // 仅表示发送时可见的面板，实际宿主身份及权限仍由服务端核验。
+      native_browser_panel: nativePanel,
       text,
-      selected_message_ids: Array.from(selectedMessageIds),
+      selected_message_ids: references,
       attachments: [...attachmentsFromText(text), ...pendingAttachments],
     };
     resetComposerSelection(input);
-    activeChatTurnScope = {
-      session_id: payload.session_id,
-      chat_room_id: payload.chat_room_id,
-    };
-    const streamPromise = streamChat(payload, { signal: abortController.signal });
-    activeChatStreamPromise = streamPromise;
-    await streamPromise;
+    activeChatTurnScope = scope;
+    // 通道只在提交前选择一次。响应丢失、解析失败、渲染异常都不能再次提交。
+    activeChatStreamPromise = typeof ReadableStream === "undefined"
+      ? sendMessageFallback(payload, scope)
+      : streamChat(payload, { signal: abortController.signal });
+    terminal = await activeChatStreamPromise;
   } catch (error) {
+    if (!scope.current()) return;
     if (error?.name === "AbortError") {
       const reason = activeChatLocalAbortReason === "server-interrupt-request-failed"
         ? "服务端中断请求失败，仅停止浏览器本地接收；服务端 turn 可能仍在运行"
@@ -15237,17 +15252,6 @@ async function sendMessage({ replaceActive = false } = {}) {
       });
       return;
     }
-    if (error?.streamInterrupted) {
-      addMessage({
-        author: "流式诊断",
-        text: `流式响应中断，未自动递归重试。原因：${error.message || "通道提前关闭"}`,
-        kind: "thought",
-        icon: "error-log",
-      });
-      return;
-    }
-    // fetch 已失败但 started 尚未到达时，停止请求仍在等待 turn_id；不要把这次
-    // 用户明确停止的发送降级为非流式 /api/chat/send，避免同一输入再次执行。
     if (activeChatInterruptPending && !activeServerTurnId) {
       activeChatLocalAbortReason = "local-before-turn";
       addMessage({
@@ -15267,19 +15271,10 @@ async function sendMessage({ replaceActive = false } = {}) {
       });
       return;
     }
-    try {
-      await sendMessageFallback(payload, text);
-    } catch (fallbackError) {
-      window.CoolzhuChatExperience?.streamEvent("error", {});
-      addMessage({
-        author: "消息分发",
-        text: `发送失败：${fallbackError.message || error.message}`,
-        kind: "thought",
-        icon: "error-log",
-      });
-    }
+    await reportChatDeliveryFailure(scope, payload, error);
+    return;
   } finally {
-    clearChatStreamingMarkers();
+    if (scope.current()) clearChatStreamingMarkers();
     if (activeChatAbortController === abortController) {
       activeChatTurnReadyResolve?.(activeServerTurnId);
       activeChatTurnReadyResolve = null;
@@ -15294,6 +15289,35 @@ async function sendMessage({ replaceActive = false } = {}) {
       setSendButtonRunning(false);
       chatHistorySync?.resume();
     }
+  }
+  if (scope.current()) await refreshAfterChat(scope, terminal);
+}
+
+async function reportChatDeliveryFailure(scope, payload, error) {
+  window.CoolzhuChatExperience?.streamEvent("error", {});
+  let message = error.message || "发送失败";
+  if (!error.rejected) {
+    const receipt = await requestJson(window.CoolzhuChatDelivery.receiptUrl(payload)).catch(() => null);
+    if (!scope.current()) return;
+    message = receipt?.run_id
+      ? "服务端已接收本轮消息，运行编号 " + receipt.run_id + "。请刷新查看进度。"
+      : "无法确认服务端是否已接收本轮消息，请先刷新核对。未自动重发。";
+  }
+  addMessage({ author: "消息分发", text: message, kind: "thought", icon: "warn-log" });
+}
+
+async function refreshAfterChat(scope, terminal) {
+  // 刷新失败不能改变已确认的执行结果，也不能阻止其他独立查询。
+  const updates = [refreshActiveBeads(), refreshChatCollaboration(scope.chat_room_id)];
+  if (terminal?.tasks) {
+    updates.push(refreshGoals());
+    updates.push(Promise.resolve().then(() => {
+      if (scope.current()) renderTaskList(terminal.tasks);
+    }));
+  }
+  const results = await Promise.allSettled(updates);
+  if (scope.current() && results.some(result => result.status === "rejected")) {
+    addMessage({ author: "消息分发", text: "本轮已结束，部分面板刷新失败，请稍后刷新。", kind: "thought", icon: "warn-log" });
   }
 }
 
@@ -15377,101 +15401,14 @@ function triggerComposerSignalWave() {
 }
 
 async function streamChat(payload, { signal } = {}) {
-  const response = await fetch("/api/chat/send/stream", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-    signal,
+  const scope = activeChatTurnScope;
+  return window.CoolzhuChatDelivery.stream(payload, signal, event => {
+    // 即使已切房，仍要唤醒等待 turn_id 的中断操作。
+    if (event.event === "started" || scope.current()) handleChatStreamEvent(event);
   });
-  if (!response.ok || !response.body) {
-    const text = await response.text();
-    let data = {};
-    try {
-      data = text ? JSON.parse(text) : {};
-    } catch {
-      data = {};
-    }
-    throw new Error(data.error || response.statusText || "流式接口不可用");
-  }
-
-  const decoder = new TextDecoder();
-  const reader = response.body.getReader();
-  let buffer = "";
-  let donePayload = null;
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) {
-        break;
-      }
-      buffer += decoder.decode(value, { stream: true });
-      const frames = buffer.split(/\r?\n\r?\n/);
-      buffer = frames.pop() ?? "";
-      for (const frame of frames) {
-        const event = parseSseFrame(frame);
-        if (event) {
-          const result = handleChatStreamEvent(event);
-          if (event.event === "done") {
-            donePayload = result;
-          }
-        }
-      }
-    }
-  } catch (error) {
-    clearChatStreamingMarkers();
-    if (error?.name === "AbortError") throw error;
-    const interrupted = new Error(error?.message || "SSE reader closed unexpectedly");
-    interrupted.streamInterrupted = true;
-    throw interrupted;
-  }
-  buffer += decoder.decode();
-  if (buffer.trim()) {
-    const event = parseSseFrame(buffer);
-    if (event) {
-      const result = handleChatStreamEvent(event);
-      if (event.event === "done") {
-        donePayload = result;
-      }
-    }
-  }
-  if (!donePayload) {
-    const interrupted = new Error("服务端未发送 done 事件，流式通道提前结束");
-    interrupted.streamInterrupted = true;
-    throw interrupted;
-  }
-  if (donePayload?.tasks) {
-    renderTaskList(donePayload.tasks);
-    await refreshGoals();
-    await autoStartReadyGoalLoops();
-  }
-  await refreshActiveBeads();
-  await refreshChatCollaboration(activeChatRoomId);
-  return donePayload;
-}
-
-function parseSseFrame(frame) {
-  let event = "message";
-  const dataLines = [];
-  frame.split(/\r?\n/).forEach((line) => {
-    if (line.startsWith("event:")) {
-      event = line.slice(6).trim();
-    } else if (line.startsWith("data:")) {
-      dataLines.push(line.slice(5).trimStart());
-    }
-  });
-  if (!dataLines.length) {
-    return null;
-  }
-  try {
-    return { event, data: JSON.parse(dataLines.join("\n")) };
-  } catch (error) {
-    console.warn("无法解析 SSE 消息:", error, frame);
-    return null;
-  }
 }
 
 function handleChatStreamEvent({ event, data }) {
-  if (window.CoolzhuChatExperience?.streamEvent(event, data)) return data;
   if (event === "started") {
     const turnId = String(data?.turn_id || "").trim();
     if (turnId) {
@@ -15485,8 +15422,10 @@ function handleChatStreamEvent({ event, data }) {
       activeChatTurnReadyResolve?.(turnId);
       activeChatTurnReadyResolve = null;
     }
+    if (activeChatTurnScope?.current?.() !== false) window.CoolzhuChatExperience?.streamEvent(event, data);
     return data;
   }
+  if (window.CoolzhuChatExperience?.streamEvent(event, data)) return data;
   if (event === "message" || event === "message_start" || event === "message_replace") {
     if (isGoalPhaseMessage(data)) {
       refreshOpenGoalTaskChain(data.goal_id || data.goalId);
@@ -15708,23 +15647,21 @@ function isGoalPhaseMessage(message) {
     || target.includes("goal phase");
 }
 
-async function sendMessageFallback(payload, text) {
+async function sendMessageFallback(payload, scope) {
   window.CoolzhuChatExperience?.streamEvent("started", {});
   const result = await requestJson("/api/chat/send", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  result.messages.forEach((message) => {
-    if (shouldRenderCompletedMessage(message)) upsertMessage(message, { sessionId: activeSessionId });
-    else window.CoolzhuChatExperience?.intercept(message);
-  });
-  window.CoolzhuChatExperience?.streamEvent("done", {status: "completed"});
-  renderTaskList(result.tasks);
-  await refreshGoals();
-  await autoStartReadyGoalLoops();
-  await persistMemoryBeadFromMessage(text, result.messages);
-  await refreshChatCollaboration(activeChatRoomId);
+  if (scope.current()) {
+    for (const message of result.messages || []) {
+      if (shouldRenderCompletedMessage(message)) upsertMessage(message, { sessionId: scope.session_id });
+      else window.CoolzhuChatExperience?.intercept(message);
+    }
+    window.CoolzhuChatExperience?.streamEvent("done", result);
+  }
+  return result;
 }
 
 function resetComposerSelection(input) {
@@ -15743,36 +15680,6 @@ async function refreshActiveBeads() {
     return;
   }
   await loadSessionBeads(activeSessionId);
-}
-
-async function persistMemoryBeadFromMessage(text, messages = []) {
-  if (!activeSessionId || !text || text.length < 12) {
-    return;
-  }
-  const thoughtSnippets = messages
-    .filter((message) => message.role === "assistant" || message.kind === "task-summary")
-    .map((message) => message.content)
-    .slice(0, 3);
-  const summaryParts = [];
-  if (text) summaryParts.push(text.length > 110 ? `${text.slice(0, 110)}...` : text);
-  summaryParts.push(...thoughtSnippets);
-  const summary = summaryParts.filter(Boolean).join(" / ").slice(0, 240);
-  try {
-    const result = await requestJson(`/api/sessions/${encodeURIComponent(activeSessionId)}/beads`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        kind: "chat-room",
-        layer: "L2",
-        summary,
-        source: "chat-room",
-        pinned: false,
-        confidence: 0.68,
-      }),
-    });
-  } catch (error) {
-    console.warn("记忆 bead 写入失败:", error);
-  }
 }
 
 function renderAgentOptions(agents, activeIds) {
@@ -16206,7 +16113,6 @@ function renderChatRoomList(rooms, activeId) {
   });
 }
 
-let chatRoomSwitchSerial = 0;
 let chatRoomActivationQueue = Promise.resolve();
 async function openSelectedChatRoom() {
   closeTopChatPermissions(); document.querySelector(".chat-room-diagnostics-modal")?.remove();
@@ -16331,11 +16237,15 @@ const FUSION_STATUS_LABELS = {
 };
 
 async function refreshFusionTasks(roomId = activeChatRoomId) {
+  const scope = chatViewScope("fusion", roomId);
+  if (!scope.current()) return;
   if (!roomId) { fusionTaskItems = []; return; }
   try {
     const result = await requestJson(`/api/fusion/tasks?room_id=${encodeURIComponent(roomId)}`);
+    if (!scope.current()) return;
     fusionTaskItems = Array.isArray(result?.tasks) ? result.tasks : [];
   } catch {
+    if (!scope.current()) return;
     fusionTaskItems = [];
   }
   // 复用当前 runtime 任务数组触发一次重绘。
@@ -19867,7 +19777,7 @@ function initializeWorkbenchWindows() {
     url: (url, {preserveDraft = false} = {}) => { const {input,frame} = browserWindowElements(); if (input && !preserveDraft) input.value = url; if (frame) frame.dataset.currentUrl = url; window.CoolzhuWorkspacePanels?.browserLocation(url); },
   });
   window.CoolzhuWorkspacePanels?.init({
-    scope: () => ({ workspace: activeWorkspaceKey, room: activeChatRoomId, session: activeSessionId }),
+    scope: () => ({ workspace: activeWorkspaceKey, workspaceId: activeWorkspaceId, room: activeChatRoomId, session: activeSessionId }),
     defaultWidth: CHAT_LAYOUT_DEFAULT_WIDTHS.right,
     setWidth: width => setChatLayoutWidth("right", width, {persist:false,preserveScroll:true}),
     active: () => chatToolWindowId,

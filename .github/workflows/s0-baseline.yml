@@ -6,6 +6,11 @@ on:
     branches:
       - "**"
 
+# 降低 Windows 冷构建的符号文件开销，仍保留调试断言。
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
 jobs:
   web-console-baseline:
     name: Web console baseline
@@ -16,9 +21,26 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Test web console interactions
+        shell: pwsh
+        run: node --test (Get-ChildItem -LiteralPath modules/gui-web/packages/web-console/tests -Filter '*.test.cjs').FullName
       - uses: dtolnay/rust-toolchain@stable
       - name: Build web console
-        run: cargo build -p coolzhu-web-console
+        run: cargo build --locked -p coolzhu-web-console
+      - name: Verify SQLite cache consistency outside cfg(test)
+        run: cargo run --locked -p coolzhu-web-console --example session_cache_baseline
+      - name: Test isolated memory retrieval and budget controls
+        run: cargo test --locked -p coolzhu-web-console --example memory_review
+      - name: Verify bounded memory recovery in a fresh process
+        shell: pwsh
+        run: |
+          foreach ($size in 128,512) {
+            cargo run --locked -p coolzhu-web-console --example memory_review -- --cache $size | Out-Null
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Replay six S0 cases and three fixture rejections
         shell: pwsh
         run: |
@@ -29,8 +51,38 @@ jobs:
       - name: Run web console regression tests
         # 多项 Windows 进程测试会启动 PowerShell；并发冷启动会挤占启动期限。
         # 串行执行保留原有超时、取消和进程树清理断言，不放宽生产保护。
-        run: cargo test -p coolzhu-web-console --bin coolzhu-web-console -- --test-threads=1
+        run: cargo test --locked -p coolzhu-web-console --bin coolzhu-web-console -- --test-threads=1
       - name: Verify S0 fixture contract
-        run: cargo test --test s0_fixture_contract
+        run: cargo test --locked --test s0_fixture_contract
       - name: Verify workspace linkage
-        run: cargo test --test module_linkage_smoke
+        run: cargo test --locked --test module_linkage_smoke
+
+  runtime-adapter-cli:
+    name: Runtime, LLM adapter and CLI
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Test tool registry and workspace-bound WebSearch
+        run: cargo test --locked -p coolzhu-tool-registry -- --test-threads=1
+      - name: Run runtime and client tests
+        run: cargo test --locked -p coolzhu-core-runtime -p coolzhu-llm-adapter -p coolzhu-command-line -- --test-threads=1
+      - name: Build CLI for local HTTP checks
+        run: cargo build --locked -p coolzhu-command-line --bin coolzhu-cli
+      - name: Verify one CLI context read and one submission
+        # 只断言请求顺序、响应正文和进程状态，耗时仅供观测。
+        run: python tests/integration/chat_cli_latency.py --after target/debug/coolzhu-cli.exe --samples 3 --warmup 1
+
+  tauri-shell:
+    name: Tauri shell
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run standalone desktop tests
+        run: cargo test --locked --manifest-path modules/gui-desktop/packages/tauri-shell/src-tauri/Cargo.toml -- --test-threads=1

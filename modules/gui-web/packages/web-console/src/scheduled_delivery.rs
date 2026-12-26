@@ -76,6 +76,7 @@ fn prepare(
     Ok((
         grant,
         SendMessageRequest {
+            client_message_id: None,
             expected_workspace_id: Some(workspace_id),
             native_browser_panel: false,
             session_id: Some(task.target_session_id.clone()),

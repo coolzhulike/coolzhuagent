@@ -160,7 +160,7 @@ function makeTraceFixture(respond) {
   for (const role of ["chat-trace-items", "chat-trace-status", "chat-trace-more", "message-input"]) {
     const node = new El("div"); node.dataset.role = role; els.set(role, node);
   }
-  const scope = {workspace:"workspace-a",room:"room-a",session:"agent-a"};
+  const scope = {workspace:"workspace-a",workspaceId:"server-ws",room:"room-a",session:"agent-a"};
   const calls = [];
   let active = "chat";
   const context = {
@@ -301,4 +301,103 @@ test("逐回复刷新迟到工具终态时保持运行唯一且不重复工具",
   const facts = rows[0].querySelectorAll("p").filter(p=>p.textContent.startsWith("read_file ·"));
   assert.equal(facts.length,1);
   assert.match(facts[0].textContent,/已完成 · 1\.0 秒/);
+});
+
+const harnessRun = (verdict = "wrong_target") => {
+  const result = singleRun("reply-h", "run-h");
+  Object.assign(result.runs[0], {
+    session_id:"agent-a", harness_policy:{revision:4,digest:"a".repeat(64),fallback:false},
+    calls:[{call_id:"host/1", tool_name:"computer_use_perform", status:"completed",
+      started_at:1,updated_at:501,verification:{verdict,expected:"computer_use_goal",
+        criteria_count:1,elapsed_ms:500,input_fields:2,output_bytes:0,
+        steps:[{before_evidence:true,after_evidence:true,delivery_settled:true}]} }],
+  });
+  return result;
+};
+
+test("运行结束和目标验收分开显示，缺证、未知结果和回退策略不会误报通过", async () => {
+  for (const [verdict, label] of Object.entries({
+    verified:"目标已验证", wrong_target:"操作对象错误", stale_observation:"观察已过期",
+    goal_failed:"目标未达成", execution_failed:"执行失败", delivery_unknown:"投递结果未知",
+    unverified:"目标未验证", constructor:"目标未验证",
+  })) {
+    const reply = harnessRun(verdict);
+    reply.runs[0].harness_policy.fallback = true;
+    const fixture = makeTraceFixture(async () => reply);
+    await fixture.button("reply-h").click();
+    const row = fixture.items.querySelector(".chat-trace-entry");
+    assert.ok(row.querySelector("summary").textContent.includes(label),verdict);
+    assert.match(row.textContent,/已完成 · 0\.5 秒/);
+    assert.match(row.textContent,/策略 v4 · 已回退到内建基线/);
+    assert.match(row.textContent,/末步证据 2\/2/);
+    assert.match(row.textContent,/输出 0 字节/);
+    assert.doesNotMatch(row.textContent,/查阅经验/);
+  }
+});
+
+test("只有手动查阅才读取同工程失败调用的建议，回显出处，不执行步骤", async () => {
+  const data = harnessRun();
+  const fixture = makeTraceFixture(async (url, options) => {
+    if (!url.startsWith("/api/harness/experiences?")) return data;
+    assert.equal(options.method || "GET", "GET");
+    const query = new URL(url, "http://local").searchParams;
+    assert.deepEqual(Object.fromEntries(query), {workspace_id:"server-ws",run_id:"run-h",call_id:"host/1"});
+    return {status:"suggested",scope:{session_id:"agent-a",room_id:"room-a",policy:data.runs[0].harness_policy},
+      suggestions:[{key:"label",version:2,lesson:{cause:"相似控件",steps:["核对 <button> 文本"],
+        failed:{run_id:"bad",call_id:"c1"},verified:{run_id:"good",call_id:"c2"}}}]};
+  });
+  await fixture.button("reply-h").click();
+  assert.equal(fixture.calls.length,1);
+  const button = fixture.items.querySelector('[data-role="trace-experiences"]');
+  assert.ok(button);
+  await button.click();
+  const row = fixture.items.querySelector(".chat-trace-entry");
+  assert.match(row.textContent,/label v2/);
+  assert.match(row.textContent,/相似控件/);
+  assert.match(row.textContent,/核对 <button> 文本/);
+  assert.match(row.textContent,/bad.*c1.*good.*c2/);
+  assert.equal(fixture.calls.length,2);
+});
+
+test("冲突、投递不明、跨房间迟到的经验不会显示正文", async () => {
+  for (const mode of ["conflict","unsettled","room","late"]) {
+    const data = harnessRun();
+    if (mode === "unsettled") data.runs[0].calls[0].verification.steps[0].delivery_settled=false;
+    const fixture = makeTraceFixture(async url => {
+      if (!url.startsWith("/api/harness/experiences?")) return data;
+      if (mode === "late") fixture.scope.room="another";
+      return {status:mode === "conflict" ? mode : "suggested",
+        scope:{session_id:"agent-a",room_id:mode === "room"?"another":"room-a",policy:data.runs[0].harness_policy},
+        suggestions:[{key:"unsafe",version:1,lesson:{cause:"不应出现",steps:["不应出现"]}}]};
+    });
+    await fixture.button("reply-h").click();
+    const button = fixture.items.querySelector('[data-role="trace-experiences"]');
+    if (mode === "unsettled") assert.equal(button,null);
+    else await button.click();
+    if (mode === "conflict") assert.match(fixture.items.textContent,/冲突/);
+    assert.doesNotMatch(fixture.items.textContent,/不应出现|unsafe/);
+  }
+});
+
+test("预览只显示已选规则的来源，旧版上下文和缺失字段可读", () => {
+  const {context} = makeTraceFixture(async () => ({}));
+  const node = new El("pre");
+  context.document.querySelector = () => node;
+  const app = fs.readFileSync(path.join(srcDir,"app.js"),"utf8");
+  vm.runInNewContext(app.slice(app.indexOf("function memoryWindowRenderContextPreview("),
+    app.indexOf("\nfunction memoryWindowTimeLabel(")),context);
+  const bead = {id:"fact-setting-3",source:"user-rule/room@3",origin_message_id:"msg-123",
+    origin_table:"chat_room_messages",summary:"不要复制原文"};
+  context.memoryWindowMode = "normal";
+  context.memoryWindowRenderContextPreview({memory_selection:{selected_ids:[bead.id,"fact-spoof-3"],
+    rule_sources:{[bead.id]:{entity_key:"setting",version:3,scope:"room",message_id:"msg-123"},
+      "fact-hide-3":{entity_key:"hidden",version:3,scope:"project",message_id:"hidden"}}},
+    memory_beads:[bead,{...bead,id:"fact-spoof-3",origin_message_id:"hidden"}],
+    runtime_snapshot:{harness_policy:{revision:0,digest:"b".repeat(64),fallback:false}}});
+  assert.match(node.textContent,/策略 v0 · 内建基线/);
+  assert.match(node.textContent,/栏目规则.*setting v3.*msg-123/);
+  assert.doesNotMatch(node.textContent,/hidden|不要复制原文/);
+  context.memoryWindowRenderContextPreview({});
+  assert.doesNotMatch(node.textContent,/策略 v0|msg-123|undefined/);
+  assert.match(node.textContent,/上下文快照/);
 });

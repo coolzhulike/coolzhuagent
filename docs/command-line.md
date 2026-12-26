@@ -23,6 +23,21 @@ C:\Program Files\CoolzhuAgent\bin\coolzhu-cli.exe
 cargo run -p coolzhu-command-line -- --help
 ```
 
+## 与桌面服务共享聊天
+
+在目标工程目录启动桌面服务，在同一目录运行 `coolzhu-cli chat list`，从输出中选择会话和聊天室。将下列命令中的 `SESSION_ID` 与 `ROOM_ID` 换成实际编号。
+
+```powershell
+coolzhu-cli chat --session SESSION_ID --room ROOM_ID --prompt "概括这个仓库"
+coolzhu-cli chat bind --session SESSION_ID --room ROOM_ID
+```
+
+第一条命令只提交本轮。第二条保存本工程的默认目标，后续直接使用 prompt 和交互式 REPL 时会核对该绑定。共享模式使用桌面服务配置的模型、工具和权限。需要显式使用旧本地引擎的脚本可指定 `--legacy-runtime`。
+
+- `--workspace` 默认为当前目录，必须与服务当前工程一致。`--server` 仅接受回环 IP。客户端用 [聊天上下文接口](../modules/gui-web/INTERFACE.md) 一次读取工程身份和可选目标。只有该接口返回 HTTP 404 时，才兼容旧版服务的三次查询。
+- 每次主动发送会生成新的提交 ID。连接中断时，客户端查询原收据或原运行。如果仍无法确认结果，先在原工程的聊天室核对执行记录，避免手动重发导致工具再次执行。
+- `Ctrl+C` 只请求停止已接纳且身份完整的原轮次。断线后查询到的收据仅用于核对进度，客户端不会据此发起中断。
+
 ## 常用命令
 
 ```powershell

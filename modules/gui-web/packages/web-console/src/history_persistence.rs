@@ -38,6 +38,7 @@ pub(super) fn apply(tx: &rusqlite::Transaction<'_>, edits: &[HistoryEdit]) -> ru
         match edit {
             HistoryEdit::ClearSession(id) => {
                 tx.execute("DELETE FROM session_messages WHERE session_id=?1", params![id])?;
+                tx.execute("DELETE FROM memory_facts WHERE session_id=?1", params![id])?;
             }
             HistoryEdit::AfterSessionCursor { session_id, created_at, message_id } => {
                 tx.execute("DELETE FROM session_messages WHERE session_id=?1 AND (created_at>?2 OR (created_at=?2 AND id>?3))",

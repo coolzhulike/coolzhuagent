@@ -655,15 +655,17 @@ async fn dispatch(policy:Arc<FrozenPolicy>,calls:Arc<tokio::sync::Mutex<()>>,
             user_authorized: false,
             user_confirmed_twice: false,
         };
-        let timeout = budget.limit_ms(tool_timeout_ms_for(name, &invoke.input));
         let executor = if name.starts_with("plugin__") {
             Some(plugin_runtime::executor(&policy.root, name)?
                 .ok_or("当前插件工具没有宿主执行器，未执行。")?)
         } else { None };
+        let (timeout, executor) = runtime_tool_supervision::prepare(
+            &invoke, &policy.root, Some(&scope.room_id), executor,
+        );
         let run = runtime_tool_supervision::execute_with_executor(
             invoke.clone(),
             policy.root.clone(),
-            timeout,
+            budget.limit_ms(timeout),
             Some(scope.room_id.clone()),
             executor,
         );
@@ -695,6 +697,8 @@ async fn dispatch(policy:Arc<FrozenPolicy>,calls:Arc<tokio::sync::Mutex<()>>,
         } else {
             "failed"
         };
+        let response = serde_json::to_string(&outcome);
+        settlement.output_bytes = response.as_ref().ok().map(String::len);
         if settlement.finish(status).is_err() {
             let _ = policy
                 .journal
@@ -702,7 +706,7 @@ async fn dispatch(policy:Arc<FrozenPolicy>,calls:Arc<tokio::sync::Mutex<()>>,
             return Err("工具已结束等待但落盘未确认，禁止重试。".into());
         }
         let is_error = outcome.status != ToolOutcomeStatus::Ok;
-        let text = serde_json::to_string(&outcome).map_err(|_| "工具结果编码失败。")?;
+        let text = response.map_err(|_| "工具结果编码失败。")?;
         let text = policy.present_result(text, name);
         Ok(json!({"content":[{"type":"text","text":text}],"isError":is_error}))
     }

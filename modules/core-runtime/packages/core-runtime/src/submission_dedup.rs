@@ -5,10 +5,8 @@
 //! > 网络重复提交 | `client_message_id + scope + content_digest`：同 ID 同内容返回同收据，
 //! > 不再次执行；同 ID 不同内容拒绝
 //!
-//! 现有的聊天去重是**纯内容指纹 + 时间窗**（`main.rs` 的 `check_chat_request_duplicate`）：
-//! 它能拦住"同样内容重复提交"，但拦不住"同一个客户端消息 ID 下内容被改过"的第二次提交——
-//! 那时两次内容不同、指纹不同，于是**两次都会执行**。本模块把缺的那一维（客户端消息 ID
-//! 与作用域）补成可回归的纯逻辑；**尚未接线**到请求入口，接线属 S2.1 之后的迁移。
+//! Web 控制台的持久收据与进程内登记表共用同一个判决。
+//! 没有客户端提交 ID 的旧调用方仍由入口按内容指纹和时间窗处理。
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -37,6 +35,22 @@ impl MessageSubmissionKey {
             client_message_id: client_message_id.into(),
             scope: scope.into(),
             content_digest: content_digest.into(),
+        }
+    }
+
+    /// 对已经按同一 ID 和作用域取出的记录作判决，允许 SQLite 在事务内复用。
+    #[must_use]
+    pub fn decide(&self, existing: Option<&SubmissionRecord>) -> SubmissionDecision {
+        match existing {
+            Some(existing) if existing.content_digest == self.content_digest => {
+                SubmissionDecision::ReturnExistingReceipt {
+                    receipt_id: existing.receipt_id.clone(),
+                }
+            }
+            Some(existing) => SubmissionDecision::RejectConflict {
+                existing_digest: existing.content_digest.clone(),
+            },
+            None => SubmissionDecision::New,
         }
     }
 
@@ -105,17 +119,7 @@ impl MessageSubmissionRegistry {
     /// 暴露出来；`submit` 也已改为调用本方法，两条路径不可能分叉。
     #[must_use]
     pub fn lookup(&self, key: &MessageSubmissionKey) -> SubmissionDecision {
-        match self.seen.get(&key.slot()) {
-            Some(existing) if existing.content_digest == key.content_digest => {
-                SubmissionDecision::ReturnExistingReceipt {
-                    receipt_id: existing.receipt_id.clone(),
-                }
-            }
-            Some(existing) => SubmissionDecision::RejectConflict {
-                existing_digest: existing.content_digest.clone(),
-            },
-            None => SubmissionDecision::New,
-        }
+        key.decide(self.record(key))
     }
 
     /// 只读查回该槽位已登记的记录。`None` 表示**从未提交过**（unknown），

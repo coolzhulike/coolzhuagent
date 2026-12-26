@@ -89,6 +89,9 @@ pub(crate) struct ToolDispatchSettlement {
     arguments_digest: String,
     root_budget: Option<RootExecutionBudget>,
     settled: bool,
+    // 只记录形状和长度，与状态在同一个有归属条件的 UPDATE 中发布。
+    pub(crate) input_fields: Option<usize>,
+    pub(crate) output_bytes: Option<usize>,
 }
 impl ToolDispatchSettlement {
     pub(crate) fn is_settled(&self) -> bool { self.settled }
@@ -116,7 +119,7 @@ impl ToolDispatchSettlement {
             }
             return Err(format!("工具登记失败，未执行：{error}"));
         }
-        Ok(Self { path, tool_call_id, run_id, tool_name, arguments_digest, root_budget, settled: false })
+        Ok(Self { path, tool_call_id, run_id, tool_name, arguments_digest, root_budget, settled: false, input_fields: None, output_bytes: None })
     }
     pub(crate) fn finish(&mut self, status: &str) -> Result<(), String> {
         let status = if status == "failed" && self.root_budget.as_ref().is_some_and(RootExecutionBudget::is_expired) {
@@ -129,8 +132,8 @@ impl ToolDispatchSettlement {
     fn record(&self, status: &str) -> Result<(), String> {
         let connection = crate::open_session_connection(&self.path).map_err(|error| error.to_string())?;
         // 超时、取消和迟到结果不可覆盖已经结束的投影；真实迟到输入/进程事实走各自追加日志。
-        let changed = connection.execute("UPDATE tool_calls SET status=?1,updated_at_unix_ms=?2 WHERE tool_call_id=?3 AND run_id IS ?4 AND tool_name=?5 AND arguments_digest=?6 AND status='dispatched'",
-            rusqlite::params![status, crate::unix_timestamp_millis() as i64, self.tool_call_id, self.run_id, self.tool_name, self.arguments_digest])
+        let changed = connection.execute("UPDATE tool_calls SET status=?1,updated_at_unix_ms=?2,input_fields=?7,output_bytes=?8 WHERE tool_call_id=?3 AND run_id IS ?4 AND tool_name=?5 AND arguments_digest=?6 AND status='dispatched'",
+            rusqlite::params![status, crate::unix_timestamp_millis() as i64, self.tool_call_id, self.run_id, self.tool_name, self.arguments_digest, self.input_fields, self.output_bytes])
             .map_err(|error| error.to_string())?;
         if changed != 1 { return Err("工具收尾归属或状态已改变，未覆盖原记录".to_string()); }
         Ok(())

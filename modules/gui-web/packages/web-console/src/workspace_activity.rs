@@ -35,6 +35,24 @@ pub(crate) fn pin_workspace() -> Result<WorkspacePin, String> {
     Ok(WorkspacePin { configuration_scope })
 }
 
+/// 在请求进入队列前固定工程。SQLite 等锁、迁移和读取不占用异步执行线程。
+/// 等待方取消时，已经开始的数据库操作仍由工作线程持有同一工程，直到事务结束。
+pub(crate) async fn with_session_db<T: Send + 'static>(
+    operation: impl FnOnce(&mut rusqlite::Connection, &str, i64) -> crate::ApiResult<T> + Send + 'static,
+) -> crate::ApiResult<T> {
+    let pin = pin_workspace().map_err(|e| crate::api_error(crate::StatusCode::CONFLICT, &e))?;
+    tokio::task::spawn_blocking(move || {
+        let _pin = pin;
+        let workspace = crate::workspace_identity(&crate::active_workspace_path());
+        let mut db = crate::open_session_connection(&crate::default_session_sqlite_path())
+            .map_err(crate::sqlite_api_error)?;
+        crate::initialize_session_schema(&db).map_err(crate::sqlite_api_error)?;
+        operation(&mut db, &workspace, crate::unix_timestamp_millis() as i64)
+    })
+    .await
+    .map_err(|_| crate::api_error(crate::StatusCode::INTERNAL_SERVER_ERROR, "会话库操作未完成"))?
+}
+
 pub(crate) struct WorkspaceChange { next_configuration_scope: String }
 impl WorkspaceChange {
     // 仅在新工程配置与会话已全部装入后发布；失败切换不会作废当前草稿。

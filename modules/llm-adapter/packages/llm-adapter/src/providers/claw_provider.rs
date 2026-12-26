@@ -426,7 +426,6 @@ impl ClawApiClient {
             ),
             pending: VecDeque::new(),
             done: false,
-            protocol_end_observed: false,
             observation,
             guard,
         })
@@ -861,8 +860,6 @@ pub struct MessageStream {
     parser: SseParser,
     pending: VecDeque<StreamEvent>,
     done: bool,
-    /// 是否已从**协议**观测到完整结束事实（Anthropic Messages 的 `message_stop`）。
-    protocol_end_observed: bool,
     /// 在途登记：随流对象的生命周期结束（Drop 只能结束本地持有，不证明远端已停算）。
     guard: InFlightGuard,
     observation: RequestObservation,
@@ -899,59 +896,29 @@ impl MessageStream {
             if let Some(event) = self.pending.pop_front() {
                 return Ok(Some(event));
             }
-
             if self.done {
-                // 先收尾解析尾部残留帧，再看是否拿到了协议级结束事实。
-                let remaining = self.parser.finish()?;
-                self.observation.stream_events(&remaining);
-                self.observation.usage(self.parser.usage_evidence());
-                self.note_protocol_end(&remaining);
-                self.settle_stream_termination();
-                self.pending.extend(remaining);
-                if let Some(event) = self.pending.pop_front() {
-                    return Ok(Some(event));
-                }
                 return Ok(None);
             }
 
-            match self.response.chunk().await? {
-                Some(chunk) => {
-                    let events = self.parser.push(&chunk)?;
-                    self.observation.stream_events(&events);
-                    self.observation.usage(self.parser.usage_evidence());
-                    self.note_protocol_end(&events);
-                    if self.protocol_end_observed {
-                        // 已取得协议级完整结束事实：立即结清远端请求状态（不必等连接关闭）。
-                        self.guard.settle(TerminationFact::ProtocolCompletion);
-                        self.observation.finish("completed");
-                    }
-                    self.pending.extend(events);
-                }
-                None => {
-                    self.done = true;
-                }
+            let chunk = self.response.chunk().await?;
+            let events = match &chunk {
+                Some(bytes) => self.parser.push(bytes)?,
+                None => self.parser.finish()?,
+            };
+            self.observation.stream_events(&events);
+            self.observation.usage(self.parser.usage_evidence());
+            if events.iter().any(|event| matches!(event, StreamEvent::MessageStop(_))) {
+                // 返回队列中的最后一批事件后即可结束，不等 HTTP 连接关闭。
+                self.done = true;
+                self.guard.settle(TerminationFact::ProtocolCompletion);
+                self.observation.finish("completed");
+            } else if chunk.is_none() {
+                self.done = true;
+                self.guard.mark_remote_result_unknown();
+                self.observation.finish("remote_unknown");
+                return Err(ApiError::InvalidSseFrame("消息流缺少 message_stop"));
             }
-        }
-    }
-
-    /// Anthropic Messages 的协议级完整结束事实是 `message_stop`。
-    fn note_protocol_end(&mut self, events: &[StreamEvent]) {
-        if events
-            .iter()
-            .any(|event| matches!(event, StreamEvent::MessageStop(_)))
-        {
-            self.protocol_end_observed = true;
-        }
-    }
-
-    /// 流真正结束时结清：有协议完整结束事实 → 结清；否则断流 → 远端结果未知。
-    fn settle_stream_termination(&mut self) {
-        if self.protocol_end_observed {
-            self.guard.settle(TerminationFact::ProtocolCompletion);
-                        self.observation.finish("completed");
-        } else {
-            self.guard.mark_remote_result_unknown();
-            self.observation.finish("remote_unknown");
+            self.pending.extend(events);
         }
     }
 }

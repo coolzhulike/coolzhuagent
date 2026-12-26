@@ -183,3 +183,68 @@ async fn consumer_disconnect_after_effect_preserves_unknown_and_drains_hook(){
     assert!(duplicate.is_err());assert_eq!(std::fs::read_to_string(root.join("drop-effects.txt")).unwrap().lines().count(),1);
     save("drop-after-effect",json!({"execution_id":id.execution_id,"state":state,"effects":1,"hook_pid":pid,"hook_drained":true,"late_effect":false,"elapsed_ms":began.elapsed().as_millis(),"replay_refused":true}));
 }
+
+/// 复用 HA06 的隔离运行时和回环模型，验证真实工具执行次数，不依赖源码字符串。
+#[tokio::test]
+async fn chat_submission_replay_across_transports_runs_the_tool_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tower::ServiceExt;
+
+    let _guard = tests::config_test_guard();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let router = Router::new().route("/v1/chat/completions", post(move |Json(request): Json<JsonValue>| {
+        let index = seen.fetch_add(1, Ordering::SeqCst);
+        async move {
+            let tool = (index == 0).then(|| ("read_file", json!({"path":active_workspace_path().join("input.txt")})));
+            response(&request, tool, "本地读取完成")
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let model = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+    let _isolated = multimodal_input::tests::IsolatedState::install(&url);
+    let workspace = workspace_identity(&active_workspace_path());
+    prepare("replay", &["read_file"]);
+    std::fs::write(active_workspace_path().join("input.txt"), "fixture").unwrap();
+
+    let payload = |text: &str| serde_json::from_value(json!({
+        "target_agent_ids":["target-text"], "session_id":"target-text", "chat_room_id":"replay",
+        "client_message_id":"cross-transport", "expected_workspace_id":workspace, "text":text,
+    })).unwrap();
+    let text = "读取当前任务的 input.txt 文件，仅按工具回执回答。";
+    let Json(first) = Box::pin(api_chat_send(Json(payload(text)))).await.unwrap();
+    let receipt = first.runtime.unwrap();
+    assert_eq!(receipt.status, ChatTurnStatus::Completed, "{:?}", first.notes);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let db = open_session_connection(&default_session_sqlite_path()).unwrap();
+    db.execute("UPDATE runtime_runs SET created_at=1 WHERE id=?1", [&receipt.run_id]).unwrap();
+
+    let response = Box::pin(api_chat_send_stream(Json(payload(text)))).await.unwrap().into_response();
+    let output = String::from_utf8(response.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(output.contains("event: done") && output.contains(&receipt.run_id) && output.contains(&receipt.turn_id));
+    assert!(output.contains("\"replayed\":true") && !output.contains("event: started"));
+    let conflict = Box::pin(api_chat_send(Json(payload("改写请求")))).await.unwrap_err();
+    assert_eq!(conflict.0, StatusCode::CONFLICT);
+
+    let lookup = Router::new().route("/api/chat/submissions/{id}", get(chat_submissions::receipt));
+    let request = |room: &str| axum::http::Request::builder().uri(format!(
+        "/api/chat/submissions/cross-transport?expected_workspace_id={workspace}&session_id=target-text&chat_room_id={room}&target_agent_ids=%5B%22target-text%22%5D"
+    )).body(axum::body::Body::empty()).unwrap();
+    let found = lookup.clone().oneshot(request("replay")).await.unwrap();
+    assert_eq!(found.status(), StatusCode::OK);
+    let data: JsonValue = serde_json::from_slice(&found.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(data["run_id"], receipt.run_id);
+    assert!(data.get("claim_token").is_none());
+    assert_eq!(lookup.oneshot(request("other")).await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    for query in [
+        "SELECT count(*) FROM tool_calls WHERE status='completed'",
+        "SELECT count(*) FROM chat_room_messages WHERE room_id='replay' AND role='user'",
+        "SELECT count(*) FROM runtime_runs WHERE chat_room_id='replay' AND kind='chat_turn'",
+        "SELECT count(*) FROM chat_submissions",
+    ] {
+        assert_eq!(db.query_row(query, [], |row| row.get::<_, i64>(0)).unwrap(), 1, "{query}");
+    }
+    model.abort();
+}

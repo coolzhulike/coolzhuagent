@@ -1,5 +1,6 @@
 //! 聊天传输共享的真实运行接纳与非流式收尾；模型、工具和权限仍由既有执行链负责。
 use std::{path::PathBuf, sync::Arc};
+use crate::chat_submissions::Admission;
 use crate::{ApiResult, ChatTurnCancellation, ChatTurnGuard, ChatTurnStatus, FrozenParentContext,
     PreparedChatDispatch, SendMessageResponse, root_execution_budget::{self, RootExecutionBudget}};
 
@@ -21,8 +22,25 @@ pub(crate) struct AcceptedChatRun {
     pub(crate) guard: ChatTurnGuard,
 }
 
+pub(super) fn record_sources(
+    db: &rusqlite::Connection,
+    run: &crate::RuntimeRunRecord,
+    events: &mut Vec<crate::RuntimeRunEventDto>,
+    messages: Option<(&'static str, serde_json::Value)>,
+    targets: serde_json::Value,
+) -> ApiResult<Arc<crate::harness_policy::Snapshot>> {
+    let snapshot = crate::harness_policy::capture_on(db, &run.workspace_id);
+    let policy = ("chat.harness_policy", serde_json::json!(snapshot.stamp));
+    let target = ("chat.target_agents", targets);
+    for (kind, payload) in [Some(policy), messages, Some(target)].into_iter().flatten() {
+        events.push(crate::append_runtime_run_event_deferred(db, &run.id, kind, payload)
+            .map_err(crate::sqlite_api_error)?);
+    }
+    Ok(Arc::new(snapshot))
+}
+
 /// 在任何模型/工具执行之前建 durable run。SSE 和非流式使用同一个入口与 Drop 收尾。
-pub(crate) fn accept(result: &PreparedChatDispatch, entry: &'static str) -> ApiResult<AcceptedChatRun> {
+pub(crate) fn accept(result: &PreparedChatDispatch, entry: &'static str) -> ApiResult<Admission<AcceptedChatRun>> {
     let root_budget = root_execution_budget::current().unwrap_or_else(||
         RootExecutionBudget::for_session(result.conversation_session_id.as_deref()));
     if root_budget.is_expired() {
@@ -33,9 +51,17 @@ pub(crate) fn accept(result: &PreparedChatDispatch, entry: &'static str) -> ApiR
     let workspace_id = result.workspace_id.clone();
     let (run_id, claim_token) = crate::new_runtime_run_identifiers()
         .map_err(|error| crate::api_error(crate::StatusCode::INTERNAL_SERVER_ERROR, &error))?;
-    crate::create_chat_runtime_run_sqlite(&db_path, &run_id, &claim_token, &workspace_id,
-        result.conversation_session_id.as_deref(), &result.chat_room_id, &turn_id)
-        .map_err(crate::sqlite_api_error)?;
+    // 摘要计算放在写锁外。新运行、收据与策略及来源必须一起提交，重放不再采样。
+    let messages = crate::chat_insights::source_messages_event(&result.messages);
+    let targets = serde_json::json!({"agent_ids":result.targets.iter().map(|agent| &agent.id).collect::<Vec<_>>()});
+    let harness = match crate::admit_chat_with_context(
+        &db_path, &run_id, &claim_token, &workspace_id, result.conversation_session_id.as_deref(),
+        &result.chat_room_id, &turn_id, result.submission.as_ref(),
+        |db, run, events| record_sources(db, &run, events, messages, targets),
+    )? {
+        Admission::Replay(receipt) => return Ok(Admission::Replay(receipt)),
+        Admission::New(snapshot) => snapshot,
+    };
     // 注册新回合之前清扫：仅在本房间无任何未终态回合时移除 `live-` 孤儿残留。
     crate::sweep_orphan_room_live_messages(&result.chat_room_id);
     let cancellation = crate::register_chat_turn_with_run(&turn_id, Some(run_id.clone()),
@@ -50,6 +76,7 @@ pub(crate) fn accept(result: &PreparedChatDispatch, entry: &'static str) -> ApiR
     let mut parent = crate::frozen_parent_context_at(entry, &workspace_id, Some(&result.chat_room_id),
         result.conversation_session_id.as_deref(), Some(&turn_id), Some(&run_id));
     if let Some(parent) = parent.as_mut() {
+        parent.harness_policy = Some(Arc::clone(&harness));
         parent.root_budget = Some(root_budget.clone());
         parent.runtime_db_path = Some(db_path.clone());
         parent.computer_use_turn_scope = result.computer_use_turn_scope.clone();
@@ -81,17 +108,9 @@ pub(crate) fn accept(result: &PreparedChatDispatch, entry: &'static str) -> ApiR
         crate::dsh_web::capture_target_permissions(&mut parent.dsh_permission, &parent.dsh_bindings,
             &workspace_id, &result.targets, &result.chat_room_id, &db_path);
     }
-    // 接纳事件同一事务落盘，不再各付一次连接打开+schema 探针+commit。
-    let mut events: Vec<(&str, serde_json::Value)> = Vec::with_capacity(2);
-    if let Some(event) = crate::chat_insights::source_messages_event(&result.messages) {
-        events.push(event);
-    }
-    events.push(("chat.target_agents",
-        serde_json::json!({"agent_ids":result.targets.iter().map(|agent| &agent.id).collect::<Vec<_>>()})));
-    crate::append_runtime_run_events(&db_path, &run_id, &events).map_err(crate::sqlite_api_error)?;
     crate::execution_service::ExecutionService::bind_chat(&db_path, &workspace_id, &run_id,
         Arc::clone(&cancellation)).map_err(|error|crate::api_error(crate::StatusCode::CONFLICT,&error))?;
-    Ok(AcceptedChatRun { turn_id, run_id, claim_token, db_path, cancellation, root_budget, parent, guard })
+    Ok(Admission::New(AcceptedChatRun { turn_id, run_id, claim_token, db_path, cancellation, root_budget, parent, guard }))
 }
 
 /// 主会话与发送目标是不同职责；目标只能来自本轮接纳记录，不在工具调用时补造。
@@ -113,15 +132,37 @@ pub(crate) fn target_is_admitted_on(connection: &rusqlite::Connection, run_id: &
         [agent_id], |row| row.get::<_, bool>(0))?)
 }
 
+/// 普通聊天与接力采用相同的提交判决。内部调度使用无编号的兼容入口。
+pub(crate) async fn dispatch(mut payload: crate::SendMessageRequest, relay: bool)
+    -> ApiResult<crate::Json<SendMessageResponse>> {
+    let submission = match crate::chat_submissions::prepare(&mut payload, relay)? {
+        Admission::New(key) => key,
+        Admission::Replay(receipt) => return Ok(crate::chat_submissions::replay(receipt)),
+    };
+    if !relay && crate::fusion::targets_include_fusion(&payload.target_agent_ids) {
+        return crate::fusion::runtime::send(payload, submission).await;
+    }
+    let mut prepared = crate::prepare_chat_dispatch(payload)?;
+    prepared.submission = submission;
+    let dedup_key = prepared.dedup_key;
+    let response = run_nonstream(prepared, relay).await;
+    crate::release_dedup_key_on_failure(dedup_key, &response);
+    response
+}
+
 pub(crate) async fn run_nonstream(result: PreparedChatDispatch, force_relay: bool)
     -> ApiResult<crate::Json<SendMessageResponse>> {
     let AcceptedChatRun { turn_id, run_id, claim_token, db_path, cancellation,
-        root_budget, parent, mut guard } = accept(&result, if force_relay { "chat-relay" } else { "chat-send" })?;
+        root_budget, parent, mut guard } = match accept(&result, if force_relay { "chat-relay" } else { "chat-send" })? {
+            Admission::New(run) => run,
+            Admission::Replay(receipt) => return Ok(crate::chat_submissions::replay(receipt)),
+        };
     let scoped_budget = root_budget.clone();
     root_execution_budget::scope(scoped_budget, Box::pin(async move {
         let accepted_agent_ids = result.targets.iter().map(|agent| agent.id.clone()).collect::<Vec<_>>();
         let initial_messages = result.messages.clone();
         let initial_tasks = result.tasks.clone();
+        let goal_source = crate::chat_goal_start::Source::capture(&result);
         let work = async {
             if !crate::start_chat_runtime_run_sqlite(&db_path, &run_id, &claim_token).map_err(crate::sqlite_api_error)? {
                 return Err(crate::api_error(crate::StatusCode::CONFLICT, "聊天运行已停止或不再属于当前执行者"));
@@ -159,6 +200,7 @@ pub(crate) async fn run_nonstream(result: PreparedChatDispatch, force_relay: boo
         };
         // 收尾不放进已到期的业务 timeout；提交失败明确返回 commit_pending。
         let status = guard.finish(if expired { ChatTurnStatus::Failed } else { requested });
+        crate::chat_goal_start::after_chat(goal_source, &run_id, status);
         response.runtime = Some(ChatRunReceipt { turn_id, run_id, status });
         if status == ChatTurnStatus::Completed {
             crate::emit_backend_pet_event("chat.completed", Some("Chat response completed"), "chat");
@@ -206,6 +248,7 @@ mod tests {
             calls_tool: false,
             reference_context: crate::ChatReferenceContext::new(Vec::new(), Vec::new(), "r".into(), "", &[]),
             goal_trigger: None,
+            submission: None,
             dedup_key: None,
         };
         let expired = RootExecutionBudget::from_started_at(1, 1);
