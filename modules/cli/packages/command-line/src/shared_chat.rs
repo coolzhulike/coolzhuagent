@@ -184,10 +184,8 @@ fn list(args:&[String]) -> Result<(),Box<dyn std::error::Error>> {
     let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(async {
         let client=local_client()?;
-        let state=get_json(&client,options.base.join("api/state").map_err(problem)?).await?;
-        if state["app_name"]!="COOLZHU AGENT" || !same_workspace(required_string(&state,"workspace")?,&options.workspace)? {return Err(problem("服务当前工程不同，未读取其会话列表"));}
-        for (path,key,label) in [("api/sessions","sessions","模型会话"),("api/chat/rooms","rooms","聊天室")] {
-            let data=get_json(&client,options.base.join(path).map_err(problem)?).await?;
+        let data = chat_context(&client, &options).await?;
+        for (key, label) in [("sessions", "模型会话"), ("rooms", "聊天室")] {
             let items=data[key].as_array().ok_or_else(|| problem("服务返回的列表无效"))?;
             for item in items {
                 let brief=json!({"kind":key,"id":item["id"],"name":item["name"],"model":item["model"]});
@@ -232,21 +230,46 @@ fn same_workspace(server: &str, requested: &Path) -> io::Result<bool> {
     { Ok(server == requested) }
 }
 
-async fn validate_context(client: &Client, options: &Options) -> io::Result<String> {
-    let state = get_json(client, options.base.join("api/state").map_err(problem)?).await?;
+/// 仅 404 兼容尚未提供快照的旧服务。身份错误和服务异常不能降级为另一次请求。
+async fn chat_context(client: &Client, options: &Options) -> io::Result<Value> {
+    let response = client.get(options.base.join("api/chat/context").map_err(problem)?)
+        .timeout(CONTROL_TIMEOUT).send().await.map_err(problem)?;
+    let legacy = response.status() == reqwest::StatusCode::NOT_FOUND;
+    let mut state = if legacy {
+        get_json(client, options.base.join("api/state").map_err(problem)?).await?
+    } else {
+        json_response(response).await?
+    };
     if state["app_name"] != "COOLZHU AGENT" || !same_workspace(required_string(&state, "workspace")?, &options.workspace)? {
         return Err(problem("服务当前工程与 --workspace/当前目录不一致，未提交聊天"));
     }
-    if options.expected_workspace_id.as_deref().is_some_and(|expected| state["workspace_id"] != expected) {
+    let workspace_id = required_string(&state, "workspace_id")?;
+    if options.expected_workspace_id.as_deref().is_some_and(|expected| workspace_id != expected) {
         return Err(problem("服务工程身份与本地绑定不一致，未提交聊天，请重新绑定"));
     }
-    for (path, key, selected) in [("api/sessions", "sessions", &options.session), ("api/chat/rooms", "rooms", &options.room)] {
-        let list = get_json(client, options.base.join(path).map_err(problem)?).await?;
-        if !list[key].as_array().is_some_and(|items| items.iter().any(|item| item["id"].as_str() == Some(selected.as_str()))) {
+    if legacy {
+        for (path, key) in [("api/sessions", "sessions"), ("api/chat/rooms", "rooms")] {
+            let mut list = get_json(client, options.base.join(path).map_err(problem)?).await?;
+            state[key] = list[key].take();
+        }
+    }
+    Ok(state)
+}
+
+async fn validate_context(client: &Client, options: &Options) -> io::Result<String> {
+    let context = chat_context(client, options).await?;
+    for (key, selected) in [("sessions", &options.session), ("rooms", &options.room)] {
+        if !context[key].as_array().is_some_and(|items| items.iter().any(|item| item["id"].as_str() == Some(selected.as_str()))) {
             return Err(problem(format!("当前工程不存在明确选择的 {key} 标识，未提交聊天")));
         }
     }
-    Ok(required_string(&state, "workspace_id")?.to_string())
+    Ok(required_string(&context, "workspace_id")?.to_string())
+}
+
+fn new_submission_id() -> io::Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(problem)?;
+    Ok(format!("cli-{:032x}", u128::from_le_bytes(bytes)))
 }
 
 /// 字节流按 SSE 行组装后才解码 UTF-8，中文多字节拆包不会变成替换字符。
@@ -384,6 +407,30 @@ async fn confirm_after_disconnect(client: &Client, options: &Options, workspace_
     }
 }
 
+/// 在 started 之前断线时，仅凭作用域和本次提交编号查询。恢复的身份只读，不据此发送停止请求。
+async fn recover_submission(
+    client: &Client,
+    options: &Options,
+    workspace_id: &str,
+    submission_id: &str,
+    output: &mut Output<'_>,
+) -> io::Result<()> {
+    let mut url = options.base.join("api/chat/submissions/").map_err(problem)?;
+    url.path_segments_mut().map_err(|()| problem("服务路径不可用"))?
+        .pop_if_empty().push(submission_id);
+    url.query_pairs_mut()
+        .append_pair("expected_workspace_id", workspace_id)
+        .append_pair("session_id", &options.session)
+        .append_pair("chat_room_id", &options.room)
+        .append_pair("target_agent_ids", &json!([options.session]).to_string());
+    let receipt = get_json(client, url).await
+        .map_err(|_| problem("未收到接纳标识且收据暂不可查，提交结果未知，请查看聊天室，勿重发"))?;
+    let run = required_string(&receipt, "run_id")?.to_owned();
+    let turn = required_string(&receipt, "turn_id")?.to_owned();
+    output.receipt = Receipt { run, turn, terminal: None };
+    confirm_after_disconnect(client, options, workspace_id, output).await
+}
+
 async fn run_async(options: Options, signal: impl Future<Output = io::Result<()>>, stdout: &mut dyn Write, stderr: &mut dyn Write) -> io::Result<()> {
     // 与本地 GUI HTTP API 相同的认证边界：现有服务无另一个客户端 token。
     // 不接受远程地址、不继承系统代理、不跟随重定向，也不发送模型密钥。
@@ -399,16 +446,23 @@ async fn run_async(options: Options, signal: impl Future<Output = io::Result<()>
     };
     let mut output = Output { json: options.json, stdout, stderr, receipt: Receipt::default(), message_id: String::new(), displayed: String::new() };
     let mut cancel_requested = false;
+    let submission_id = new_submission_id()?;
     let send = client.post(options.base.join("api/chat/send/stream").map_err(problem)?)
         .header("Accept", "text/event-stream")
-        .json(&json!({"expected_workspace_id":workspace_id,"session_id":options.session,"chat_room_id":options.room,"target_agent_ids":[options.session],"text":options.prompt}))
+        .json(&json!({"client_message_id":submission_id,"expected_workspace_id":workspace_id,"session_id":options.session,"chat_room_id":options.room,"target_agent_ids":[options.session],"text":options.prompt}))
         .send();
     let send = tokio::time::timeout(IDLE_TIMEOUT, send);
     tokio::pin!(send);
     let response = loop {
         tokio::select! {
             result = &mut signal, if !cancel_requested => { result?; cancel_requested = true; },
-            result = &mut send => break result.map_err(|_| problem("提交等待超时，是否接纳未知；请查看聊天室，勿重发"))?.map_err(problem)?,
+            result = &mut send => match result {
+                Ok(Ok(response)) => break response,
+                _ => {
+                    recover_submission(&client, &options, &workspace_id, &submission_id, &mut output).await?;
+                    return finish_output(&mut output);
+                }
+            },
         }
     };
     if !response.status().is_success() { json_response(response).await?; unreachable!(); }
@@ -442,14 +496,22 @@ async fn run_async(options: Options, signal: impl Future<Output = io::Result<()>
                     }
                 },
                 _ => {
-                    if !output.receipt.run.is_empty() && !cancel_sent { interrupt(&client, &options, &output.receipt).await?; }
-                    confirm_after_disconnect(&client, &options, &workspace_id, &mut output).await?;
+                    if output.receipt.run.is_empty() {
+                        recover_submission(&client, &options, &workspace_id, &submission_id, &mut output).await?;
+                    } else {
+                        if !cancel_sent { interrupt(&client, &options, &output.receipt).await?; }
+                        confirm_after_disconnect(&client, &options, &workspace_id, &mut output).await?;
+                    }
                     break;
                 },
             }
         }
     }
-    if !options.json { writeln!(output.stdout)?; }
+    finish_output(&mut output)
+}
+
+fn finish_output(output: &mut Output<'_>) -> io::Result<()> {
+    if !output.json { writeln!(output.stdout)?; }
     match output.receipt.terminal.as_deref() {
         Some("completed") => Ok(()),
         Some("commit_pending") => Err(problem("原轮次终态提交待确认；不能宣布完成，未自动重试")),
@@ -610,7 +672,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let (request, _) = read_request(&mut socket).await;
-            assert_eq!(request, "GET /api/state HTTP/1.1");
+            assert_eq!(request, "GET /api/chat/context HTTP/1.1");
             notify.send(()).unwrap();
             // 持有未响应的校验连接；取消必须结束等待且不产生后续请求。
             assert!(tokio::time::timeout(Duration::from_millis(200), listener.accept()).await.is_err());
@@ -643,18 +705,21 @@ mod tests {
                 let mut submissions = 0;
                 let mut stops = 0;
                 let mut queries = 0;
-                for _ in 0..if disconnected {6} else if cancel {5} else {4} {
+                for _ in 0..if disconnected {4} else if cancel {3} else {2} {
                     let (mut socket,_) = listener.accept().await.unwrap();
                     let (request, body) = read_request(&mut socket).await;
                     match request.as_str() {
-                        "GET /api/state HTTP/1.1" => send_json(&mut socket,json!({"app_name":"COOLZHU AGENT","workspace":server_workspace,"workspace_id":"workspace"})).await,
-                        "GET /api/sessions HTTP/1.1" => send_json(&mut socket,json!({"sessions":[{"id":"session"}]})).await,
-                        "GET /api/chat/rooms HTTP/1.1" => send_json(&mut socket,json!({"rooms":[{"id":"room"}]})).await,
+                        "GET /api/chat/context HTTP/1.1" => send_json(&mut socket,json!({
+                            "app_name":"COOLZHU AGENT","workspace":server_workspace,"workspace_id":"workspace",
+                            "sessions":[{"id":"session"}],"rooms":[{"id":"room"}]
+                        })).await,
                         "POST /api/chat/send/stream HTTP/1.1" => {
                             submissions += 1;
                             assert_eq!(body["session_id"],"session"); assert_eq!(body["chat_room_id"],"room");
                             assert_eq!(body["target_agent_ids"],json!(["session"]));
                             assert_eq!(body["expected_workspace_id"],"workspace");
+                            let id = body["client_message_id"].as_str().unwrap();
+                            assert!(id.starts_with("cli-") && id.len() == 36);
                             assert!(body.get("permission_mode").is_none());
                             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await.unwrap();
                             chunk(&mut socket,b"event: started\ndata: {\"run_id\":\"run\",\"turn_id\":\"turn\",\"chat_room_id\":\"room\"}\n\n").await;
@@ -714,5 +779,113 @@ mod tests {
                 assert_eq!(last["data"]["runtime_state"], terminal);
             } else if !cancel { assert!(events.contains("鹈鹕骑车")); }
         }
+    }
+
+    fn test_bound_options(listener: &TcpListener) -> Options {
+        Options {
+            base: local_base(&format!("http://{}", listener.local_addr().unwrap())).unwrap(),
+            workspace: std::env::current_dir().unwrap().canonicalize().unwrap(),
+            session: "session".into(),
+            room: "room".into(),
+            prompt: "测试".into(),
+            json: true,
+            expected_workspace_id: Some("workspace".into()),
+        }
+    }
+
+    fn local_context() -> Value {
+        json!({
+            "app_name": "COOLZHU AGENT", "workspace": std::env::current_dir().unwrap(),
+            "workspace_id": "workspace", "sessions": [{"id": "session"}], "rooms": [{"id": "room"}]
+        })
+    }
+
+    #[tokio::test]
+    async fn context_mismatch_and_errors_never_fall_back_or_submit() {
+        for invalid in ["workspace_id", "sessions", "rooms", "app_name", "unavailable"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let options = test_bound_options(&listener);
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert_eq!(read_request(&mut socket).await.0, "GET /api/chat/context HTTP/1.1");
+                if invalid == "unavailable" {
+                    socket.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                } else {
+                    let mut data = local_context();
+                    data[invalid] = json!("foreign");
+                    send_json(&mut socket, data).await;
+                }
+                drop(socket);
+                assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+            });
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            assert!(run_async(options, std::future::pending(), &mut out, &mut err).await.is_err());
+            assert!(out.is_empty());
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn old_server_404_preserves_workspace_and_target_checks() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let options = test_bound_options(&listener);
+        let server = tokio::spawn(async move {
+            for path in ["chat/context", "state", "sessions", "chat/rooms"] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert_eq!(read_request(&mut socket).await.0, format!("GET /api/{path} HTTP/1.1"));
+                match path {
+                    "chat/context" => socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap(),
+                    "state" => {
+                        let mut state = local_context();
+                        state.as_object_mut().unwrap().remove("sessions");
+                        state.as_object_mut().unwrap().remove("rooms");
+                        send_json(&mut socket, state).await;
+                    }
+                    "sessions" => send_json(&mut socket, json!({"sessions": [{"id": "session"}]})).await,
+                    _ => send_json(&mut socket, json!({"rooms": [{"id": "room"}]})).await,
+                }
+            }
+        });
+        assert_eq!(validate_context(&local_client().unwrap(), &options).await.unwrap(), "workspace");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn disconnect_before_started_queries_receipt_once_without_interrupt_or_resend() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let options = test_bound_options(&listener);
+        let base = options.base.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert_eq!(read_request(&mut socket).await.0, "GET /api/chat/context HTTP/1.1");
+            send_json(&mut socket, local_context()).await;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (request, body) = read_request(&mut socket).await;
+            assert_eq!(request, "POST /api/chat/send/stream HTTP/1.1");
+            let id = body["client_message_id"].as_str().unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (request, _) = read_request(&mut socket).await;
+            assert!(request.starts_with("GET "));
+            let url = base.join(request.split_whitespace().nth(1).unwrap()).unwrap();
+            assert_eq!(url.path(), format!("/api/chat/submissions/{id}"));
+            let params = url.query_pairs().collect::<std::collections::HashMap<_, _>>();
+            assert_eq!(params["session_id"], "session");
+            assert_eq!(params["chat_room_id"], "room");
+            assert_eq!(params["target_agent_ids"], "[\"session\"]");
+            assert_eq!(params["expected_workspace_id"], "workspace");
+            send_json(&mut socket, json!({"run_id":"run","turn_id":"turn","status":"completed"})).await;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert_eq!(read_request(&mut socket).await.0, "GET /api/runs/run HTTP/1.1");
+            send_json(&mut socket, json!({"run_id":"run","turn_id":"turn","session_id":"session",
+                "chat_room_id":"room","workspace_id":"workspace","state":"completed"})).await;
+        });
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        tokio::time::timeout(Duration::from_secs(5),
+            run_async(options, std::future::pending(), &mut out, &mut err)).await.unwrap().unwrap();
+        server.await.unwrap();
+        let event: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(event["data"]["status"], "completed");
+        assert_eq!(event["data"]["source"], "run_status_after_disconnect");
     }
 }

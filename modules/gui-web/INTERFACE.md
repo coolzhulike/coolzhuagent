@@ -41,6 +41,7 @@
 - `GET /api/attachments/files/{file_name}`
 - `POST /api/chat/send`
 - `POST /api/chat/send/stream`
+- `GET /api/chat/context` 在同一工程和会话快照中返回应用名、工程路径和身份、会话的 ID/名称/模型、普通房间的 ID/名称。仅读取目标，不返回历史、凭据、工具配置或系统任务房间。发送时仍验证 `expected_workspace_id`。
 - `GET /api/chat/submissions/{id}`
 - `GET /api/agents/{agent_id}/diagnostics`
 - `GET /api/diagnostics/health`

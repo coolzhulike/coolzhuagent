@@ -125,6 +125,7 @@ mod ha05_tests;
 mod ha06_tests;
 #[cfg(test)]
 mod ha04_tests;
+mod chat_context;
 mod chat_goal_start;
 mod chat_run_admission;
 mod chat_submissions;
@@ -2043,6 +2044,7 @@ fn app() -> Router {
         )
         .route("/api/chat/send", post(api_chat_send))
         .route("/api/chat/send/stream", post(api_chat_send_stream))
+        .route("/api/chat/context", get(chat_context::read))
         .route("/api/chat/submissions/{id}", get(chat_submissions::receipt))
         .route("/api/chat/turn/interrupt", post(api_chat_turn_interrupt))
         .route("/api/fusion/teams", get(fusion::runtime::api_fusion_teams_list).post(fusion::runtime::api_fusion_team_create))
@@ -2355,10 +2357,10 @@ async fn api_state() -> Json<AppStateResponse> {
         overview: build_overview_metrics(),
         workspace_id: workspace_identity(&workspace),
         workspace: display_path(&workspace),
-        project_branch: git_output(["rev-parse", "--abbrev-ref", "HEAD"])
+        project_branch: git_output(&workspace, ["rev-parse", "--abbrev-ref", "HEAD"])
             .await
             .unwrap_or_else(|| "unknown".to_string()),
-        changed_files: git_output(["status", "--short"])
+        changed_files: git_output(&workspace, ["status", "--short"])
             .await
             .map(|output| {
                 output
@@ -39179,9 +39181,9 @@ fn target_name(target: UiTargetKind) -> &'static str {
     }
 }
 
-async fn git_output<const N: usize>(args: [&str; N]) -> Option<String> {
+async fn git_output<const N: usize>(workspace: &Path, args: [&str; N]) -> Option<String> {
     let mut command = Command::new("git");
-    command.args(args);
+    command.current_dir(workspace).args(args);
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW);
 
