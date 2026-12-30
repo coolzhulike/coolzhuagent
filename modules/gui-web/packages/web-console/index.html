@@ -22,7 +22,6 @@
     <script src="./src/chat_experience.js" defer></script>
     <script src="./src/chat_history_sync.js" defer></script>
     <script src="./src/chat_delivery.js" defer></script>
-    <script src="./src/devin_auth.js" defer></script>
     <script src="./src/model_settings.js" defer></script>
     <script src="./src/realtime_voice_capture.js" defer></script>
     <script src="./src/realtime_audio_output.js" defer></script>
@@ -31,7 +30,6 @@
     <script src="./src/brand_avatars.js" defer></script>
     <script src="./src/app.js" defer></script>
     <script src="./src/dsh_market.js" defer></script>
-    <script src="./src/devin_plugin.js" defer></script>
     <script src="./src/provider_connectors.js" defer></script>
   </head>
   <body class="ui-3d">
@@ -44,13 +42,13 @@
         </section>
         <article class="top-status-card overview-card" aria-label="发送对象与工作区">
           <div class="overview-identity">
-            <figure class="overview-mascot" aria-label="当前 Agent 头像">
-              <img data-role="overview-mascot-avatar" src="./assets/avatars/brand-v1/generic.png" alt="" />
-            </figure>
             <div class="overview-identity-copy">
               <div class="overview-field overview-agent-field">
                 <span class="overview-field-label">发送对象</span>
                 <button class="overview-agent-name" data-role="overview-agent-trigger" data-action="overview-agent-settings" type="button" aria-label="选择发送对象" title="选择发送对象" aria-haspopup="dialog" aria-expanded="false">
+                  <span class="overview-mascot" aria-hidden="true">
+                    <img data-role="overview-mascot-avatar" src="./assets/avatars/brand-v1/generic.png" alt="" />
+                  </span>
                   <span data-role="overview-agent-label">未配置</span>
                   <img src="./assets/icons-wuxia/chevron.svg" alt="" aria-hidden="true" />
                 </button>
@@ -78,15 +76,30 @@
           <details class="chat-sidebar-group chat-room-permissions top-chat-permissions" data-sidebar-group="room-permissions" aria-label="当前聊天室权限">
             <summary aria-label="查看或修改当前聊天室权限"><strong class="chat-permission-status" data-role="chat-permission-status">未选择</strong></summary>
             <div class="top-chat-permission-dialog" role="dialog" aria-label="选择当前聊天室权限">
-              <label for="chat-permission-select">当前聊天室权限</label>
+              <header>
+                <strong>聊天室权限</strong>
+                <button class="environment-close" type="button" data-role="chat-permission-close" aria-label="关闭聊天室权限" title="关闭（Esc）">×</button>
+              </header>
+              <div class="permission-room">
+                <strong data-role="chat-permission-room"></strong>
+                <span data-role="chat-permission-current"></span>
+              </div>
+              <label for="chat-permission-select">更改权限</label>
               <div class="chat-permission-controls">
-                <select id="chat-permission-select" class="chat-permission-select" data-role="chat-permission-select" aria-label="选择当前聊天室权限">
+                <select id="chat-permission-select" class="chat-permission-select" data-role="chat-permission-select" aria-label="选择当前聊天室权限" aria-describedby="chat-permission-hint" disabled>
+                  <option value="" disabled hidden>等待确认当前权限</option>
                   <option value="workspace-write">默认权限</option>
                   <option value="full-access">完全访问（双重确认）</option>
                 </select>
-                <button class="mini-button" data-action="chat-permission-save" type="button"><img src="./assets/icons-wuxia/check.svg" alt="" />应用</button>
               </div>
-              <span class="chat-trace-safety-badge" data-role="chat-trace-safety-badge" hidden></span><small data-role="chat-permission-hint">请选择聊天室后设置权限。</small>
+              <small id="chat-permission-hint" data-role="chat-permission-hint" role="status">请选择聊天室后设置权限。</small>
+              <div class="permission-input-safety">电脑输入安全<span class="chat-trace-safety-badge" data-role="chat-trace-safety-badge" hidden></span></div>
+              <p data-role="chat-permission-error" role="alert" hidden></p>
+              <footer>
+                <button type="button" data-role="chat-permission-retry" hidden>重新读取</button>
+                <button type="button" data-role="chat-permission-reset" hidden>撤销更改</button>
+                <button data-action="chat-permission-save" type="button" disabled>应用更改</button>
+              </footer>
             </div>
           </details>
         </section>
@@ -94,43 +107,55 @@
       <section class="layout-workbench" data-role="workbench" data-active-window="chat" aria-label="多窗口工作台">
         <aside class="workbench-quick-rail" data-role="workbench-quick-rail" aria-label="快捷功能栏">
           <nav class="window-dock" aria-label="快捷功能">
-            <button class="window-tab is-active" data-window-target="chat" data-window-icon="chat" type="button" title="首页" aria-label="首页" aria-pressed="true"><img class="window-icon" src="./assets/icons-wuxia/chat.svg" alt="" aria-hidden="true" /><span>首页</span></button>
+            <button class="window-tab is-active" data-window-target="chat" data-window-icon="chat" type="button" title="聊天" aria-label="聊天" aria-pressed="true"><img class="window-icon" src="./assets/icons-wuxia/chat.svg" alt="" aria-hidden="true" /><span>聊天</span></button>
             <button class="window-tab" data-window-target="schedules" data-window-icon="tasks" type="button" title="任务" aria-label="任务" aria-pressed="false"><img class="window-icon" src="./assets/icons-wuxia/tasks.svg" alt="" aria-hidden="true" /><span>任务</span></button>
-            <button class="window-tab" data-window-target="settings" data-window-icon="settings" type="button" title="设置" aria-label="设置" aria-pressed="false"><img class="window-icon" src="./assets/icons-wuxia/settings.svg" alt="" aria-hidden="true" /><span>设置</span></button>
-            <button class="window-tab" data-window-target="usage" data-window-icon="model-scroll" type="button" title="统计信息" aria-label="统计信息" aria-pressed="false"><img class="window-icon" src="./assets/icons-wuxia/model-scroll.svg" alt="" aria-hidden="true" /><span>统计信息</span></button>
-            <button class="window-tab" data-window-target="clawbot" data-window-icon="link" type="button" title="微信连接" aria-label="微信连接" aria-pressed="false"><img class="window-icon" src="./assets/icons-wuxia/link.svg" alt="" aria-hidden="true" /><span>微信连接</span></button>
+            <button class="window-tab" data-window-target="project" data-window-icon="folder" type="button" title="打开当前工程文件" aria-label="工程文件" aria-pressed="false"><img class="window-icon" src="./assets/icons-wuxia/folder.svg" alt="" aria-hidden="true" /><span>文件</span></button>
             <details class="window-dock-more" data-role="window-dock-more">
-              <summary class="window-tab" data-window-icon="more-vertical" title="更多" aria-label="更多快捷功能" aria-controls="window-dock-secondary" aria-expanded="false"><img class="window-icon" src="./assets/icons-wuxia/more-vertical.svg" alt="" aria-hidden="true" /><span>更多</span></summary>
-              <div id="window-dock-secondary" class="window-dock-secondary" role="group" aria-label="更多快捷功能">
+              <summary class="window-tab" data-window-icon="more-vertical" title="工具和固定快捷入口" aria-label="工具" aria-controls="window-dock-secondary" aria-expanded="false"><img class="window-icon" src="./assets/icons-wuxia/more-vertical.svg" alt="" aria-hidden="true" /><span>工具</span></summary>
+              <div id="window-dock-secondary" class="window-dock-secondary" role="group" aria-label="工具和快捷入口" popover="manual">
                 <button class="window-tab" data-window-target="browser" data-window-icon="browser" type="button" title="浏览器" aria-label="浏览器" aria-pressed="false"><img class="window-icon" src="./assets/icons-wuxia/browser.svg" alt="" aria-hidden="true" /><span>浏览器</span></button>
                 <button class="window-tab" data-window-target="terminal" data-window-icon="terminal" type="button" title="终端" aria-label="终端" aria-pressed="false"><img class="window-icon" src="./assets/icons-wuxia/terminal.svg" alt="" aria-hidden="true" /><span>终端</span></button>
-                <button class="window-tab" data-window-target="skills" data-window-icon="skill-star" type="button" title="SKILL" aria-label="SKILL" aria-pressed="false"><img class="window-icon" src="./assets/icons-wuxia/skill-star.svg" alt="" aria-hidden="true" /><span>SKILL</span></button>
+                <button class="window-tab" data-window-target="skills" data-window-icon="skill-star" type="button" title="技能" aria-label="技能" aria-pressed="false"><img class="window-icon" src="./assets/icons-wuxia/skill-star.svg" alt="" aria-hidden="true" /><span>技能</span></button>
                 <button class="window-tab" data-window-target="plugin-market" data-window-icon="package-crate" type="button" title="插件市场" aria-label="插件市场" aria-pressed="false"><img class="window-icon" src="./assets/icons-wuxia/package-crate.svg" alt="" aria-hidden="true" /><span>插件市场</span></button>
+                <button class="window-tab" data-window-target="local-model" data-window-icon="model-scroll" type="button" title="本地模型" aria-label="本地模型" aria-pressed="false"><img class="window-icon" src="./assets/icons-wuxia/model-scroll.svg" alt="" aria-hidden="true" /><span>本地模型</span></button>
+                <button class="window-tab" data-window-target="usage" data-window-icon="context-ring" type="button" title="统计信息" aria-label="统计信息" aria-pressed="false"><img class="window-icon" src="./assets/icons-wuxia/context-ring.svg" alt="" aria-hidden="true" /><span>统计</span></button>
+                <button class="window-tab" data-window-target="clawbot" data-window-icon="link" type="button" title="微信连接" aria-label="微信连接" aria-pressed="false"><img class="window-icon" src="./assets/icons-wuxia/link.svg" alt="" aria-hidden="true" /><span>微信</span></button>
+                <button class="dock-label-toggle" data-role="dock-label-toggle" type="button" aria-pressed="true">显示导航文字</button>
               </div>
             </details>
+            <div class="dock-pins" data-role="dock-pins" role="group" aria-label="已固定工具"></div>
+            <button class="window-tab" data-window-target="settings" data-window-icon="settings" type="button" title="设置" aria-label="设置" aria-pressed="false"><img class="window-icon" src="./assets/icons-wuxia/settings.svg" alt="" aria-hidden="true" /><span>设置</span></button>
           </nav>
-          <button class="window-tab quick-rail-update" data-window-target="app-update" data-window-icon="refresh" type="button" title="升级更新" aria-label="升级更新" aria-pressed="false"><img class="window-icon" src="./assets/icons-wuxia/refresh.svg" alt="" aria-hidden="true" /><span>升级更新</span></button>
         </aside>
         <section class="workbench-stage">
           <article class="workbench-window project-workbench-window" data-window-id="project" data-window-theme="treasure-map" aria-label="工程目录窗口">
             <div class="window-panel project-layout">
               <aside class="project-command-rail">
                 <div class="ide-toolbar">
-                  <button class="mini-button ide-mode-toggle" data-action="project-mode-toggle" type="button" title="切换查看 / 对比模式"><img data-role="ide-mode-toggle-icon" src="./assets/icons-wuxia/diff.svg" alt="" aria-hidden="true" /><span data-role="ide-mode-toggle-label">对比</span></button>
+                  <button class="mini-button" type="button" popovertarget="project-create-menu" aria-label="新建" title="新建文件或目录"><img src="./assets/icons-wuxia/plus.svg" alt="" aria-hidden="true" />新建 ▾</button>
+                  <div class="ide-file-menu" id="project-create-menu" role="group" aria-label="新建文件或目录" popover="auto">
+                    <button type="button" data-action="project-new-file" title="新建文件"><img src="./assets/icons-wuxia/file.svg" alt="" aria-hidden="true" />新建文件</button>
+                    <button type="button" data-action="project-new-dir" title="新建目录"><img src="./assets/icons-wuxia/folder.svg" alt="" aria-hidden="true" />新建目录</button>
+                  </div>
                   <button class="mini-button" data-action="project-save" type="button" title="保存当前文件 (Ctrl+S)" disabled><img src="./assets/icons-wuxia/save.svg" alt="" aria-hidden="true" />保存</button>
-                  <button class="mini-button" data-action="project-new-file" type="button" title="新建文件"><img src="./assets/icons-wuxia/file.svg" alt="" aria-hidden="true" />文件</button>
-                  <button class="mini-button" data-action="project-new-dir" type="button" title="新建目录"><img src="./assets/icons-wuxia/folder.svg" alt="" aria-hidden="true" />目录</button>
-                  <button class="mini-button" data-action="project-rename" type="button" title="重命名当前文件或目录"><img src="./assets/icons-wuxia/rename.svg" alt="" aria-hidden="true" />重命名</button>
-                  <button class="mini-button is-danger" data-action="project-delete" type="button" title="删除当前文件或目录"><img src="./assets/icons-wuxia/delete.svg" alt="" aria-hidden="true" />删除</button>
+                  <button class="mini-button ide-mode-toggle" data-action="project-mode-toggle" type="button" title="切换查看 / 对比模式" aria-pressed="false"><img data-role="ide-mode-toggle-icon" src="./assets/icons-wuxia/diff.svg" alt="" aria-hidden="true" /><span data-role="ide-mode-toggle-label">对比</span></button>
                   <button class="mini-button" data-action="project-refresh" type="button"><img src="./assets/icons-wuxia/refresh.svg" alt="" aria-hidden="true" />刷新</button>
-                  <button class="mini-button" data-action="project-symbol-index" type="button" title="增量构建符号索引"><img src="./assets/icons-wuxia/search.svg" alt="" aria-hidden="true" />索引</button>
-                  <input class="ide-omni-search" data-role="ide-omni-search" type="search" placeholder="搜文件 @函数 :行号" spellcheck="false" autocomplete="off" />
+                  <button class="mini-button" type="button" popovertarget="project-entry-menu" aria-label="文件操作" title="重命名或删除选中的文件或目录">文件操作 ▾</button>
+                  <div class="ide-file-menu" id="project-entry-menu" role="group" aria-label="选中项操作" popover="auto">
+                    <p data-role="project-entry-target"></p>
+                    <button type="button" data-action="project-rename" title="重命名当前文件或目录"><img src="./assets/icons-wuxia/rename.svg" alt="" aria-hidden="true" />重命名</button>
+                    <button type="button" class="is-danger" data-action="project-delete" title="删除当前文件或目录"><img src="./assets/icons-wuxia/delete.svg" alt="" aria-hidden="true" />删除…</button>
+                  </div>
+                  <div class="ide-search-row">
+                    <input class="ide-omni-search" data-role="ide-omni-search" type="search" aria-label="搜索文件、函数或行号" placeholder="搜文件 @函数 :行号" spellcheck="false" autocomplete="off" />
+                    <button class="mini-button" data-action="project-symbol-index" type="button" title="增量构建符号索引"><img src="./assets/icons-wuxia/search.svg" alt="" aria-hidden="true" />更新索引</button>
+                  </div>
                 </div>
-                <p class="ide-index-status" data-role="project-symbol-index-status">符号索引尚未手动刷新。</p>
+                <p class="ide-index-status" data-role="project-symbol-index-status" aria-live="polite" hidden></p>
                 <p class="ide-operation-status" data-role="ide-operation-status" aria-live="polite">编辑器已就绪。</p>
                 <div class="ide-diff-paths" data-role="ide-diff-paths" hidden>
                   <span class="ide-diff-left-label" data-role="ide-diff-left-label">—</span>
-                  <input class="ide-diff-right" data-role="ide-diff-right" placeholder="右侧文件路径，回车对比" spellcheck="false" autocomplete="off" />
+                  <input class="ide-diff-right" data-role="ide-diff-right" aria-label="右侧文件路径，回车对比" placeholder="右侧文件路径，回车对比" spellcheck="false" autocomplete="off" />
                 </div>
                 <div class="ide-omni-host">
                   <div class="ide-omni-results" data-role="ide-omni-results" role="listbox" hidden></div>
@@ -154,7 +179,7 @@
                   <span data-role="lsp-preview-position" hidden>1:1</span>
                 </div>
                 <div class="ide-preview-body">
-                  <pre class="file-preview-text" data-role="project-file-preview">从左侧目录树选择文件预览；快捷键：Ctrl+P 搜文件 · @ 搜符号 · :行号 跳转。</pre>
+                  <pre class="file-preview-text" data-role="project-file-preview">选择文件即可预览或编辑。Ctrl+P 搜文件 · @ 搜符号 · :行号 跳转</pre>
                   <aside class="ide-outline" data-role="ide-outline" aria-label="符号大纲">
                     <header class="ide-outline-head"><strong>大纲</strong><span data-role="ide-outline-count">0</span></header>
                     <div class="ide-outline-list" data-role="ide-outline-list"><div class="ide-outline-empty">选择文件查看符号大纲。</div></div>
@@ -167,7 +192,15 @@
 
           <article class="workbench-window settings-workbench-window" data-window-id="settings" data-window-theme="engine-room" aria-label="设置窗口">
             <div class="window-panel settings-layout">
-              <section class="settings-section" data-role="unified-model-settings" aria-label="统一模型会话参数"></section>
+              <nav class="panel-switcher settings-switcher" aria-label="设置分类">
+                <button type="button" data-settings-view="model" aria-pressed="true" aria-controls="settings-model">模型会话</button>
+                <button type="button" data-window-target="local-model" aria-pressed="false" title="管理 coolzhu-model 启停和模型文件" aria-label="本地模型服务">模型服务</button>
+                <button type="button" data-lm-open="vision">视觉工具</button>
+                <button type="button" data-lm-open="memory">记忆设置</button>
+                <button type="button" data-settings-wechat title="管理微信连接">微信连接</button>
+                <button class="quick-rail-update" data-window-target="app-update" type="button" aria-pressed="false">软件更新</button>
+              </nav>
+              <section class="settings-section" data-role="unified-model-settings" aria-label="统一模型会话参数" id="settings-model"></section>
               <section class="settings-section session-settings" hidden>
                 <h2>会话生命周期 · 与发送对象独立</h2>
                 <div data-role="session-extra-controls" class="session-extra-controls"></div>
@@ -263,11 +296,11 @@
                   <article class="tool-inventory-row" data-tool-inventory="local-model">
                     <span class="tool-inventory-icon"><img src="./assets/icons-wuxia/model-scroll.svg" alt="" /></span>
                     <span class="tool-inventory-copy">
-                      <strong>本地模型服务 <small>（8GB 显存单活跃）</small></strong>
-                      <small>视觉（UI-DETR/ShowUI）・本地文本推理</small>
+                      <strong>本地模型服务</strong>
+                      <small>coolzhu-model · 本地文本推理</small>
                     </span>
-                    <b class="tool-inventory-status is-online" data-bind="tools.localModel">加载中</b>
-                    <button type="button" class="mini-button" data-action="tool-inventory-manage" data-tool-target="local-model" aria-expanded="false">管理</button>
+                    <b class="tool-inventory-status" data-bind="tools.localModel">未检查</b>
+                    <button type="button" class="mini-button" data-window-target="local-model" aria-pressed="false">本地模型</button>
                   </article>
                   <article class="tool-inventory-row" data-tool-inventory="cli">
                     <span class="tool-inventory-icon"><img src="./assets/icons-wuxia/terminal.svg" alt="" /></span>
@@ -320,11 +353,6 @@
                   <div class="tool-legacy-head">
                     <strong data-role="tool-legacy-title">工具管理详情</strong>
                     <button type="button" class="mini-button" data-action="tool-inventory-manage" data-tool-target="close">收起</button>
-                  </div>
-                  <div class="tool-legacy-section" data-tool-detail="local-model">
-                    <div class="local-models-switch" data-role="local-models">
-                      <div class="local-models-title">本地模型服务加载中…</div>
-                    </div>
                   </div>
                   <div class="tool-legacy-section" data-tool-detail="catalog">
                     <div class="tool-catalog" data-role="tool-catalog">
@@ -470,7 +498,7 @@
                 <section class="clawbot-private-operations clawbot-segment-panel" data-clawbot-segment="private" aria-label="私聊文件与任务管理" hidden>
                   <label class="clawbot-switch-field clawbot-private-delivery-toggle">
                     <input data-role="clawbot-command-deliver" type="checkbox" />
-                    <span>将本机执行结果同步回传到当前私聊联系人</span>
+                    <span>文件和任务操作完成后，回传结果给当前私聊联系人</span>
                   </label>
                   <section class="clawbot-private-file-panel" aria-label="私聊文件读写">
                     <header class="clawbot-subsection-head">
@@ -491,7 +519,7 @@
                     <div class="clawbot-private-actions">
                       <button class="mini-button" data-action="clawbot-file-list" type="button">列出目录</button>
                       <button class="mini-button" data-action="clawbot-file-info" type="button">文件信息</button>
-                      <button class="mini-button is-primary-control" data-action="clawbot-file-get" type="button">读取并回传</button>
+                      <button class="mini-button is-primary-control" data-action="clawbot-file-get" type="button">读取文件</button>
                       <button class="mini-button" data-action="clawbot-file-write" type="button">写入文本</button>
                     </div>
                     <pre data-role="clawbot-file-result">选择已绑定的私聊联系人后，可在这里执行文件命令。</pre>
@@ -522,14 +550,17 @@
                   <div><strong>联系人绑定</strong><small>将微信私聊映射到聊天室与模型会话</small></div>
                   <button class="mini-button" data-action="clawbot-save-binding" type="button"><img src="./assets/icons-wuxia/save.svg" alt="" />保存绑定</button>
                 </header>
+                <p class="connection-feedback" data-role="clawbot-binding-feedback" role="status" hidden></p>
                 <div class="clawbot-binding-form" aria-label="微信连接绑定编辑表单">
                   <label class="config-field">
                     <span>微信账号</span>
-                    <input data-role="clawbot-account-id" placeholder="wx-main" autocomplete="off" />
+                    <input data-role="clawbot-account-id" placeholder="wx-main" autocomplete="off" required aria-describedby="wx-account-error" />
+                    <small id="wx-account-error" hidden>请填写微信账号</small>
                   </label>
                   <label class="config-field">
                     <span>私聊联系人 ID</span>
-                    <input data-role="clawbot-peer-id" placeholder="peer-openid" autocomplete="off" />
+                    <input data-role="clawbot-peer-id" placeholder="peer-openid" autocomplete="off" required aria-describedby="wx-peer-error" />
+                    <small id="wx-peer-error" hidden>请填写私聊联系人 ID</small>
                   </label>
                   <label class="config-field">
                     <span>显示名称</span>
@@ -577,8 +608,8 @@
                   </div>
                 </section>
                 <details class="clawbot-card clawbot-debug-drawer">
-                  <summary><span>诊断与事件</span><b>安全预演 / 事件预览</b></summary>
-                  <section class="clawbot-debug-section clawbot-command-runner" aria-label="命令安全预演">
+                  <summary><span>诊断与事件</span><b>命令预览与执行</b></summary>
+                  <section class="clawbot-debug-section clawbot-command-runner" aria-label="微信命令">
                     <label class="config-field">
                       <span>账号</span>
                       <input data-role="clawbot-command-account" placeholder="wx-main" autocomplete="off" />
@@ -591,12 +622,16 @@
                       <span>命令文本</span>
                       <input data-role="clawbot-command-text" placeholder="/room room-project-a" autocomplete="off" />
                     </label>
-                    <button class="mini-button" data-action="clawbot-apply-command" type="button"><img src="./assets/icons-wuxia/send.svg" alt="" />应用命令</button>
-                    <pre data-role="clawbot-command-result">等待命令。本机执行不会伪造微信入站消息，也不会重复投递到连接服务。</pre>
+                    <div class="clawbot-command-actions">
+                      <label><input type="checkbox" data-role="clawbot-diagnostic-deliver" /> 回传结果到微信</label>
+                      <button class="mini-button" data-action="clawbot-preview-command" type="button">仅预览</button>
+                      <button class="mini-button" data-action="clawbot-apply-command" type="button">在本机执行</button>
+                    </div>
+                    <pre data-role="clawbot-command-result" role="status">仅预览会在本地解析命令，不执行操作或回传微信。</pre>
                   </section>
                   <section class="clawbot-debug-section clawbot-event-card" aria-label="事件预览">
                     <header class="clawbot-subsection-head"><div><span>事件预览</span><small>入站</small></div></header>
-                    <pre data-role="clawbot-preview-output">保存绑定或应用命令后会在这里显示最新结果。</pre>
+                    <pre data-role="clawbot-preview-output">保存绑定或执行命令后会在这里显示最新结果。</pre>
                   </section>
                 </details>
               </aside>
@@ -624,21 +659,18 @@
                   </div>
                 </section>
                 <section class="chat-compact-actions" data-sidebar-group="chat-actions">
-                  <header><strong>聊天室操作</strong></header>
+                  <header><strong>聊天室</strong><span data-role="chat-room-count">0 个聊天室</span></header>
                   <div class="chat-sidebar-actions">
                     <button class="link-button" data-action="chat-room-new" data-label="新建" type="button" aria-label="新建聊天室" title="新建聊天室"><img src="./assets/icons-wuxia/plus.svg" alt="" aria-hidden="true" /><span>新建</span></button>
-                    <button class="link-button" data-action="chat-room-rename" data-label="重命名" type="button" aria-label="重命名聊天室" title="重命名聊天室"><img src="./assets/icons-wuxia/rename.svg" alt="" aria-hidden="true" /><span>重命名</span></button>
-                    <button class="link-button" data-action="chat-room-delete" data-label="删除" type="button" aria-label="删除聊天室" title="删除聊天室"><img src="./assets/icons-wuxia/delete.svg" alt="" aria-hidden="true" /><span>删除</span></button>
                   </div>
                 </section>
                 <section class="chat-sidebar-group chat-room-selector" data-sidebar-group="conversation-list" aria-label="聊天室切换">
-                  <header><strong>会话导航</strong><span data-role="chat-room-count">0 个会话</span></header>
                   <div class="chat-room-select-wrap">
                     <label class="chat-room-search-field">
                       <img src="./assets/icons-wuxia/search.svg" alt="" aria-hidden="true" />
                       <input data-role="chat-room-search" type="search" aria-label="搜索聊天室" placeholder="搜索聊天室" autocomplete="off" spellcheck="false" />
                     </label>
-                    <span class="chat-room-dropdown" data-role="chat-room-list" role="listbox"></span>
+                    <div class="chat-room-dropdown" data-role="chat-room-list" role="list" aria-label="聊天室列表"></div>
                   </div>
                 </section>
                 <details class="chat-sidebar-group chat-sidebar-advanced" data-sidebar-group="advanced-config">
@@ -690,7 +722,7 @@
                             </div>
                           </article>
                           <article class="auth-tier-card auth-tier-full task-full-access" data-auth-mode-card="full-access">
-                            <p class="auth-tier-desc">授权范围为当前聊天室；配置随聊天室保存，并在下次启动时恢复。</p>
+                            <p class="auth-tier-desc">完全访问仅对当前聊天室生效，应用重启后需重新确认。</p>
                             <header class="auth-tier-head"><img src="./assets/icons-wuxia/shield.svg" alt="" /><strong>完全访问</strong></header>
                             <p class="auth-tier-desc auth-tier-warn">高风险会话级授权；进程重启或到期后失效，也可随时手动撤销。</p>
                             <div class="auth-tier-actions">
@@ -726,21 +758,8 @@
                   </div>
                 </div>
                 <section class="chat-panel">
-                  <div class="chat-history-toolbar"><button data-action="chat-history-open" type="button">搜索 / 消息索引</button><button data-action="code-graph-open" type="button" aria-expanded="false" aria-controls="code-graph-popover">代码图谱</button><button data-action="chat-todos-open" type="button" aria-expanded="false" aria-controls="chat-todos-popover">任务清单<span data-role="chat-todos-badge" hidden></span></button><button data-role="chat-usage-meter" type="button" aria-label="当前聊天室用量明细">用量加载中</button><button data-role="preview-tabs-reopen" type="button" hidden>预览标签</button><button data-role="chat-return-latest" type="button" hidden>回到最新消息</button>
-                    <div id="code-graph-popover" class="code-graph-popover" data-role="code-graph-popover" hidden>
-                      <header><strong>目录代码图谱</strong><span data-role="code-graph-status">索引状态读取中…</span></header>
-                      <div class="code-graph-actions">
-                        <button data-action="code-graph-rebuild" type="button">更新索引</button>
-                        <label class="code-graph-inject-toggle" title="发送消息时自动检索图谱并注入上下文"><input type="checkbox" data-role="code-graph-inject" checked /> 检索记忆注入</label>
-                        <button data-action="code-graph-close" type="button">关闭</button>
-                      </div>
-                      <input data-role="code-graph-query" type="search" placeholder="符号 / 文件名检索…" autocomplete="off" />
-                      <ul class="code-graph-results" data-role="code-graph-results"></ul>
-                    </div>
-                    <div id="chat-todos-popover" class="chat-todos-popover" data-role="chat-todos-popover" hidden>
-                      <header><strong>任务清单</strong><span data-role="chat-todos-summary"></span><button data-action="chat-todos-close" type="button">关闭</button></header>
-                      <div class="chat-todos-list" data-role="chat-todos-list"></div>
-                    </div>
+                  <div class="chat-history-toolbar"><button data-action="chat-history-open" type="button">搜索 / 消息索引</button><button data-action="code-graph-open" type="button" aria-expanded="false" aria-controls="code-graph-popover">代码图谱</button><button data-action="chat-todos-open" type="button" aria-expanded="false" aria-controls="chat-todos-popover">本聊待办<span data-role="chat-todos-badge" hidden></span></button><button data-role="chat-usage-meter" type="button" aria-label="当前聊天室用量明细">用量加载中</button><button data-role="preview-tabs-reopen" type="button" hidden>预览标签</button><button data-role="chat-return-latest" type="button" hidden>回到最新消息</button>
+                    <button type="button" data-action="chat-view-toggle" title="暂时隐藏已显示的消息，随时可以恢复" aria-pressed="false">清屏</button>
                   </div>
                   <div class="message-list" data-role="chat-message-list" data-chat-window-lines="50">
                     <div class="chat-message-empty-state" data-role="chat-message-empty-state" role="status">
@@ -756,26 +775,43 @@
                   <div class="chat-activity-summary"><span data-role="chat-activity-label" role="status">正在思考…</span><time data-role="chat-turn-time"></time><button type="button" class="run-activity-follow" data-role="chat-activity-follow" data-icon-only="true" aria-label="暂停跟随" title="暂停跟随" aria-pressed="false" hidden><img class="wuxia-icon-only run-follow-pause" src="./assets/icons-wuxia/pause.svg" alt="" aria-hidden="true" /><img class="wuxia-icon-only run-follow-resume" src="./assets/icons-wuxia/chevron.svg" alt="" aria-hidden="true" /></button></div>
                   <pre class="chat-activity-stream" data-role="chat-activity-stream" aria-live="off" aria-label="当前过程摘要，可暂停跟随和选择复制" tabindex="0"></pre>
                 </section>
+                <div class="chat-recipients" aria-label="聊天室发送对象" role="group">
+                  <button type="button" data-role="chat-members-toggle" aria-controls="chat-right-panel-collaboration" aria-expanded="false">
+                    <img src="./assets/icons-wuxia/branch.svg" alt="" />成员 <span data-role="chat-members-count">0</span>
+                  </button>
+                  <div class="chat-member-shortcuts" data-role="chat-member-shortcuts" role="group" aria-label="快捷选择发送对象"></div>
+                  <button type="button" class="chat-recipient-current" data-role="chat-recipient-current" aria-haspopup="dialog" title="选择发送对象">
+                    <span data-role="chat-recipient-label">发给</span>
+                    <strong data-role="chat-recipient-names" aria-live="polite">选择会话</strong>
+                    <img src="./assets/icons-wuxia/chevron.svg" alt="" />
+                  </button>
+                  <button type="button" class="chat-stop-reply" data-action="stop-reply" hidden title="停止当前回复，保留下一条草稿">
+                    <span aria-hidden="true"></span><span data-role="stop-reply-label">停止回复</span>
+                  </button>
+                </div>
                 <footer class="composer">
+                  <div class="composer-notice" role="status" data-role="composer-notice" hidden></div>
+                  <div class="composer-delivery" data-role="composer-delivery" aria-live="polite" hidden></div>
                   <div class="composer-attachments" data-role="composer-attachments" aria-live="polite"></div>
-                  <div class="composer-references" data-role="composer-references" aria-live="polite"></div>
+          <div class="composer-references" data-role="composer-references" role="group" aria-label="已选消息操作" hidden></div>
                   <button class="composer-attach" data-action="composer-attach" data-icon-only="true" type="button" aria-label="选择附件" title="选择附件">
                     <img src="./assets/icons-wuxia/upload.svg" alt="" />
                   </button>
                   <input data-role="composer-file-input" type="file" hidden multiple />
-                  <input value="" placeholder="输入消息，按 Enter 发送；/ 命令：/session 选会话 · /clear 清屏 · /delete 序号" data-role="message-input" />
-                  <div class="assist-popover" data-role="composer-assist-popover" role="listbox" aria-label="命令与会话联想" hidden></div>
-                  <button class="send is-primary-control" data-action="send-message" type="button"><img src="./assets/icons-wuxia/send.svg" alt="" />发送</button>
-                  <button data-action="stt-dictate" type="button" title="语音输入：说话→自动识别并发送，大模型回复自动朗读"><img src="./assets/icons-wuxia/microphone.svg" alt="" />语音输入</button>
+                  <textarea rows="1" placeholder="输入消息，/ 查看命令" data-role="message-input" aria-label="输入消息" aria-describedby="composer-help" aria-controls="composer-assist" aria-autocomplete="list"></textarea>
+                  <div class="assist-popover" id="composer-assist" data-role="composer-assist-popover" role="listbox" aria-label="命令与会话联想" hidden></div>
+                  <button data-action="stt-dictate" type="button" title="开始听写，识别后插入光标处" aria-label="开始听写" aria-pressed="false"><img src="./assets/icons-wuxia/microphone.svg" alt="" /><span>听写</span></button>
+                  <button class="send is-primary-control" data-action="send-message" type="button" title="发送消息（Enter）"><img src="./assets/icons-wuxia/send.svg" alt="" /><span>发送</span></button>
+                  <small id="composer-help">Enter 发送 · Shift + Enter 换行<span> · / 查看命令 · Tab 补全</span><span class="composer-sr-only">　/session 选会话，/hide 暂时清屏，/clear 清空记录，/delete 按序号删除。删除前均需确认。</span></small>
                 </footer>
               </div>
-              <div class="chat-rail-resizer chat-rail-resizer-right" data-role="chat-right-rail-resizer" role="separator" aria-label="调整扩展栏宽度" aria-controls="chat-right-rail" aria-orientation="vertical" aria-valuemin="240" aria-valuemax="760" aria-valuenow="480" tabindex="0"></div>
+              <div class="chat-rail-resizer chat-rail-resizer-right" data-role="chat-right-rail-resizer" data-width-limit="760" role="separator" aria-label="调整扩展栏宽度" aria-controls="chat-right-rail" aria-orientation="vertical" aria-valuemin="240" aria-valuemax="760" aria-valuenow="480" tabindex="0"></div>
               <aside id="chat-right-rail" class="chat-right-rail" data-role="chat-right-rail" aria-labelledby="chat-right-rail-title">
                 <header class="chat-right-rail-heading">
                   <img class="chat-right-agent-avatar" src="./assets/avatars/brand-v1/generic.png" alt="" />
                   <div class="chat-right-rail-heading-copy" data-role="chat-right-rail-heading-copy">
                     <span data-role="chat-right-rail-kicker">协作阵列</span>
-                    <strong id="chat-right-rail-title" data-role="chat-right-rail-title">Agent 与任务链</strong>
+                    <strong id="chat-right-rail-title" data-role="chat-right-rail-title">聊天室成员</strong>
                   </div>
                   <button class="chat-rail-overlay-close chat-right-overlay-close" data-action="chat-right-rail-toggle" type="button" aria-controls="chat-right-rail" aria-expanded="true" aria-label="隐藏扩展栏" title="收起扩展栏">
                     <img src="./assets/icons-wuxia/stop.svg" alt="" aria-hidden="true" />
@@ -783,7 +819,7 @@
                 </header>
                 <div class="chat-right-tabs" data-role="chat-right-tabs" role="tablist" aria-label="协作侧栏视图">
                   <button id="chat-right-tab-collaboration" class="chat-right-tab is-active" type="button" role="tab" data-right-tab="collaboration" aria-selected="true" aria-controls="chat-right-panel-collaboration" tabindex="0">
-                    <img src="./assets/icons-wuxia/branch.svg" alt="" aria-hidden="true" /><span>协作</span><b class="chat-right-tab-badge" data-role="chat-right-roster-count" hidden></b>
+                    <img src="./assets/icons-wuxia/branch.svg" alt="" aria-hidden="true" /><span>成员</span><b class="chat-right-tab-badge" data-role="chat-right-roster-count" hidden></b>
                   </button>
                   <button id="chat-right-tab-tasks" class="chat-right-tab" type="button" role="tab" data-right-tab="tasks" aria-selected="false" aria-controls="chat-right-panel-tasks" tabindex="-1">
                     <img src="./assets/icons-wuxia/tasks.svg" alt="" aria-hidden="true" /><span>任务</span><b class="chat-right-tab-badge" data-role="chat-right-handoff-count" hidden></b>
@@ -799,8 +835,8 @@
                 <div class="chat-right-panels" data-role="chat-right-panels">
                   <section id="chat-right-panel-collaboration" class="chat-right-panel chat-right-collaboration-panel" data-right-panel="collaboration" role="tabpanel" aria-labelledby="chat-right-tab-collaboration" tabindex="0">
                     <section class="chat-sidebar-group chat-sidebar-channels" data-sidebar-group="channel-models">
-                      <header><strong>协作 Agent</strong></header>
-                      <div class="chat-roster-strip" data-role="chat-roster" aria-live="polite"></div>
+                      <header class="chat-members-header"><span>可发送会话 · 点头像选人</span><button type="button" data-role="chat-members-more" aria-haspopup="dialog">多选</button></header>
+                      <div class="chat-roster-strip" data-role="chat-roster" role="group" aria-label="当前工程会话"></div>
                     </section>
                   </section>
                   <section id="chat-right-panel-executions" class="chat-right-panel execution-panel" data-right-panel="executions" role="tabpanel" aria-labelledby="chat-right-tab-executions" tabindex="0" hidden></section>
@@ -875,13 +911,10 @@
                           <strong data-role="chat-tool-host-title">选择工具</strong>
                         </div>
                         <div class="chat-tool-host-actions">
-                          <button class="chat-tool-host-action" data-action="chat-tool-back" type="button" aria-label="返回右栏协作视图" title="返回此前的右栏视图">
-                            <img src="./assets/icons-wuxia/chevron.svg" alt="" aria-hidden="true" />
-                            <span>返回</span>
-                          </button>
+                          <button class="chat-tool-host-action" data-action="chat-tool-back" type="button" hidden>返回</button>
                           <button class="chat-tool-host-action" data-action="chat-tool-close" type="button" aria-label="关闭当前工具" title="关闭当前工具并回到聊天室">
                             <img src="./assets/icons-wuxia/stop.svg" alt="" aria-hidden="true" />
-                            <span>关闭</span>
+                            <span hidden>关闭页面</span>
                           </button>
                         </div>
                       </header>
@@ -929,25 +962,74 @@
           </div></article>
 
           <article class="workbench-window" data-window-id="history" aria-label="聊天记录搜索与索引">
-            <div class="chat-insights-panel"><h2>聊天记录</h2><label>搜索当前聊天室的全部历史<input data-role="chat-history-query" type="search" placeholder="搜索内容或发言人" /></label><p data-role="chat-history-count" role="status"></p><div data-role="chat-history-results"></div><button data-role="chat-history-more" type="button" hidden>加载更多记录</button></div>
+            <div class="chat-insights-panel history-panel">
+              <div class="history-search">
+                <label for="chat-history-query">搜索当前聊天室</label>
+                <input id="chat-history-query" data-role="chat-history-query" type="search" placeholder="内容或发言人" autocomplete="off" aria-controls="chat-history-results" aria-describedby="chat-history-count" />
+                <button data-role="chat-history-clear" type="button" hidden>清除搜索</button>
+                <p data-role="chat-history-count" role="status"></p>
+              </div>
+              <div id="chat-history-results" data-role="chat-history-results" aria-label="聊天记录列表" role="region"></div>
+              <button data-role="chat-history-more" type="button" hidden>加载更多记录</button>
+            </div>
           </article>
           <article class="workbench-window" data-window-id="usage" aria-label="Token 用量统计">
-            <div class="chat-insights-panel"><h2>统计信息</h2><div class="usage-filters"><label>范围<select data-role="usage-scope"><option value="room">当前聊天室</option><option value="workspace">当前工程</option></select></label><label>时间<select data-role="usage-period"><option value="0">全部时间</option><option value="24">最近 24 小时</option><option value="168">最近 7 天</option><option value="720">最近 30 天</option></select></label><label>明细<select data-role="usage-group"><option value="session">按会话</option><option value="time">按小时</option></select></label><label>聊天栏显示<select data-role="usage-meter-mode"><option value="both">总量与速率</option><option value="total">仅总量</option><option value="rate">仅速率</option><option value="hidden">隐藏</option></select></label></div><button data-role="chat-usage-refresh" type="button">刷新统计</button><div data-role="chat-usage-list"></div><small data-role="chat-usage-note"></small></div>
+<div class="chat-insights-panel usage-panel">
+              <h2>统计信息</h2>
+              <header class="usage-toolbar">
+                <div class="usage-heading">
+                  <strong data-role="usage-context"></strong>
+                  <button data-role="chat-usage-refresh" type="button" title="刷新统计" aria-label="刷新统计">刷新统计</button>
+                </div>
+                <div class="usage-filters">
+                  <label>统计范围<select data-role="usage-scope">
+                    <option value="room">当前聊天室</option>
+                    <option value="workspace">当前工程</option>
+                  </select></label>
+                  <label>时间范围<select data-role="usage-period">
+                    <option value="0">全部时间</option>
+                    <option value="24">最近 24 小时</option>
+                    <option value="168">最近 7 天</option>
+                    <option value="720">最近 30 天</option>
+                  </select></label>
+                </div>
+              </header>
+              <p class="usage-status" data-role="usage-status" role="status" hidden></p>
+              <div data-role="chat-usage-list"></div>
+              <section class="usage-details" data-role="usage-details" hidden>
+                <div class="usage-heading">
+                  <h3>用量明细</h3>
+                  <select data-role="usage-group" aria-label="明细分组">
+                    <option value="session">按会话</option>
+                    <option value="time">按小时（UTC）</option>
+                  </select>
+                </div>
+                <div data-role="usage-rows"></div>
+              </section>
+              <small data-role="chat-usage-note"></small>
+              <label class="usage-preference">聊天栏显示<select data-role="usage-meter-mode">
+                <option value="both">总量与速率</option>
+                <option value="total">仅总量</option>
+                <option value="rate">仅速率</option>
+                <option value="hidden">隐藏</option>
+              </select></label>
+              <small>聊天栏始终显示当前聊天室的累计用量。</small>
+            </div>
           </article>
           <article class="workbench-window browser-workbench-window" data-window-id="browser" data-window-theme="observatory" aria-label="浏览器窗口">
             <div class="window-panel browser-window-panel">
               <section class="browser-window-toolbar" aria-label="浏览器导航">
                 <button class="mini-button" data-action="browser-window-back" type="button"><img src="./assets/icons-wuxia/chevron.svg" alt="" />后退</button>
                 <button class="mini-button" data-action="browser-window-forward" type="button"><img src="./assets/icons-wuxia/chevron.svg" alt="" />前进</button>
-                <input data-role="browser-window-input" type="search" placeholder="搜索或输入 URL" />
-                <button class="mini-button is-primary-control" data-action="browser-window-go" type="button"><img src="./assets/icons-wuxia/search.svg" alt="" />打开</button>
+                <input data-role="browser-window-input" data-tool-focus type="search" aria-label="搜索或输入网址" placeholder="搜索或输入网址" spellcheck="false" autocomplete="off" />
+                <button class="mini-button is-primary-control" data-action="browser-window-go" type="button" title="打开网址或搜索关键词（Enter）">打开</button>
                 <button class="mini-button" data-action="browser-window-reload" type="button"><img src="./assets/icons-wuxia/refresh.svg" alt="" />刷新</button>
-                <button class="mini-button" data-action="browser-window-stop" type="button"><img src="./assets/icons-wuxia/stop.svg" alt="" />停止</button>
+                <button class="mini-button" data-action="browser-window-stop" type="button" aria-label="停止加载" title="停止加载"><span aria-hidden="true"></span>停止</button>
               </section>
               <section class="browser-window-body">
                 <iframe class="browser-window-frame" data-role="browser-window-frame" title="浏览器预览" sandbox="allow-forms allow-scripts allow-same-origin allow-popups"></iframe>
-                <aside class="browser-window-status" data-role="browser-window-status">
-                  输入网址或关键词，在右侧浏览器打开。
+                <aside class="browser-window-status" data-role="browser-window-status" role="status">
+                  输入网址或关键词，按 Enter 打开。
                 </aside>
               </section>
             </div>
@@ -957,105 +1039,227 @@
             <div class="terminal-console-shell">
               <div class="window-panel terminal-window-panel">
                 <div class="terminal-window-toolbar">
-                  <span data-role="terminal-window-status">终端尚未启动</span>
+                  <span data-role="terminal-window-status" role="status">终端尚未启动</span>
                   <div class="terminal-window-controls">
-                    <button class="mini-button" data-action="terminal-window-interrupt" type="button" title="中断当前命令">中断</button>
-                    <button class="mini-button" data-action="terminal-window-close" type="button" title="关闭终端">关闭</button>
+                    <button class="mini-button" data-action="terminal-window-interrupt" type="button" disabled>中断</button>
+                    <button class="mini-button" data-action="terminal-window-close" type="button" disabled>结束终端</button>
                   </div>
                 </div>
-                <pre class="terminal-window-output" data-role="terminal-window-output">启动后可在当前工程目录运行 PowerShell 命令。</pre>
+                <pre class="terminal-window-output" data-role="terminal-window-output" tabindex="0" aria-label="终端输出">启动后可在当前工程目录运行 PowerShell 命令。</pre>
                 <section class="terminal-window-command" aria-label="交互式 PowerShell 命令">
-                  <label class="terminal-command-input"><span>PS</span><textarea data-role="terminal-command" spellcheck="false" placeholder="输入 PowerShell 命令"></textarea></label>
-                  <button class="pixel-button wide is-primary-control" data-action="terminal-window-run" type="button"><img src="./assets/icons-wuxia/terminal.svg" alt="" />运行</button>
-                  <button class="mini-button terminal-clear-inline" data-action="terminal-window-clear" type="button" title="清空当前显示"><img src="./assets/icons-wuxia/delete.svg" alt="" /></button>
+                  <label class="terminal-command-input"><span>PS</span><textarea data-role="terminal-command" data-tool-focus aria-label="PowerShell 命令" aria-describedby="terminal-key-hint" spellcheck="false" placeholder="输入命令"></textarea></label>
+                  <span id="terminal-key-hint">Enter 运行 · Shift+Enter 换行</span>
+                  <button class="mini-button terminal-clear-inline" data-action="terminal-window-clear" type="button" title="清屏，只清空当前显示，保留命令和终端进程" disabled>清屏</button>
+                  <button class="pixel-button is-primary-control" data-action="terminal-window-run" type="button" title="启动 PowerShell">启动</button>
                 </section>
               </div>
             </div>
           </article>
 
-          <article class="workbench-window catalog-workbench-window" data-window-id="skills" aria-label="SKILL 目录">
+          <article class="workbench-window catalog-workbench-window" data-window-id="skills" aria-label="技能目录">
             <div class="window-panel workspace-content-panel quick-catalog-panel">
-              <div class="workspace-panel-toolbar"><strong>SKILL 目录</strong><input data-role="skills-search" aria-label="搜索技能" placeholder="搜索名称、描述或来源"><button data-action="skills-create" type="button">创建 SKILL</button><button data-action="skills-install-bundle" type="button">安装 Superpowers</button><button data-action="skills-install-local" type="button">从本地安装</button><button data-action="skills-catalog-refresh" type="button">刷新目录</button></div>
-              <p class="quick-panel-intro">查看当前工程的 SKILL 内容，选用后进入普通聊天的工作指引。</p>
+              <div class="catalog-toolbar">
+                <div class="catalog-query">
+                  <input type="search" data-role="skills-search" aria-label="搜索技能" placeholder="搜索名称、描述或来源" autocomplete="off" />
+                  <button data-action="skills-catalog-refresh" type="button">刷新目录</button>
+                </div>
+                <div class="catalog-scope">
+                  <label><span>适用会话</span><select data-catalog-session aria-label="技能适用会话"></select></label>
+                  <label><span>筛选状态</span><select data-catalog-filter aria-label="技能筛选状态">
+                    <option value="all">全部技能</option>
+                    <option value="enabled">已启用</option>
+                    <option value="ready">此会话可调用</option>
+                    <option value="blocked">暂不可用</option>
+                  </select></label>
+                </div>
+                <div class="catalog-shortcuts">
+                  <button type="button" data-catalog-settings>工具设置</button>
+                  <button data-action="skills-create" type="button">创建技能</button>
+                  <details class="catalog-install"><summary>安装技能</summary>
+                    <div>
+                      <button data-action="skills-install-local" type="button">从本地安装</button>
+                      <button data-action="skills-install-bundle" type="button">安装 Superpowers</button>
+                    </div>
+                  </details>
+                  <details class="catalog-explain">
+                    <summary>说明</summary>
+                    <p class="catalog-hint">技能按会话启用。切换这里的会话不会更改聊天发送对象。需要加载技能正文时，请在工具设置中核对模型工具调用。</p>
+                  </details>
+                </div>
+              </div>
               <p data-role="skills-catalog-status" role="status">尚未读取目录。</p>
               <div class="quick-catalog-list" data-role="skills-catalog-list"></div>
             </div>
           </article>
           <article class="workbench-window catalog-workbench-window" data-window-id="plugin-market" aria-label="插件市场">
             <div class="window-panel workspace-content-panel quick-catalog-panel">
-              <div class="workspace-panel-toolbar"><strong>插件市场</strong><button data-action="plugin-market-refresh" type="button">刷新目录</button></div>
-              <section class="ms-section" aria-label="Devin 账号">
-                <h3>Devin 账号</h3>
-                <p class="ms-hint">登录后可在 Agent 的模型设置中获取账号模型。</p>
-                <div data-role="devin-account-panel"></div>
+              <nav class="panel-switcher" aria-label="插件目录">
+                <button type="button" data-catalog-view="local" aria-pressed="true" aria-controls="catalog-local">本地插件</button>
+                <button type="button" data-catalog-view="community" aria-pressed="false" aria-controls="catalog-community">社区目录</button>
+              </nav>
+              <section id="catalog-local" data-role="plugin-market-local" aria-label="本地插件">
+                <div class="catalog-toolbar">
+                  <div class="catalog-query">
+                    <input type="search" data-role="plugin-market-search" aria-label="搜索本地插件" placeholder="搜索名称、描述或来源" autocomplete="off" />
+                    <button data-action="plugin-market-refresh" type="button">刷新目录</button>
+                  </div>
+                  <div class="catalog-scope">
+                    <label><span>适用会话</span><select data-catalog-session aria-label="插件适用会话"></select></label>
+                    <label><span>筛选状态</span><select data-catalog-filter aria-label="插件筛选状态">
+                      <option value="all">全部插件</option>
+                      <option value="installed">已安装</option>
+                      <option value="enabled">已启用</option>
+                      <option value="ready">此会话可调用</option>
+                      <option value="blocked">暂不可用</option>
+                    </select></label>
+                  </div>
+                  <div class="catalog-shortcuts">
+                    <button type="button" data-catalog-settings>工具设置</button>
+                    <details class="catalog-explain">
+                      <summary>说明</summary>
+                      <p class="catalog-hint">插件按工程管理。可调用状态按所选会话和当前聊天室核对，执行仍需授权。更改这里的会话不会改变聊天发送对象。</p>
+                    </details>
+                  </div>
+                </div>
+                <p data-role="plugin-market-status" role="status">尚未读取目录。</p>
+                <div class="quick-catalog-list" data-role="plugin-market-list"></div>
               </section>
-              <p class="quick-panel-intro">浏览、安装和管理 DSH 社区插件。安装后先启用，再在模型配置中选择需要的工具。</p>
-              <section class="dsh-market" data-role="dsh-market-root" aria-label="DSH 社区目录">
-                <header class="dsh-market-heading"><strong>DSH 社区目录</strong><small>来源：awesome-dsh-plugin.com</small></header>
+              <section class="dsh-market" data-role="dsh-market-root" id="catalog-community" hidden aria-label="DSH 社区目录">
+                <header class="dsh-market-heading"><strong>DSH 社区目录</strong><small>awesome-dsh-plugin.com</small>
+                  <button type="button" data-action="dsh-market-reload">刷新社区</button>
+                </header>
                 <div class="dsh-market-controls">
                   <label><span>搜索插件</span><input data-role="dsh-market-search" type="search" maxlength="160" placeholder="名称、作者或描述" /></label>
                   <label><span>分类</span><select data-role="dsh-market-category"><option value="">全部分类</option></select></label>
                   <button data-action="dsh-market-search" type="button">搜索</button>
                 </div>
-                <p data-role="dsh-market-status" role="status">打开市场后读取远程目录。</p>
+                <p data-role="dsh-market-status" role="status">选择社区目录后读取远程插件。</p>
                 <div class="dsh-market-list" data-role="dsh-market-list"></div>
                 <div class="dsh-market-pagination"><button data-action="dsh-market-prev" type="button">上一页</button><span data-role="dsh-market-page">—</span><button data-action="dsh-market-next" type="button">下一页</button></div>
               </section>
-              <h3 class="dsh-market-local-heading">当前工程原生插件</h3>
-              <details class="devin-plugin-panel dsh-market" data-role="devin-plugin-panel">
-                <summary>Devin 云会话 · 配置与手动测试</summary>
-                <p>通过官方 API 连接独立的云端 Agent 会话。模型选择与思考程度以 Devin 官方界面的实际能力为准；公开 API 未提供对应参数。其它参数沿用官方默认。</p>
-                <form data-role="devin-config-form" class="dsh-market-controls">
-                  <label><span>启用云会话插件</span><input data-role="devin-enabled" type="checkbox" /></label>
-                  <label><span>组织 ID</span><input data-role="devin-org" placeholder="org-…" maxlength="180" autocomplete="off" /></label>
-                  <label><span>Agent 模式（不是模型 ID）</span><select data-role="devin-mode"><option value="">官方默认</option><option value="normal">Normal</option><option value="fast">Fast</option><option value="lite">Lite</option><option value="ultra">Ultra</option><option value="fusion">Fusion</option></select></label>
-                  <label><span>API Key · 留空保留已存值</span><input data-role="devin-key" type="password" maxlength="4096" autocomplete="new-password" placeholder="随机占位值等待本人替换" /></label>
-                  <button data-action="devin-save" type="submit">保存配置</button><button data-action="devin-refresh" type="button">刷新</button>
-                </form>
-                <p data-role="devin-status" role="status">展开后读取当前工程配置；占位密钥不会发送到网络。</p>
-                <label>当前工程已绑定的云会话<select data-role="devin-session"><option value="">尚未选择</option></select></label>
-                <label>消息或新任务<textarea data-role="devin-text" rows="3" maxlength="65536" placeholder="填写发送到 Devin 的内容；新建会话可能消耗 ACU"></textarea></label>
-                <div class="dsh-market-controls"><button data-action="devin-create" type="button">创建云会话</button><button data-action="devin-send" type="button">发送消息</button><button data-action="devin-get" type="button">读取状态</button><button data-action="devin-messages" type="button">读取消息</button><button data-action="devin-next" type="button" disabled>下一页消息</button><button data-action="devin-open" type="button">打开官方会话</button></div>
-                <details><summary>关联官网已有会话（用于恢复结果未知的创建）</summary><input data-role="devin-bind-id" placeholder="devin-…" maxlength="180" /><button data-action="devin-bind" type="button">验证并关联</button></details>
-                <p data-role="devin-result" role="status"></p>
-                <div data-role="devin-output" class="devin-plugin-output"></div>
-              </details>
-              <div class="quick-catalog-facts"><span>目录状态：<b data-role="plugin-market-directory-state">尚未读取</b></span><span>已安装状态：<b data-role="plugin-market-installed-state">暂无可核验清单</b></span></div>
-              <p data-role="plugin-market-status" role="status">尚未读取目录。</p>
-              <div class="quick-catalog-list" data-role="plugin-market-list"></div>
             </div>
           </article>
-          <article class="workbench-window app-update-workbench-window" data-window-id="app-update" aria-label="升级更新">
+          <article class="workbench-window local-model-window" data-window-id="local-model" aria-label="服务设置">
+            <div class="window-panel workspace-content-panel lm-panel" data-role="local-models">
+              <nav class="lm-navigation" aria-label="服务分类">
+                <button type="button" data-lm-tab="chat" aria-pressed="true">模型服务</button>
+                <button type="button" data-lm-tab="vision" aria-pressed="false">视觉工具</button>
+                <button type="button" data-lm-tab="memory" aria-pressed="false">记忆设置</button>
+              </nav>
+              <header class="lm-heading">
+                <h2 id="lm-name" data-lm="name">coolzhu-model</h2>
+                  <button type="button" data-lm="refresh" data-tool-focus aria-label="刷新服务状态" title="刷新服务状态">
+                    <img src="./assets/icons-wuxia/refresh.svg" alt="" /><span>刷新</span>
+                  </button>
+              </header>
+              <div class="lm-response" data-lm="response" hidden>
+                <p role="status" data-lm="notice"></p>
+                <details data-lm="report" hidden><summary>查看服务返回信息</summary><p data-lm="report-text"></p></details>
+              </div>
+              <section class="lm-service" data-lm-page="chat" aria-labelledby="lm-name">
+                <div class="lm-power">
+                  <div><span class="lm-state" data-lm="state" role="status">正在检查</span><small data-lm="chat-info">本地文本推理</small></div>
+                  <button type="button" role="switch" aria-checked="false" aria-label="coolzhu-model 服务开关" aria-describedby="lm-guidance" data-lm="toggle" disabled>
+                    <span data-lm="toggle-label">启动服务</span><i aria-hidden="true"></i>
+                  </button>
+                </div>
+                <p id="lm-guidance" data-lm="guidance"></p>
+              </section>
+              <section class="lm-file" data-lm-page="chat" aria-labelledby="lm-file-title">
+                <div class="lm-heading">
+                  <h3 id="lm-file-title"><label for="lm-path">模型文件</label></h3>
+                  <span data-lm="file-state"></span>
+                </div>
+                <bdi data-lm="file-name" hidden></bdi>
+                <input id="lm-path" data-role="local-model-path" type="text" spellcheck="false" autocomplete="off" placeholder="输入 .gguf 文件路径" aria-describedby="lm-path-hint" disabled />
+                <div class="lm-file-actions">
+                  <button type="button" data-lm="pick" disabled>选择文件</button>
+                  <button type="button" data-lm="undo" hidden>撤销</button>
+                  <button type="button" data-lm="save" disabled>保存路径</button>
+                </div>
+                <p id="lm-path-hint" data-lm="path-hint">选择 GGUF 文件后，保存到当前工程。</p>
+              </section>
+              <section class="lm-address" data-lm-page="chat" aria-label="本地连接">
+                <h3>接口地址</h3>
+                <div><code data-lm="endpoint">—</code><button type="button" data-lm="copy" disabled>复制地址</button></div>
+                <button type="button" data-lm="settings">前往模型会话 <span aria-hidden="true">→</span></button>
+              </section>
+              <section class="lm-service" data-lm-page="vision" aria-labelledby="lm-showui" hidden>
+                <h3 id="lm-showui">界面定位 · ShowUI</h3>
+                <div class="lm-power">
+                  <div><span class="lm-state" data-lm="showui-state" role="status"></span><small data-lm="showui-info"></small></div>
+                  <button type="button" role="switch" aria-checked="false" aria-label="ShowUI 服务开关" aria-describedby="showui-hint" data-lm-toggle="showui" data-lm="showui" disabled>
+                    <span data-lm="showui-label">启动服务</span><i aria-hidden="true"></i>
+                  </button>
+                </div>
+                <p id="showui-hint" data-lm="showui-hint"></p>
+              </section>
+              <section class="lm-service" data-lm-page="vision" aria-labelledby="lm-uidetr" hidden>
+                <h3 id="lm-uidetr">元素检测 · UI-DETR</h3>
+                <div class="lm-power">
+                  <div><span class="lm-state" data-lm="uidetr-state" role="status"></span><small data-lm="uidetr-info"></small></div>
+                  <button type="button" role="switch" aria-checked="false" aria-label="UI-DETR 服务开关" aria-describedby="uidetr-hint" data-lm-toggle="uidetr" data-lm="uidetr" disabled>
+                    <span data-lm="uidetr-label">启动服务</span><i aria-hidden="true"></i>
+                  </button>
+                </div>
+                <p id="uidetr-hint" data-lm="uidetr-hint"></p>
+              </section>
+              <p data-lm-page="vision" data-lm="policy" hidden></p>
+              <section class="lm-service" data-lm-page="memory" aria-labelledby="lm-memory-heading" hidden>
+                <div class="lm-heading">
+                  <h3 id="lm-memory-heading">语义记忆</h3>
+                  <span class="lm-state" data-lm="memory-state" role="status"></span>
+                </div>
+                <dl class="lm-attributes">
+                  <dt>嵌入模型</dt><dd data-lm="memory-model"></dd>
+                  <dt>服务地址</dt><dd data-lm="memory-endpoint"></dd>
+                  <dt>最近请求</dt><dd data-lm="memory-time"></dd>
+                </dl>
+                <p data-lm="memory-hint"></p>
+              </section>
+              <section data-lm-page="memory" hidden>
+                <h3>当前工程配置</h3>
+                <p>语义记忆使用工程配置中的嵌入服务。地址只显示主机和端口，刷新不会发送记忆内容。</p>
+                <button type="button" data-lm="records">查看记忆与召回设置</button>
+              </section>
+            </div>
+          </article>
+          <article class="workbench-window app-update-workbench-window" data-window-id="app-update" aria-label="软件更新">
             <div class="window-panel workspace-content-panel app-update-panel">
-              <div class="workspace-panel-toolbar"><strong>升级更新</strong></div>
-              <p class="quick-panel-intro">检查官方正式发布版本。检查不会下载、安装或重启应用。</p>
-              <dl class="app-update-facts">
-                <div><dt>当前版本</dt><dd data-role="app-update-current-version">正在读取…</dd></div>
-                <div><dt>安装渠道</dt><dd data-role="app-update-channel">—</dd></div>
-                <div><dt>最新正式版本</dt><dd data-role="app-update-latest-version">—</dd></div>
-                <div><dt>上次检查</dt><dd data-role="app-update-checked-at">尚未检查</dd></div>
-              </dl>
               <p class="app-update-state" data-role="app-update-state" role="status">正在读取更新状态…</p>
-              <p class="app-update-message" data-role="app-update-message"></p>
-              <div class="app-update-actions"><button data-action="app-update-check" type="button">检查更新</button><a data-role="app-update-release" target="_blank" rel="noopener noreferrer" hidden>查看正式发布页</a></div>
-              <small class="app-update-scope">当前仅提供版本检查与发布页入口；应用内下载安装尚未提供。</small>
+              <div class="app-update-content" tabindex="0" role="region" aria-label="版本信息">
+                <p class="app-update-message" data-role="app-update-message"></p>
+                <dl class="app-update-facts">
+                  <div><dt>当前版本</dt><dd data-role="app-update-current-version">正在读取…</dd></div>
+                  <div><dt>最新正式版</dt><dd data-role="app-update-latest-version">尚未确认</dd></div>
+                  <div><dt>安装渠道</dt><dd data-role="app-update-channel">—</dd></div>
+                  <div><dt>上次检查</dt><dd data-role="app-update-checked-at">尚未检查</dd></div>
+                </dl>
+                <small class="app-update-scope" id="app-update-scope">检查只查询官方发布信息，不会下载、安装或重启应用。</small>
+              </div>
+              <footer class="app-update-actions">
+                <a data-role="app-update-release" target="_blank" rel="noopener noreferrer" title="在新窗口查看官方发布页" hidden>查看发布页 ↗</a>
+                <button data-action="app-update-check" class="is-primary-control" aria-describedby="app-update-scope" type="button">检查更新</button>
+              </footer>
             </div>
           </article>
           <article class="workbench-window tasks-workbench-window" data-window-id="tasks" data-window-theme="vault-access" aria-label="任务与授权窗口">
             <div class="window-panel task-window-panel">
               <div class="task-permission-layout">
                 <section class="task-permission-column task-pending-column" aria-label="目标与计划任务">
-                  <section class="task-window-section goal-role-consult goal-consult-management" aria-label="目标创建与列表">
+                  <section class="task-window-section goal-role-consult goal-consult-management" data-role="goal-management" aria-label="目标创建与列表">
                     <header>
                       <div>
                         <strong>目标任务</strong>
-                        <span><b data-bind="tasks.goalCount">0</b> 个目标 · 创建后可规划、派发、暂停和审批。</span>
+                        <span><b data-bind="tasks.goalCount">0</b> 个目标</span>
                       </div>
+                      <button type="button" data-role="goal-refresh">刷新</button>
                     </header>
                     <div class="task-goal-create">
-                      <input data-role="goal-consult-title" type="text" maxlength="240" placeholder="输入目标，例如：完成项目回归测试并生成安装包" />
+                      <input data-role="goal-consult-title" type="text" maxlength="240" aria-label="目标标题" placeholder="输入目标，例如完成项目回归测试" />
                       <button class="mini-button is-primary-control" data-action="goal-create" type="button"><img src="./assets/icons-wuxia/plus.svg" alt="" />创建目标</button>
                     </div>
+                    <div data-role="goal-create-feedback" role="status" hidden></div>
                     <div class="goal-consult-list task-window-scroll" data-role="goal-consult-list">
                       <div class="task-window-empty">暂无目标。创建后可查看阶段和运行状态。</div>
                     </div>
@@ -1074,6 +1278,7 @@
                       <label><span>执行者</span><select data-goal-role-assignment="implementer"></select></label>
                       <label><span>验证者</span><select data-goal-role-assignment="verifier"></select></label>
                     </div>
+                    <div data-role="goal-role-feedback" role="status" hidden></div>
                   </section>
                   <section class="task-window-section fusion-team-section" data-role="fusion-team-section" aria-label="Fusion Team 模型聚合">
                     <header>
@@ -1146,30 +1351,73 @@
                     </div>
                   </details>
                   <section class="task-window-section task-window-schedules task-window-schedules-always-open" data-role="task-schedule-section" aria-label="定时任务">
-                    <header class="task-window-section-head compact task-schedule-section-head">
-                      <img src="./assets/icons-wuxia/tasks.svg" alt="" />
-                      <div>
-                        <h2>定时任务</h2>
-                        <p>轮询任务或目标阶段推进。</p>
+                    <div data-role="schedule-list-view">
+                      <header class="task-schedule-section-head">
+                        <h2 data-role="schedule-count" aria-live="polite">计划列表</h2>
+                        <button type="button" data-role="task-schedule-refresh">刷新</button>
+                        <button type="button" data-role="task-schedule-new" aria-controls="schedule-editor">新建计划</button>
+                      </header>
+                      <div class="schedule-filters" data-role="task-schedule-filters" role="search" aria-label="筛选定时任务">
+                        <input type="search" data-role="task-schedule-search" aria-label="搜索计划内容、会话、聊天室或目标" placeholder="搜索内容、会话、聊天室或目标" autocomplete="off" />
+                        <select data-role="task-schedule-grant" aria-label="按权限筛选">
+                          <option value="">全部权限</option>
+                          <option value="extra">有额外授权</option>
+                          <option value="full-access">完全访问</option>
+                          <option value="external-files">外部文件</option>
+                          <option value="none">无额外授权</option>
+                        </select>
+                        <select data-role="task-schedule-state" aria-label="按执行状态筛选">
+                          <option value="">全部状态</option>
+                          <option value="due">到期可执行</option>
+                          <option value="review">待核对</option>
+                          <option value="upcoming">未到期</option>
+                          <option value="executed">已执行</option>
+                          <option value="error">有异常</option>
+                        </select>
+                        <button type="button" data-role="task-schedule-clear" disabled>清除筛选</button>
                       </div>
-                      <b data-bind="tasks.scheduleDue">0 待执行</b>
-                    </header>
+                      <div class="schedule-list-heading" data-role="task-schedule-operations">
+                        <b data-bind="tasks.scheduleDue">0 项可执行</b>
+                        <button class="mini-button" data-action="task-schedule-run-due" type="button" disabled>运行全部到期任务（0）</button>
+                      </div>
+                      <small data-role="task-schedule-scope" hidden>筛选只影响列表和手动运行，自动调度照常进行。</small>
+                      <div data-role="schedule-list-feedback" role="status" hidden></div>
+                      <div class="task-window-scroll task-schedule-list" data-role="task-schedule-list">
+                        <div class="task-window-empty">暂无定时任务。</div>
+                      </div>
+                    </div>
+                    <div id="schedule-editor" data-role="schedule-editor" hidden>
+                      <header class="task-schedule-section-head">
+                        <button type="button" data-role="task-schedule-back">返回列表</button>
+                        <h2>新建计划</h2>
+                      </header>
                       <div class="task-schedule-create">
                         <div class="task-schedule-main-grid">
-                          <select data-role="task-schedule-session"></select>
-                          <select data-role="task-schedule-task-kind" title="任务类型：轮询型每次发送相同内容；目标推进型逐阶段推进绑定目标，完成后自动停止">
-                            <option value="poll">轮询型</option>
-                            <option value="goal">目标推进型</option>
-                          </select>
-                          <select data-role="task-schedule-goal" title="绑定目标（目标推进型）" hidden></select>
+                          <div class="task-schedule-field">
+                            <label for="schedule-session" data-role="task-schedule-session-label">执行会话</label>
+                            <select id="schedule-session" data-role="task-schedule-session"></select>
+                          </div>
+                          <div class="task-schedule-field">
+                            <label for="schedule-task-kind">任务类型</label>
+                            <select id="schedule-task-kind" data-role="task-schedule-task-kind" title="轮询型每次发送相同内容，目标推进型逐阶段推进绑定目标，完成后自动停止">
+                              <option value="poll">轮询型</option>
+                              <option value="goal">目标推进型</option>
+                            </select>
+                          </div>
+                          <select data-role="task-schedule-goal" aria-label="绑定目标" title="绑定目标（目标推进型）" hidden></select>
+                          <div data-role="task-schedule-goal-tools" hidden>
+                            <button data-role="task-schedule-new-goal" type="button" aria-haspopup="dialog">新建并绑定目标</button>
+                            <button data-role="task-schedule-open-goal" type="button" aria-controls="task-pane-goals" hidden>查看阶段与角色</button>
+                            <small data-role="task-schedule-goal-hint"></small>
+                          </div>
                           <select data-role="task-schedule-room" aria-label="定时任务结果聊天室" title="结果固定发送到此聊天室，复用该聊天室的会话上下文"></select>
-                          <select data-role="task-schedule-kind" title="计划类型">
+                          <select data-role="task-schedule-kind" aria-label="重复方式" title="计划类型">
                             <option value="daily">每天</option>
                             <option value="weekly">每周</option>
                             <option value="once">一次性</option>
                             <option value="interval">自定义间隔</option>
                           </select>
-                          <input data-role="task-schedule-wall-time" type="time" value="10:00" title="触发时刻" />
+                          <input data-role="task-schedule-wall-time" type="time" value="10:00" title="触发时刻" aria-label="触发时刻" />
                           <div class="task-schedule-weekdays" data-role="task-schedule-weekdays" hidden>
                             <label><input type="checkbox" value="1" checked /> 一</label>
                             <label><input type="checkbox" value="2" checked /> 二</label>
@@ -1179,30 +1427,37 @@
                             <label><input type="checkbox" value="6" /> 六</label>
                             <label><input type="checkbox" value="0" /> 日</label>
                           </div>
-                          <input data-role="task-schedule-time" type="datetime-local" hidden />
-                          <input data-role="task-schedule-interval-min" type="number" min="1" value="60" placeholder="间隔(分钟)" hidden />
+                          <input data-role="task-schedule-time" type="datetime-local" aria-label="执行日期与时间" hidden />
+                          <input data-role="task-schedule-interval-min" type="number" min="1" value="60" placeholder="间隔(分钟)" aria-label="间隔分钟" hidden />
                         </div>
                         <div class="task-schedule-content-row">
-                          <textarea data-role="task-schedule-content" placeholder="发送给目标会话的任务内容"></textarea>
+                          <textarea data-role="task-schedule-content" aria-label="任务内容" placeholder="发送给目标会话的任务内容"></textarea>
                         </div>
+                        <div class="task-schedule-permissions" data-role="task-schedule-permissions">
+                          <span>额外权限</span>
+                          <label><input data-role="task-schedule-permission-full" type="checkbox" /> 完全访问</label>
+                          <label><input data-role="task-schedule-permission-files" type="checkbox" /> 外部文件</label>
+                        </div>
+                        <small data-role="task-schedule-files-hint" hidden>外部文件仅作为标记保存，不会单独授予文件访问权限。</small>
+                        <div data-role="schedule-other-room" hidden>将发往其他聊天室 <button type="button" data-action="schedule-follow-room">改为当前聊天室</button></div>
                         <div class="task-schedule-footer-row">
-                          <div class="task-schedule-permissions">
-                            <label><input data-role="task-schedule-permission-full" type="checkbox" checked /> 完全访问</label>
-                            <label><input data-role="task-schedule-permission-files" type="checkbox" checked /> 外部文件</label>
-                          </div>
+                          <div data-role="schedule-summary" aria-live="polite"></div>
+                          <div id="schedule-feedback" data-role="schedule-feedback" role="status" hidden></div>
                           <div class="task-schedule-actions">
-                            <button class="mini-button" data-action="task-schedule-create" type="button">添加</button>
-                            <button class="mini-button" data-action="task-schedule-run-due" type="button">运行到期</button>
+                            <button class="mini-button" data-action="task-schedule-reset" type="button">重置</button>
+                            <button class="mini-button is-primary-control" data-action="task-schedule-create" type="button">创建定时任务</button>
                           </div>
                         </div>
+                      </div>
+                    </div>
+                    <details class="schedule-options">
+                        <summary>调度设置</summary>
                         <div class="task-schedule-relay-config">
                           <label title="接力式群发：单会话超时秒数，超时则跳过、待后续会话完成后重试一次（5-600）">接力超时(秒)<input data-role="task-schedule-relay-timeout" type="number" min="5" max="600" step="5" value="120" /></label>
                           <button class="mini-button" data-action="task-schedule-relay-timeout-save" type="button">保存超时</button>
                         </div>
-                      </div>
-                      <div class="task-window-scroll task-schedule-list" data-role="task-schedule-list">
-                        <div class="task-window-empty">暂无定时任务。</div>
-                      </div>
+                        <div data-role="relay-feedback" role="status" hidden></div>
+                    </details>
                   </section>
                   <details class="task-window-section task-runtime-supervision" aria-label="运行监督">
                     <summary class="task-window-section-head compact">
@@ -1346,6 +1601,7 @@
                   <option value="polluted">污染隔离</option>
                 </select></label>
                 <button class="mini-button memory-window-refresh" data-action="memory-window-refresh" type="button"><img src="./assets/icons-wuxia/refresh.svg" alt="" />刷新</button>
+                <button class="mini-button" data-lm-open="memory" type="button">记忆设置</button>
               </section>
               <section class="memory-window-insights" data-role="memory-window-insights" aria-label="记忆摘要">
                 <article><span>总数</span><strong data-role="memory-summary-total">0</strong></article>
@@ -1432,8 +1688,8 @@
             <div class="window-panel vision-window-layout">
               <section class="vision-command-rail" aria-label="视觉操作区">
                 <div class="showui-service-control vision-showui-service-control" data-role="showui-service-control">
-                  <span data-bind="showui.serviceStatus">ShowUI 状态未知</span>
-                  <button class="showui-service-toggle" data-role="showui-service-toggle" data-action="showui-service-toggle" type="button" aria-pressed="false">启动</button>
+                  <span>界面定位与元素检测</span>
+                  <button class="mini-button" data-action="open-vision-tools" data-lm-open="vision" type="button">视觉工具</button>
                 </div>
                 <article class="vision-window-action-card" data-vision-command="capture">
                   <h2><img src="./assets/icons-wuxia/camera.svg" alt="" />屏幕采集</h2>
@@ -1556,5 +1812,128 @@
       </aside>
     </main>
     <script type="module" src="./assets/bamboo-banner-wind.js"></script>
+    <dialog class="console-action-review schedule-goal-dialog" data-role="schedule-goal-dialog" aria-labelledby="schedule-goal-title" aria-describedby="schedule-goal-room schedule-goal-hint">
+      <form>
+        <h2 id="schedule-goal-title">新建并绑定目标</h2>
+        <p id="schedule-goal-room"></p>
+        <label>目标标题<input name="title" type="text" maxlength="240" autocomplete="off" required /></label>
+        <p id="schedule-goal-hint">目标将单独保存并选入当前草稿。返回后仍需点击「创建定时任务」。</p>
+        <p data-role="schedule-goal-feedback" role="alert" hidden></p>
+        <footer>
+          <button type="button">取消</button>
+          <button type="submit">创建并绑定</button>
+        </footer>
+      </form>
+    </dialog>
+    <dialog class="console-action-review chat-room-manager" data-role="chat-room-manager" aria-labelledby="room-manager-title" aria-describedby="room-manager-hint">
+      <form>
+        <h2 id="room-manager-title">管理聊天室</h2>
+        <p id="room-manager-hint"></p>
+        <label>聊天室名称<input name="name" type="text" autocomplete="off" required /></label>
+        <p role="alert" hidden></p>
+        <footer>
+          <button data-action="chat-room-delete" data-label="删除" type="button" aria-label="删除聊天室" title="删除聊天室"><img src="./assets/icons-wuxia/delete.svg" alt="" aria-hidden="true" /><span>删除</span></button>
+          <button type="button" data-role="room-manager-cancel">取消</button>
+          <button data-action="chat-room-rename" data-label="重命名" type="submit" aria-label="重命名聊天室" title="重命名聊天室"><img src="./assets/icons-wuxia/rename.svg" alt="" aria-hidden="true" /><span>重命名</span></button>
+        </footer>
+      </form>
+    </dialog>
+    <section id="code-graph-popover" class="chat-tool-popover code-graph-popover" data-role="code-graph-popover" role="dialog" aria-labelledby="code-graph-title" hidden>
+      <header>
+        <h2 id="code-graph-title">代码图谱</h2>
+        <button class="chat-popover-close" data-action="code-graph-close" type="button" title="关闭代码图谱（Esc）" aria-label="关闭代码图谱">×</button>
+      </header>
+      <div class="code-graph-search">
+        <input data-role="code-graph-query" type="search" aria-label="搜索工程符号或文件名" placeholder="搜索工程符号或文件名" aria-controls="code-graph-results" autocomplete="off" spellcheck="false" />
+        <button data-action="code-graph-rebuild" type="button" title="扫描当前工程并更新符号索引">更新索引</button>
+      </div>
+      <div class="chat-popover-feedback">
+        <span data-role="code-graph-status" role="status">正在读取索引…</span>
+        <button data-role="code-graph-retry" type="button" hidden>重试</button>
+      </div>
+      <ul class="code-graph-results" id="code-graph-results" data-role="code-graph-results" aria-label="工程搜索结果"></ul>
+      <label class="code-graph-inject-toggle">
+        <input type="checkbox" data-role="code-graph-inject" disabled />
+        发送消息时自动附上相关代码索引
+      </label>
+    </section>
+    <section id="chat-todos-popover" class="chat-tool-popover chat-todos-popover" data-role="chat-todos-popover" role="dialog" aria-labelledby="chat-todos-title" hidden>
+      <header>
+        <h2 id="chat-todos-title">本聊待办</h2>
+        <span data-role="chat-todos-summary" role="status"></span>
+        <button class="chat-popover-close" data-action="chat-todos-close" type="button" title="关闭本聊待办（Esc）" aria-label="关闭本聊待办">×</button>
+      </header>
+      <div class="chat-todos-filters" role="group" aria-label="按完成状态筛选">
+        <button data-todo-filter="all" type="button" aria-pressed="true">全部</button>
+        <button data-todo-filter="open" type="button" aria-pressed="false">未完成</button>
+        <button data-todo-filter="completed" type="button" aria-pressed="false">已完成</button>
+      </div>
+      <div class="chat-popover-feedback" data-role="chat-todos-feedback" hidden>
+        <span data-role="chat-todos-status" role="status"></span>
+        <button data-role="chat-todos-retry" type="button" hidden>重试</button>
+      </div>
+      <div class="chat-todos-list" data-role="chat-todos-list" tabindex="0" role="region" aria-label="会话待办列表"></div>
+    </section>
+    <template id="project-file-review">
+      <dialog class="console-action-review project-file-dialog" aria-labelledby="project-file-title" aria-describedby="project-file-hint">
+        <form novalidate>
+          <h2 id="project-file-title"></h2>
+          <div class="project-file-body">
+            <div class="project-file-path"><span></span><bdi dir="auto"></bdi></div>
+            <label class="project-file-name" hidden>
+              <span></span>
+              <input type="text" autocomplete="off" spellcheck="false" aria-describedby="project-file-error">
+            </label>
+            <div class="project-file-path" hidden><span>目标路径</span><bdi dir="auto"></bdi></div>
+            <p id="project-file-hint"></p>
+            <details hidden><summary></summary><ul></ul></details>
+            <label class="project-file-discard" hidden><input type="checkbox"><span></span></label>
+            <p id="project-file-error" role="alert"></p>
+          </div>
+          <footer>
+            <button type="button" value="cancel" autofocus>取消</button>
+            <button type="button" value="discard" hidden>放弃更改</button>
+            <button type="submit" value="accept"></button>
+          </footer>
+        </form>
+      </dialog>
+    </template>
+    <template id="workspace-picker">
+      <div class="workspace-current">
+        <div><small>当前工程</small><strong data-role="workspace-current-name"></strong></div>
+        <button type="button" data-role="workspace-files">浏览文件</button>
+      </div>
+      <div class="workspace-modes" role="group" aria-label="工程操作">
+        <button type="button" data-workspace-mode="recent" aria-pressed="true">最近工程</button>
+        <button type="button" data-workspace-mode="open" aria-pressed="false">打开目录</button>
+        <button type="button" data-workspace-mode="create" aria-pressed="false">新建工程</button>
+      </div>
+      <div class="workspace-search">
+        <input type="search" aria-label="搜索最近工程" placeholder="搜索工程名或路径" autocomplete="off" spellcheck="false" />
+        <span data-role="workspace-count" role="status"></span>
+      </div>
+      <div class="workspace-recents" role="group" aria-label="最近工程列表"></div>
+      <div class="workspace-path-form" hidden>
+        <label for="workspace-picker-path">工程目录路径</label>
+        <input id="workspace-picker-path" type="text" autocomplete="off" spellcheck="false" aria-describedby="workspace-path-help" />
+        <p id="workspace-path-help"></p>
+        <button type="button" data-role="workspace-apply">切换目录</button>
+      </div>
+      <div class="workspace-message" hidden>
+        <p role="status"></p>
+        <button type="button" data-role="workspace-allow" hidden>授权此目录…</button>
+      </div>
+    </template>
+    <template id="chat-member-picker">
+      <dialog class="chat-member-picker" role="dialog" aria-modal="true" aria-labelledby="chat-member-picker-title">
+        <h2 id="chat-member-picker-title">选择发送对象</h2>
+        <div class="chat-member-choices"></div>
+        <p role="status"></p>
+        <footer>
+          <button type="button" value="cancel">取消</button>
+          <button type="button" value="confirm">确认选择</button>
+        </footer>
+      </dialog>
+    </template>
   </body>
 </html>

@@ -21,6 +21,8 @@ class El {
   get textContent() { return this._text + this.children.map((c) => c.textContent || "").join(""); }
   append(...nodes) { this.children.push(...nodes); }
   replaceChildren(...nodes) { this.children = [...nodes]; }
+  contains(node) { return node === this || this.children.some(child => child.contains(node)); }
+  focus() { this.focused = true; }
   setAttribute(name, value) { this.attributes[name] = String(value); }
 }
 const walk = (el, fn) => { for (const child of el.children) { fn(child); walk(child, fn); } };
@@ -148,5 +150,109 @@ test("跨workspace迟到的旧响应不重绘当前卡片列表", async () => {
   assert.equal(cards.length, 1);
   assert.match(cards[0].textContent, /swe-2-max \/ s-w2/);
   assert.equal(cardAvatars(panel.list())[0], "./assets/avatars/brand-v1/generic.png");
+  panel.api.dispose();
+});
+
+const action = (root, text) => findAll(root, el => el.tagName === "BUTTON" && el.textContent === text)[0];
+const respond = (call, data) => call.resolve({ok:true,json:async()=>data});
+test("执行列表无变化时保留卡片和按钮，状态变化才更新，无结果可一键清除筛选", async () => {
+  const task=item("old",{source:"goal_phase",summary:"核对需求"},{status:"completed"});
+  const panel=buildPanel({executions:[task,item("new",{source:"scheduled"})]});
+  await flush();
+  const initial=action(panel.list(),"详情与轨迹");
+  await panel.api.refresh();
+  assert.equal(action(panel.list(),"详情与轨迹"),initial);
+  task.status="failed";task.error="样例错误";
+  await panel.api.refresh();
+  assert.match(panel.list().textContent,/样例错误/);
+  const [source,state]=findAll(panel.root,el=>el.tagName==="SELECT");
+  const clear=action(panel.root,"清除筛选");
+  assert.equal(clear.hidden,true);
+  source.value="goal_phase";state.value="completed";state.onchange();
+  assert.match(panel.list().textContent,/没有符合筛选条件/);assert.equal(clear.hidden,false);
+  clear.onclick();
+  assert.equal(clear.hidden,true);assert.equal(source.value,"");assert.equal(state.value,"");
+  assert.equal(source.focused,true);assert.equal(panel.list().children.length,2);
+  state.value="failed";state.onchange();assert.equal(panel.list().children.length,1);
+  panel.setScope("w2");panel.emitWorkspaceChanged();await flush();
+  assert.equal(state.value,"");assert.equal(clear.hidden,true);assert.equal(panel.list().children.length,2);
+  panel.api.dispose();
+});
+
+test("后台执行来源与状态可叠加，查看详情后返回原卡片且筛选不丢", async () => {
+  const report = item("report/1", {source:"goal_phase",summary:"验收报告"}, {run_id:"run-1", result:"已整理"});
+  const panel = buildPanel({executions:[
+    report, item("other",{source:"scheduled"}), item("failed",{source:"goal_phase"},{status:"failed"}),
+  ]});
+  await flush();
+  const [source,state] = findAll(panel.root,el=>el.tagName==="SELECT");
+  source.value="goal_phase"; source.onchange();
+  state.value="completed"; state.onchange();
+  assert.equal(panel.list().children.length,1);
+  assert.match(panel.list().textContent,/验收报告/);
+  const show = action(panel.list(),"详情与轨迹");
+  panel.root.scrollTop=160;
+  show.onclick(); await flush();
+  assert.equal(panel.fetches.at(-1).url,"/api/executions/report%2F1");
+  respond(panel.fetches.at(-1),report); await flush();
+  assert.equal(panel.list().hidden,true);
+  assert.equal(panel.root.scrollTop,0);
+  const detail=panel.root.children[4];
+  assert.equal(action(detail,"返回执行列表").focused,true);
+  assert.match(detail.textContent,/已整理/);
+  const before=panel.fetches.length;
+  await panel.api.refresh();
+  assert.equal(panel.fetches.length,before);
+  const trace=action(detail,"查看运行轨迹");
+  const pending=trace.onclick();await flush();
+  respond(panel.fetches.at(-1),{runs:[{run_id:"other",summary:"其他记录"},{run_id:"run-1",summary:"命中原执行"}]});
+  await pending;
+  assert.match(detail.textContent,/命中原执行/);assert.doesNotMatch(detail.textContent,/其他记录/);
+  action(detail,"返回执行列表").onclick();
+  assert.equal(panel.root.scrollTop,160);assert.equal(show.focused,true);
+  await flush();
+  assert.equal(source.value,"goal_phase");assert.equal(state.value,"completed");
+  assert.equal(panel.list().children.length,1);
+  assert.equal(detail.hidden,true);
+  panel.api.dispose();
+});
+
+test("不同执行详情的响应倒序返回时只打开最后一项，切换工程立即收起详情", async () => {
+  const first=item("one",{summary:"先打开"}), second=item("two",{summary:"后打开"});
+  const panel=buildPanel({executions:[first,second]});await flush();
+  const buttons = findAll(panel.list(),el=>el.textContent==="详情与轨迹"&&el.tagName==="BUTTON");
+  buttons[0].onclick();buttons[1].onclick();await flush();
+  respond(panel.fetches.find(c=>c.url==="/api/executions/two"),second);await flush();
+  respond(panel.fetches.find(c=>c.url==="/api/executions/one"),first);await flush();
+  const detail=panel.root.children[4];
+  assert.match(detail.textContent,/后打开/);assert.doesNotMatch(detail.textContent,/先打开/);
+  panel.setScope("w2");panel.emitWorkspaceChanged();await flush();
+  assert.equal(detail.hidden,true);assert.equal(detail.children.length,0);
+  assert.equal(panel.list().hidden,false);
+  panel.api.dispose();
+});
+
+test("停止请求未回执时刷新仍禁止重复停止，失败后允许重试", async () => {
+  const task=item("demo",{source:"scheduled"},{status:"running",can_cancel:true});
+  const panel=buildPanel({executions:[task]});await flush();
+  const stop=action(panel.list(),"停止执行");
+  const pending=stop.onclick(); await flush();
+  const request=panel.fetches.find(c=>c.url.endsWith("/cancel"));
+  assert.equal(request.init.method,"POST");
+  assert.equal(request.init.headers["X-Coolzhu-Workspace-Id"],"id-w1");
+  await panel.api.refresh();
+  const busy=action(panel.list(),"正在停止");
+  assert.equal(busy.disabled,true);
+  await busy.onclick(); await stop.onclick();await flush();
+  assert.equal(panel.fetches.filter(c=>c.url.endsWith("/cancel")).length,1);
+  request.reject(new Error("演示失败"));await pending;
+  assert.match(panel.root.textContent,/演示失败/);
+  const retry=action(panel.list(),"停止执行"); assert.equal(retry.disabled,false);
+  const second=retry.onclick();await flush();respond(panel.fetches.at(-1),{});await second;
+  task.status="cancel_requested";await panel.api.refresh();
+  assert.equal(action(panel.list(),"正在停止").disabled,true);
+  task.status="interrupted";task.can_cancel=false;await panel.api.refresh();
+  assert.equal(action(panel.list(),"停止执行"),undefined);
+  assert.match(panel.list().textContent,/已停止等待/);
   panel.api.dispose();
 });

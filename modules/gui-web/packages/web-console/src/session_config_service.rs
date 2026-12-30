@@ -101,7 +101,7 @@ impl<'a> SessionConfigService<'a> {
             {
                 return Err(api_error(
                     StatusCode::BAD_REQUEST,
-                    "Devin 容量尚未协商，请使用模型与会话配置页查看状态。",
+                    "当前接入方式不支持手动容量设置，请查看模型会话配置。",
                 ));
             }
             let (parameters, local) = read_config(|config| {
@@ -140,7 +140,7 @@ impl<'a> SessionConfigService<'a> {
             {
                 return Err(api_error(
                     StatusCode::BAD_REQUEST,
-                    "Devin 容量尚未协商，请使用模型与会话配置页查看状态。",
+                    "当前接入方式不支持手动容量设置，请查看模型会话配置。",
                 ));
             }
             // 与统一保存沿用 store→config 顺序；响应只使用本次已发布配置。

@@ -15,12 +15,25 @@
         </svg>
       </button>
     </main>
-    <div id="startup-backend-status" hidden style="position:fixed;inset:0;display:grid;place-content:center;gap:18px;text-align:center;background:#071710;color:#ead49a;font:18px system-ui;z-index:10">
-      <p id="startup-backend-message">正在载入工程与会话…</p>
-      <button id="startup-backend-retry" hidden onclick="this.hidden=true;window.__TAURI__.core.invoke('show_console_command')">重试连接</button>
-      <button onclick="window.__TAURI__.core.invoke('quit_app')">退出</button>
+    <div id="startup-backend-status" hidden>
+      <p id="startup-backend-message" role="status">正在载入工程与会话…</p>
+      <div class="startup-actions">
+        <button type="button" id="startup-backend-retry" hidden onclick="this.hidden=true;window.__TAURI__.core.invoke('show_console_command').catch(()=>{this.hidden=false})">重试连接</button>
+        <button type="button" onclick="window.__TAURI__.core.invoke('open_startup_logs').catch(error=>document.getElementById('startup-backend-message').textContent=String(error))">打开日志目录</button>
+        <button type="button" onclick="window.__TAURI__.core.invoke('quit_app')">退出应用</button>
+      </div>
     </div>
-    <style>#startup-backend-status[hidden]{display:none!important}</style>
+    <style>
+      #startup-backend-status:not([hidden]) {
+        position:fixed; inset:0; display:grid; place-content:center; gap:18px; text-align:center;
+        padding:28px; background:#071710; color:#ead49a; font:18px system-ui; z-index:10;
+      }
+      #startup-backend-message { overflow-wrap:anywhere; }
+      .startup-actions { display:flex; flex-wrap:wrap; justify-content:center; gap:10px; }
+      .startup-actions button { border:1px solid #618871; border-radius:8px; padding:10px 18px; background:#163327; color:#e4f3e3; font:15px system-ui; cursor:pointer; }
+      .startup-actions button:focus-visible { outline:2px solid #ead49a; outline-offset:3px; }
+      #startup-backend-retry { background:#a6dfb4; color:#09281c; font-weight:600; }
+    </style>
     <!-- 同一幅卷轴展开，保留原COOLZHU字形与Q版整人姿态；不再逐字书写。 -->
     <script defer src="./scroll-startup-player.js"></script>
     <script defer src="./coolzhu-seven-letter-manifest.js"></script>

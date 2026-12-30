@@ -43,6 +43,10 @@ body.ui-3d .model-settings .ms-section { background: transparent; box-shadow: no
 .model-settings .ms-grid > label:has(.ms-optional) { display: block; }
 .model-settings .ms-grid > label:has(.ms-optional) > input { margin-top: 5px; }
 .model-settings .ms-wide { grid-column: 1 / -1; }
+.model-settings .ms-vision { display:grid; gap:9px; min-width:0; padding:12px; background:rgba(100,158,125,.09); border:1px solid var(--ms-border); border-radius:9px; }
+.model-settings .ms-vision label { display:grid; gap:5px; min-width:0; }
+.model-settings .ms-vision-actions { display:flex; flex-wrap:wrap; gap:8px; justify-content:flex-end; }
+.model-settings :is(.ms-vision small,[data-ms=projection]) { overflow-wrap:anywhere; line-height:1.65; }
 .model-settings input:not([type=checkbox]), .model-settings select, .model-settings textarea {
   width: 100%;
   min-width: 0;
@@ -176,24 +180,75 @@ body.ui-3d .ui-redesign .model-settings .ms-primary { background: linear-gradien
   .ms-heading-actions { gap:6px; }
 }
 
-/* Devin 订阅区块：图例行内放置刷新键，说明文字与操作分列对齐；插件工具逐项成行。 */
-.model-settings [data-ms="devin-rebind-row"] { display:flex; align-items:flex-start; gap:10px; }
-.model-settings [data-ms="devin-rebind-row"] > button { flex:0 0 auto; }
-.model-settings [data-ms="devin-rebind-row"] > small { flex:1; min-width:0; }
-.model-settings [data-ms="devin-plugins-label"] legend { display:flex; align-items:center; gap:8px; width:100%; font-size:13px; font-weight:650; }
-.model-settings [data-ms="devin-plugins-label"] legend button { margin-left:auto; min-height:28px; padding:2px 10px; font-size:12px; }
-.model-settings [data-ms="devin-plugin-tools"] { display:grid; gap:8px; margin:8px 0; }
-.model-settings [data-ms="devin-plugin-tools"] label.ms-checkbox { display:flex; flex-direction:row; align-items:flex-start; gap:8px; padding-top:0; min-height:0; align-self:stretch; font-weight:400; }
-.model-settings [data-ms="devin-plugin-tools"] label.ms-checkbox input { margin-top:2px; }
-.model-settings [data-ms="devin-plugin-tools"] label.ms-checkbox > span { flex:1; min-width:0; overflow-wrap:anywhere; }
-.model-settings [data-ms="devin-plugin-tools"] label.ms-checkbox small { display:block; font-size:11px; opacity:.72; }
+/* 会话接入方式始终同级。只在 API 下显示提供方选择。 */
+.model-settings .ms-access-tabs { display:grid; grid-template-columns:1.3fr 1fr 1fr; gap:4px; }
+.model-settings .ms-access-tabs:has([hidden]) { display:none; }
+.model-settings .ms-access-tabs button { padding:9px 3px; min-width:0; min-height:40px; white-space:normal; }
+.model-settings .ms-access-layout:has(.ms-providers[hidden]) { grid-template-columns:minmax(0,1fr); }
+.model-settings .ms-local { display:flex; align-items:center; flex-wrap:wrap; gap:8px; background:#153128; }
+.model-settings .ms-local [data-ms="local-state"] { color:#c5e6ce; font-size:13px; }
+.model-settings .ms-local small { flex-basis:100%; line-height:1.55; }
+.model-settings .ms-local button { margin-left:auto; }
+@container model-parameters (max-width:300px) {
+  .model-settings .ms-access-tabs { grid-template-columns:1.6fr 1fr 1fr; }
+  body.ui-3d #chat-right-rail .model-settings .ms-access-tabs button {
+    padding-inline:2px; font-size:13px; white-space:nowrap;
+  }
+  .model-settings .ms-local button { width:100%; }
+}
 
-.task-hub-tabs,.usage-filters {display:flex;gap:10px;flex-wrap:wrap;margin:12px 0 20px}
+.task-hub-tabs {display:flex;gap:10px;flex-wrap:wrap;margin:12px 0 20px}
 .task-hub-tabs button[aria-selected="true"] {background:#294437;color:#f0d591;border-color:#b79956}
 [data-task-pane][hidden] {display:none!important}
 [data-task-pane] pre {white-space:pre-wrap;overflow-wrap:anywhere;max-height:600px;overflow:auto}
-.usage-filters label {display:flex;flex-direction:column;gap:6px}
-.usage-bars {display:grid;gap:12px;margin:24px 0}.usage-bars>div {font-size:13px}
-.usage-bar {display:block;min-height:9px;margin-top:5px;background:linear-gradient(90deg,#92bd9f,#c3a965);border-radius:4px}
-.usage-table {border-collapse:collapse;width:100%;font-size:12px}.usage-table th,.usage-table td {border-bottom:1px solid #375044;padding:9px;text-align:left}
 .chat-history-toolbar [data-role="chat-usage-meter"] {font-variant-numeric:tabular-nums;font-size:12px}
+
+/* 模型编辑器保留一个操作区。长表单和窄侧栏均可直接保存或撤销。 */
+.model-settings .ms-intro { gap:8px; margin:0; }
+.model-settings .ms-intro h2 { margin:0; }
+.model-settings .ms-session-picker { padding:0; border:0; margin:0; color:var(--ms-muted); }
+.model-settings .ms-session-picker select { width:100%; }
+.model-settings .ms-access-tabs { margin:0; }
+.model-settings .ms-providers > div:not([hidden]) { gap:4px; }
+.model-settings .ms-more { position:relative; }
+.model-settings .ms-more summary, .model-settings .ms-appearance summary { cursor:pointer; padding:8px; }
+.model-settings .ms-more[open] button { position:absolute; right:0; top:100%; z-index:6; background:#352522; min-width:110px; box-shadow:0 6px 18px #0006; }
+.model-settings .ms-appearance { border-top:1px solid var(--ms-border); padding:4px 0 10px; }
+.model-settings .ms-editor-bar { position:sticky; bottom:0; z-index:5; padding:10px 0; border-top:1px solid #517761; background:#0d241e; box-shadow:0 -6px 10px #0d241ebf; }
+.model-settings .ms-editor-actions { display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-end; gap:8px; }
+.model-settings .ms-editor-actions [data-ms="dirty"] { margin-right:auto; white-space:nowrap; }
+.model-settings .ms-editor-actions button { white-space:nowrap; }
+.model-settings .ms-editor-bar .ms-toast { position:static; width:auto; max-width:100%; margin:0 0 8px; padding:5px 9px; max-height:5em; overflow:auto; overflow-wrap:anywhere; border-radius:6px; font-size:13px; box-shadow:none; }
+.model-settings :is(input,textarea,select) { scroll-margin-block:12px 96px; }
+body.ui-3d #chat-right-rail .model-settings { row-gap:8px; }
+@container model-parameters (min-width:340px) {
+  body.ui-3d #chat-right-rail .model-settings .ms-session-picker {
+    display:grid; grid-template-columns:auto minmax(0,1fr); align-items:center; gap:8px;
+  }
+  body.ui-3d #chat-right-rail .model-settings .ms-section:first-child .ms-grid {
+    grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px 10px;
+  }
+}
+@container model-parameters (max-width:560px) {
+  .model-settings .ms-providers { padding:4px; }
+  .model-settings .ms-providers button { padding:5px 8px; font-size:13px; }
+  .model-settings .ms-access-layout { gap:10px; }
+  .model-settings .ms-editor-actions button { padding-inline:10px; }
+}
+@container model-parameters (max-width:325px) {
+  .model-settings .ms-effort-row {
+    display:grid; grid-template-columns:minmax(0,1fr) auto; gap:6px; padding:9px;
+  }
+  .model-settings .ms-effort-track { grid-row:2; grid-column:1/-1; }
+  .model-settings .ms-effort-track input { display:block; min-width:0; margin-inline:0; }
+  .model-settings .ms-effort-track > div { flex-wrap:wrap; gap:2px; }
+  .model-settings .ms-editor-actions { gap:4px; }
+  .model-settings .ms-editor-actions button { padding-inline:6px; font-size:12px; }
+}
+@container model-parameters (max-width:250px) {
+  .model-settings .ms-editor-actions {
+    display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:3px 6px;
+  }
+  .model-settings .ms-editor-actions [data-ms="dirty"] { grid-column:1/-1; line-height:18px; }
+  .model-settings .ms-editor-actions button { min-width:0; width:100%; padding-inline:3px; }
+}

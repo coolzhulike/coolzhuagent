@@ -10,6 +10,9 @@ window.CoolzhuWorkspacePanels = (() => {
   let selectedTab = "";
   let scopedWidth = null;
   let activationVersion = 0;
+  let panelTrail = [];
+  let returning = false;
+  const scrolledNodes = new Set();
   const storageKey = "coolzhu.preview-tabs.v1";
   const qs = role => document.querySelector(`[data-role="${role}"]`);
   const traceKinds = new Set(["reasoning", "tool-call", "tool-result", "tool-summary", "computer-use", "vision-computer-use"]);
@@ -98,7 +101,65 @@ window.CoolzhuWorkspacePanels = (() => {
     const host = qs("content-preview"); if (!host) return;
     host.replaceChildren(element("p", "已保留当前会话的预览标签。点击上方标签重新打开内容；网页和媒体不会自动载入或播放。"));
   }
+  // 只记录本地面板。返回时不能自动加载旧网页、媒体或启动终端。
+  const returnable = new Set(["schedules","project","settings","clawbot","usage","history","memory","skills","plugin-market","app-update","local-model"]);
+  function rememberPanel(id) {
+    if (returning || !returnable.has(id)) return;
+    const host = qs("chat-tool-host-content");
+    const scroll = [];
+    for (const node of scrolledNodes) {
+      if (host?.contains(node) && (node.scrollTop || node.scrollLeft)) {
+        scroll.push({node, top:node.scrollTop, left:node.scrollLeft});
+      }
+    }
+    panelTrail = panelTrail.filter(item => item.id !== id);
+    panelTrail.push({id, scroll, scope:scopeKey(), task:id === "schedules" ? taskTab : null});
+  }
+  function renderPanelActions() {
+    const id = api.active();
+    const previous = panelTrail.at(-1);
+    const button = document.querySelector('[data-action="chat-tool-back"]');
+    const close = document.querySelector('[data-action="chat-tool-close"]');
+    if (!button || !close) return;
+    const browser = id === "browser";
+    button.hidden = !previous && !browser;
+    const name = previous && (previous.id === "project" ? "文件" : api.label(previous.id));
+    if (previous) button.replaceChildren("← 返回", element("span", name));
+    else button.textContent = "收起";
+    button.title = previous ? `返回${name}` : "收起浏览器，回到聊天";
+    button.setAttribute("aria-label", previous ? `返回${name}` : "收起浏览器");
+    const terminal = id === "terminal";
+    const localModel = id === "local-model";
+    close.title = browser ? "关闭浏览器页面并回到聊天"
+      : localModel ? "收起服务设置，保留服务运行状态"
+      : terminal ? "收起终端面板，保留运行中的命令" : `关闭${api.label(id) || "当前工具"}并回到聊天`;
+    close.setAttribute("aria-label", browser ? "关闭页面" : terminal ? "收起终端面板" : localModel ? "收起服务设置" : close.title);
+    const text = close.querySelector("span");
+    text.textContent = terminal || localModel ? "收起" : "关闭页面";
+    text.hidden = !browser && !terminal && !localModel;
+  }
+  function back() {
+    const previous = panelTrail.pop();
+    if (!previous || previous.scope !== scopeKey()) { home(); return; }
+    returning = true;
+    try {
+      if (previous.task) openTaskTab(previous.task);
+      else navigate(previous.id);
+    } finally { returning = false; }
+    requestAnimationFrame(() => {
+      if (api.active() !== previous.id || scopeKey() !== previous.scope) return;
+      const host = qs("chat-tool-host-content");
+      for (const {node, top, left} of previous.scroll) {
+        if (!host?.contains(node)) continue;
+        node.scrollTop = top;
+        node.scrollLeft = left;
+        scrolledNodes.add(node);
+      }
+    });
+  }
   function panelOpened() {
+    panelTrail = panelTrail.filter(item => item.id !== api.active() && item.scope === scopeKey());
+    renderPanelActions();
     renderTabs();
     if (api.active() === "browser") window.CoolzhuNativeBrowserPanel?.resume();
   }
@@ -140,18 +201,104 @@ window.CoolzhuWorkspacePanels = (() => {
     panel?.addEventListener("transitionend", onTransitionEnd);
     fallback = setTimeout(settle, 250);
   }
+  function restoreDockPins(raw, available) {
+    let ids;
+    try { ids = JSON.parse(raw); } catch {}
+    if (!Array.isArray(ids)) ids = ["usage", "clawbot"];
+    return [...new Set(ids.filter(id => available.has(id)))];
+  }
+
+  function initDockPins(panel, trigger, placePanel) {
+    const host = qs("dock-pins");
+    if (!host) return;
+    const storageKey = "coolzhu.dock.pinned";
+    const tools = new Map(Array.from(panel.querySelectorAll("[data-window-target]"), button => [button.dataset.windowTarget, button]));
+    let raw;
+    try { raw = localStorage.getItem(storageKey); } catch {}
+    let pins = restoreDockPins(raw, tools);
+    const render = () => {
+      host.hidden = !pins.length;
+      host.replaceChildren(...pins.map(id => {
+        const copy = tools.get(id).cloneNode(true);
+        delete copy.dataset.windowTarget;
+        copy.dataset.pinnedTarget = id;
+        if (id === "plugin-market") copy.querySelector("span").textContent = "插件";
+        if (id === "local-model") copy.querySelector("span").textContent = "模型";
+        copy.addEventListener("click", () => navigate(id));
+        return copy;
+      }));
+      panel.querySelectorAll("[data-pin-tool]").forEach(pin => {
+        const id = pin.dataset.pinTool;
+        const pinned = pins.includes(id);
+        pin.textContent = pinned ? "已固定" : "固定";
+        pin.setAttribute("aria-pressed", String(pinned));
+        pin.title = `${pinned ? "取消固定" : "固定到左栏"} · ${tools.get(id).title}`;
+        pin.setAttribute("aria-label", pin.title);
+      });
+      const active = panel.querySelector('.window-tab[aria-pressed="true"]')?.dataset.windowTarget;
+      trigger.classList.toggle("is-active", Boolean(active && !pins.includes(active)));
+    };
+    for (const [id, tool] of tools) {
+      const row = document.createElement("div");
+      row.className = "dock-tool-row";
+      const pin = document.createElement("button");
+      pin.type = "button";
+      pin.dataset.pinTool = id;
+      pin.addEventListener("click", () => {
+        pins = pins.includes(id) ? pins.filter(item => item !== id) : [...pins, id];
+        try { localStorage.setItem(storageKey, JSON.stringify(pins)); } catch {}
+        render();
+        if (pins.includes(id)) host.lastElementChild?.scrollIntoView({block:"nearest"});
+        placePanel();
+      });
+      tool.replaceWith(row);
+      row.append(tool, pin);
+    }
+    render();
+  }
+
   function initMoreDock() {
     const more = qs("window-dock-more");
     const trigger = more?.querySelector("summary");
-    const items = Array.from(more?.querySelectorAll(".window-dock-secondary [data-window-target]") || []);
-    if (!more || !trigger || !items.length) return;
+    const panel = more?.querySelector(".window-dock-secondary");
+    const items = Array.from(panel?.querySelectorAll("button") || []);
+    if (!more || !trigger || !panel || !items.length) return;
+    const labels = qs("dock-label-toggle");
+    const rail = qs("workbench-quick-rail");
+    const setLabels = visible => {
+      rail?.classList.toggle("icons-only", !visible);
+      labels?.setAttribute("aria-pressed", String(visible));
+    };
+    try { setLabels(localStorage.getItem("coolzhu.dock.labels") !== "off"); } catch { setLabels(true); }
+    labels?.addEventListener("click", () => {
+      const visible = labels.getAttribute("aria-pressed") !== "true";
+      setLabels(visible);
+      try { localStorage.setItem("coolzhu.dock.labels", visible ? "on" : "off"); } catch {}
+      placePanel();
+    });
+    // 弹出层脱离窄导航的滚动容器，保持在窗口内，旧版内核仍可用内联列表。
+    const placePanel = () => {
+      if (!more.open || !panel.showPopover) return;
+      if (!panel.matches(":popover-open")) panel.showPopover();
+      const rect = trigger.getBoundingClientRect();
+      panel.style.top = `${Math.max(6, Math.min(rect.top, innerHeight - panel.offsetHeight - 8))}px`;
+      panel.style.left = `${Math.max(6, Math.min(rect.right + 10, innerWidth - panel.offsetWidth - 8))}px`;
+    };
+    if (!panel.showPopover) panel.removeAttribute("popover");
+    initDockPins(panel, trigger, placePanel);
+    window.addEventListener("resize", placePanel);
+    more.closest("nav")?.addEventListener("scroll", placePanel, {passive:true});
     const close = (restoreFocus = false) => {
       if (!more.open) return;
       more.open = false;
       trigger.setAttribute("aria-expanded", "false");
       if (restoreFocus) trigger.focus({preventScroll:true});
     };
-    more.addEventListener("toggle", () => trigger.setAttribute("aria-expanded", String(more.open)));
+    more.addEventListener("toggle", () => {
+      trigger.setAttribute("aria-expanded", String(more.open));
+      if (more.open) placePanel();
+      else panel.hidePopover?.();
+    });
     more.addEventListener("keydown", event => {
       if (event.key === "Escape" && more.open) {
         event.preventDefault(); event.stopPropagation(); close(true); return;
@@ -159,10 +306,18 @@ window.CoolzhuWorkspacePanels = (() => {
       if (event.target === trigger && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
         event.preventDefault();
         more.open = true;
+        placePanel();
         (event.key === "ArrowDown" ? items[0] : items[items.length - 1]).focus({preventScroll:true});
         return;
       }
-      const index = items.indexOf(event.target);
+      const row = event.target.closest(".dock-tool-row");
+      const pin = event.target.closest("[data-pin-tool]");
+      if (row && (event.key === "ArrowRight" || event.key === "ArrowLeft")) {
+        event.preventDefault();
+        row.querySelector(event.key === "ArrowRight" ? "[data-pin-tool]" : ".window-tab")?.focus();
+        return;
+      }
+      const index = items.indexOf(pin ? row.querySelector(".window-tab") : event.target);
       if (index < 0) return;
       let next = index;
       if (event.key === "ArrowDown") next = (index + 1) % items.length;
@@ -171,7 +326,8 @@ window.CoolzhuWorkspacePanels = (() => {
       else if (event.key === "End") next = items.length - 1;
       else return;
       event.preventDefault();
-      items[next].focus({preventScroll:true});
+      const nextPin = pin && items[next].closest(".dock-tool-row")?.querySelector("[data-pin-tool]");
+      (nextPin || items[next]).focus();
     });
     document.addEventListener("pointerdown", event => {
       if (more.open && !more.contains(event.target)) close();
@@ -185,10 +341,9 @@ window.CoolzhuWorkspacePanels = (() => {
     if (more) more.open = false;
     if (id === "chat") { home(); return; }
     if (id === "trace") { openTaskTab("trace"); return; }
+    if (id === "schedules") { openTaskTab(taskTab); return; }
     api.open(id);
-    if (id === "schedules") openTaskTab(taskTab);
     if (id === "clawbot") void api.refreshWechat();
-    if (id === "trace") { traceMessageId = null; void loadTrace(); }
   }
   async function openTraceArchive(messageId = null) {
     if (!api) return;
@@ -203,6 +358,9 @@ window.CoolzhuWorkspacePanels = (() => {
     }
   }
   function beforeClose(id, options = {}) {
+    if (options.switching) rememberPanel(id);
+    else panelTrail = [];
+    scrolledNodes.clear();
     if (id === "browser") {
       const native = window.CoolzhuNativeBrowserPanel;
       void (options.disposeBrowser ? native?.close() : native?.suspend())?.catch(() => {});
@@ -219,6 +377,9 @@ window.CoolzhuWorkspacePanels = (() => {
     // 切换发送模型仍属于同一聊天室；只在工程或聊天室改变时清理浏览器地址。
     const browserContextChanged = scopeId.split("\u0000").slice(0, 2).join("\u0000") !== next.split("\u0000").slice(0, 2).join("\u0000");
     saveTabs(); scopeId = next; activationVersion++;
+    panelTrail = [];
+    scrolledNodes.clear();
+    renderPanelActions();
     window.CoolzhuVideoWait?.scopeChanged();
     void window.CoolzhuNativeBrowserPanel?.close({forgetTarget:browserContextChanged}).catch(() => {});
     if (browserContextChanged) api.resetBrowser?.();
@@ -226,10 +387,14 @@ window.CoolzhuWorkspacePanels = (() => {
     if (browserFrame) { browserFrame.src = "about:blank"; delete browserFrame.dataset.currentUrl; }
     window.CoolzhuContentPreview?.dispose(); traceController?.abort(); traceBefore = null; traceMessageId = null;
     qs("chat-trace-items")?.replaceChildren();
+    taskHistory?.reset();
     if (["preview", "trace", "browser"].includes(api.active())) home();
     restoreTabs();
     taskGeneration++;
-    if (api.active() === "schedules") { openTaskTab(taskTab, taskTab !== "trace"); if (taskTab === "trace" && qs("chat-trace-status")) qs("chat-trace-status").textContent="聊天室已切换，请重新选择轨迹标签读取。"; }
+    if (api.active() === "schedules") {
+      openTaskTab(taskTab, taskTab !== "trace", false);
+      if (taskTab === "trace" && qs("chat-trace-status")) qs("chat-trace-status").textContent="聊天室已切换，请重新选择轨迹标签读取。";
+    }
   }
   async function showReference(ref) {
     if (!ref) return;
@@ -416,6 +581,7 @@ window.CoolzhuWorkspacePanels = (() => {
 
 
   let taskTab = "scheduled", taskGeneration = 0, taskExecution = null;
+  let taskHistory = null;
   async function taskRead(url) {
     const version = taskGeneration, key = scopeKey();
     const response = await fetch(url); const data = await response.json();
@@ -426,18 +592,96 @@ window.CoolzhuWorkspacePanels = (() => {
   function initTaskHub(schedules) {
     const host = qs("schedules-panel"); if (!host) return;
     const title=element("h2","任务"); const nav=element("nav"); nav.className="task-hub-tabs"; nav.setAttribute("role","tablist");
+    nav.setAttribute("aria-label", "任务分类");
     host.append(title,nav);
-    for (const [id,label] of [["scheduled","定时任务"],["background","后台任务"],["trace","轨迹"],["cu","CU 记录"]]) {
+    nav.addEventListener("keydown", event => {
+      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+      event.preventDefault();
+      const items = [...nav.querySelectorAll("[data-task-tab]")];
+      const i = items.indexOf(event.target);
+      const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
+        : (i + (event.key === "ArrowRight" ? 1 : -1) + items.length) % items.length;
+      openTaskTab(items[next].dataset.taskTab);
+    });
+    for (const [id,label] of [["scheduled","定时任务"],["background","后台任务"],["goals","目标"],["history","历史"]]) {
       const button=element("button",label); button.type="button"; button.dataset.taskTab=id; button.setAttribute("role","tab"); button.setAttribute("aria-controls",`task-pane-${id}`);
+      if (label.endsWith("任务")) {
+        button.setAttribute("aria-label", label);
+        button.textContent = label.slice(0, -2);
+        button.append(element("span", "任务"));
+      }
+      button.id = `task-tab-${id}`;
+      button.tabIndex = id === taskTab ? 0 : -1;
+      button.setAttribute("aria-selected", String(id === taskTab));
       button.addEventListener("click",()=>openTaskTab(id)); nav.append(button);
       const pane=element("section"); pane.dataset.taskPane=id; pane.id=`task-pane-${id}`; pane.setAttribute("role","tabpanel"); pane.hidden=id!==taskTab; host.append(pane);
+      pane.setAttribute("aria-labelledby", button.id);
     }
     const pane=id=>host.querySelector(`[data-task-pane="${id}"]`);
+    pane("background").className = "execution-panel";
     if (schedules) pane("scheduled").append(schedules);
-    const history=element("details"); history.append(element("summary","历史任务消息")); const messages=element("div"); history.append(messages); pane("scheduled").append(history);
+    const goals = qs("goal-management");
+    if (goals) {
+      const link = element("button", "管理目标与角色");
+      link.type = "button";
+      link.addEventListener("click", () => openTaskTab("goals"));
+      goals.before(link);
+      const resume = element("button", "返回计划草稿");
+      resume.type = "button";
+      resume.dataset.role = "schedule-resume";
+      resume.hidden = true;
+      resume.addEventListener("click", () => openTaskTab("scheduled"));
+      pane("goals").append(resume, goals);
+      qs("task-schedule-open-goal")?.addEventListener("click", async () => {
+        const id = qs("task-schedule-goal")?.value;
+        if (!id) return;
+        const request = openTaskTab("goals");
+        const generation = taskGeneration;
+        await request;
+        if (generation !== taskGeneration || taskTab !== "goals" || api.active() !== "schedules") return;
+        const item = Array.from(qs("goal-consult-list").children).find(node => node.dataset.goalId === id);
+        if (!item) return;
+        const phases = item.querySelector(".goal-phases");
+        if (phases) phases.open = true;
+        item.tabIndex = -1;
+        item.focus({preventScroll:true});
+        item.scrollIntoView({block:"nearest", inline:"nearest"});
+      });
+      const roles = qs("goal-role-consult");
+      if (roles) {
+        const settings = element("details");
+        settings.className = "goal-role-settings";
+        settings.append(element("summary", "角色分配"), roles);
+        qs("goal-consult-list").before(settings);
+      }
+    }
+    const historyPane = pane("history");
+    const picker = element("label", "记录类型");
+    picker.className = "task-history-picker";
+    const select = element("select");
+    const panels = new Map();
+    picker.append(select);
+    historyPane.append(picker);
+    for (const [id, label] of [["trace","运行轨迹"],["cu","电脑操作（CU）"],["messages","历史任务消息"]]) {
+      const option = element("option", label);
+      option.value = id;
+      select.append(option);
+      const panel = element("div");
+      panel.dataset.historyPane = id;
+      panel.hidden = id !== "trace";
+      historyPane.append(panel);
+      panels.set(id, panel);
+    }
+    select.value = "trace";
+    select.addEventListener("change", () => openTaskTab(select.value, true, false));
+    const history = panels.get("messages");
+    const messages = element("div");
+    history.append(messages);
     let historyBefore=null;
     const moreHistory=element("button","更早的任务消息");moreHistory.type="button";moreHistory.hidden=true;history.append(moreHistory);
     const readHistory=async(append=false)=>{try {
+      moreHistory.disabled=true;
+      if(!append)moreHistory.hidden=true;
       const query=new URLSearchParams({limit:"100"});if(append&&historyBefore)query.set("before",historyBefore);
       if(!append)messages.textContent="正在读取…";
       const data=await taskRead(`/api/chat/rooms/room-scheduled-tasks/messages?${query}`);
@@ -445,11 +689,11 @@ window.CoolzhuWorkspacePanels = (() => {
       for(const message of (data.messages||[]).slice().reverse()) messages.append(element("p",`${new Date(message.created_at).toLocaleString()} · ${message.content}`));
       historyBefore=data.next_before;moreHistory.hidden=!data.has_more;
       if(!messages.childElementCount)messages.textContent="没有历史任务消息。";
-    }catch(error){if(error.name!=="AbortError")messages.textContent=error.message;}};
-    history.addEventListener("toggle",()=>{if(history.open)void readHistory();});
+    }catch(error){if(error.name!=="AbortError")messages.textContent=error.message;}
+    finally { moreHistory.disabled=false; }};
     moreHistory.addEventListener("click",()=>void readHistory(true));
-    const trace=document.querySelector('[data-window-id="trace"] .workspace-content-panel'); if(trace) pane("trace").append(trace);
-    const storage=element("details"); storage.append(element("summary","运行数据与十二小时保留策略")); const info=element("div"); storage.append(info); host.append(storage);
+    const trace=document.querySelector('[data-window-id="trace"] .workspace-content-panel'); if(trace) panels.get("trace").append(trace);
+    const storage=element("details"); storage.append(element("summary","运行数据与十二小时保留策略")); const info=element("div"); storage.append(info); historyPane.append(storage);
     storage.addEventListener("toggle",async()=> {if(!storage.open)return; info.textContent="正在估算…";try {
       const data=await taskRead("/api/tasks/storage"); info.replaceChildren(element("p",data.note));
       info.append(element("p",`运行表 ${(data.runtime_bytes/1048576).toFixed(1)} MB · 按当前增长估算十二小时 ${(data.estimated_12h_bytes/1048576).toFixed(1)} MB`));
@@ -457,23 +701,60 @@ window.CoolzhuWorkspacePanels = (() => {
       if(data.growth_warning){const warning=element("p",data.growth_warning);warning.setAttribute("role","alert");info.append(warning);}
       for(const row of data.tables||[])info.append(element("p",`${row.table}：${row.rows} 条 · ${row.bytes==null?"大小未知":(row.bytes/1048576).toFixed(2)+" MB"}`));
     } catch(error){if(error.name!=="AbortError")info.textContent=error.message;}});
-    pane("cu").append(element("p","打开此标签读取当前工程的 CU 运行。"));
+    taskHistory = {
+      select, panels, readHistory, storage,
+      reset() {
+        historyBefore = null;
+        messages.replaceChildren();
+        moreHistory.hidden = true;
+        panels.get("cu").replaceChildren();
+        storage.open = false;
+        info.replaceChildren();
+      },
+    };
   }
-  function openTaskTab(id, refresh=true) {
-    taskTab=id; taskGeneration++; api.open("schedules");
-    document.querySelectorAll("[data-task-tab]").forEach(button=>{button.setAttribute("aria-selected",String(button.dataset.taskTab===id));});
-    document.querySelectorAll("[data-task-pane]").forEach(pane=>{pane.hidden=pane.dataset.taskPane!==id;});
+  function openTaskTab(id, refresh=true, focus=true) {
+    // 聊天消息的轨迹链接也能在仅挂载轨迹面板的页面中使用。
+    if (id === "history") id = taskHistory?.select.value || "trace";
+    const changed = id !== taskTab;
+    if (!changed && id === "background" && focus && taskExecution && api.active() === "schedules") {
+      return taskExecution.refresh();
+    }
+    const selected = taskHistory?.panels.has(id) ? "history" : id;
+    if (taskHistory) {
+      if (selected === "history") taskHistory.select.value = id;
+      taskHistory.panels.forEach((panel, key) => { panel.hidden = key !== id; });
+      taskHistory.storage.open = false;
+    }
+    traceController?.abort();
+    taskExecution?.dispose();
+    taskExecution = null;
+    taskTab=id; taskGeneration++;
+    if (api.active() !== "schedules" || focus) api.open("schedules");
+    document.querySelectorAll("[data-task-tab]").forEach(button => {
+      const active = button.dataset.taskTab === selected;
+      button.setAttribute("aria-selected", String(active));
+      button.tabIndex = active ? 0 : -1;
+      if (active && focus) button.focus({preventScroll:true});
+    });
+    document.querySelectorAll("[data-task-pane]").forEach(pane=>{pane.hidden=pane.dataset.taskPane!==selected;});
+    const host = qs("schedules-panel");
+    if (host && changed) host.scrollTop = 0;
+    const resume = qs("schedule-resume");
+    if (resume) resume.hidden = id !== "goals" || qs("schedule-editor")?.hidden !== false;
     if (!refresh)return;
-    if(id==="scheduled")void api.refreshSchedules();
+    if(id==="scheduled")return api.refreshSchedules();
+    if(id==="goals")return api.refreshGoals();
+    if(id==="messages")void taskHistory.readHistory();
     if(id==="trace"){traceMessageId=null;void loadTrace();}
     if(id==="background") {
       const root=document.querySelector('[data-task-pane="background"]');
-      taskExecution?.dispose(); taskExecution=window.CoolzhuExecutionPanel?.mount(root,{getScope:()=>projectRequestScope(),getAvatar:spec=>avatarUrl(avatarForSession(sessionById(spec.session_id)||{}))});
-    } else {taskExecution?.dispose();taskExecution=null;}
+      taskExecution=window.CoolzhuExecutionPanel?.mount(root,{getScope:api.executionScope,getAvatar:api.executionAvatar});
+    }
     if(id==="cu")void loadCuTasks();
   }
   async function loadCuTasks() {
-    const host=document.querySelector('[data-task-pane="cu"]'); if(!host)return;host.replaceChildren();
+    const host=taskHistory.panels.get("cu"); if(!host)return;host.replaceChildren();
     const toolbar=element("div");toolbar.className="task-hub-filters";
     const select=(label,options)=>{const box=element("label",label+" ");const control=element("select");for(const [value,text] of options){const option=element("option",text);option.value=value;control.append(option);}box.append(control);toolbar.append(box);return control;};
     const room=select("范围",[["all","当前工程"],["room","当前聊天室"]]);
@@ -525,6 +806,11 @@ window.CoolzhuWorkspacePanels = (() => {
     if (api) return; api = adapter; scopeId = scopeKey();
     restoreTabs();
     initMoreDock();
+    // 只记录用户滚动过的区域，切换面板时不遍历整棵文件树或每一行代码。
+    qs("chat-tool-host-content")?.addEventListener("scroll", ({target}) => {
+      if (target.scrollTop || target.scrollLeft) scrolledNodes.add(target);
+      else scrolledNodes.delete(target);
+    }, true);
     qs("preview-tabs-reopen")?.addEventListener("click", showRestoredTabs);
     const schedules = document.querySelector('[data-role="task-schedule-section"]');
     initTaskHub(schedules);
@@ -533,5 +819,5 @@ window.CoolzhuWorkspacePanels = (() => {
     qs("chat-trace-refresh")?.addEventListener("click", () => void loadTrace());
     qs("chat-trace-more")?.addEventListener("click", () => void loadTrace(true));
   }
-  return {init,navigate,home,beforeClose,scopeChanged,showReference,policyLabel,loadTrace,openTraceArchive,panelOpened,widthChanged,currentWidth,browserLocation};
+  return {init,navigate,home,back,beforeClose,scopeChanged,showReference,policyLabel,loadTrace,openTraceArchive,panelOpened,widthChanged,currentWidth,browserLocation};
 })();

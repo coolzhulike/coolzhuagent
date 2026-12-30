@@ -637,10 +637,6 @@ impl<'a> CurrentSessionComputerUsePlanner<'a> {
     }
 
     fn agent(&self) -> Result<crate::AgentSessionDto, ComputerUseError> {
-        if let Some(agent) = self.request_parent.as_ref().and_then(|parent| parent.session_backend_model.as_ref()) {
-            if agent.id != self.session_id { return Err(planner_backend_error("planner model differs from the frozen originating session")); }
-            return Ok(agent.clone());
-        }
         let store = crate::session_store().lock().map_err(|_| planner_backend_error("session store lock is poisoned"))?;
         store.state.sessions.iter().find(|session| session.id == self.session_id)
             .map(|session| session.to_agent_session(false))
@@ -670,7 +666,7 @@ impl<'a> CurrentSessionComputerUsePlanner<'a> {
         }
         let request = crate::agent_planner_message_request(agent, assembly.messages, system.to_string(), 4096);
         let started_at = planner_now_ms();
-        // HTTP 固定验收对象使用 Schema，ACP 保持指定 JSON 输出与相同本地严格解析。
+        // 固定验收对象使用 Schema 和本地严格解析。
         let schema = matches!(kind, "computer_use_verification" | "computer_use_browser_readonly_verification")
             .then(|| serde_json::from_str::<JsonValue>(prompt).ok().and_then(|value| value.get("response_schema").cloned()))
             .flatten();
@@ -678,12 +674,12 @@ impl<'a> CurrentSessionComputerUsePlanner<'a> {
         let budget = require_stage_budget(remaining.saturating_sub(stage_started.elapsed()), kind)?;
         let pending = crate::agent_session_backend::dispatch_internal(agent, request,
             self.request_parent.as_ref(), self.room_id.as_deref(), &self.turn_id, &self.call_id, kind,
-            budget, self.cancelled.clone(), schema, !images.is_empty())
+            schema, !images.is_empty())
             .map_err(|error| planner_backend_error(format!("planner backend: {error}")))?;
         let response = tokio::select! {
             received = tokio::time::timeout(budget, pending) => match received {
                 Ok(Ok(Ok(response))) => response,
-                // 内层是供应商错误；ACP 已返回固定安全诊断，不输出 HTTP 原始响应或凭据。
+                // 供应商错误不输出 HTTP 原始响应或凭据。
                 Ok(Ok(Err(error))) => return Err(planner_backend_error(match error {
                     api::ApiError::UnsupportedCapability { capability } => format!("planner provider rejected request: {capability}"),
                     _ => "planner provider failed to return a usable response".into(),
@@ -825,8 +821,7 @@ impl<'a> CurrentSessionComputerUsePlanner<'a> {
             // 若最初观察没有图片，仍须在首个可规划动作之前固定原图，不能借动作后的帧补起点。
             self.visual_baseline.capture_start(observation);
         }
-        if !images.is_empty() && crate::agent_session_backend::AgentSessionBackend::for_provider(&agent.provider)
-            != crate::agent_session_backend::AgentSessionBackend::DevinAcp
+        if !images.is_empty()
             && !crate::multimodal_input::supports_images(&agent, &crate::session_model_settings_for(&agent.id)) {
             let vision = crate::multimodal_input::configured_vision_agent().map_err(|error| planner_backend_error(error.to_string()))?;
             let vision_prompt = json!({"objective":request.objective,"constraints":request.constraints,"observation":bounded_observation(&observation.state),
@@ -898,9 +893,7 @@ impl<'a> CurrentSessionComputerUsePlanner<'a> {
         let comparison = self.visual_baseline.comparison(before, after)
             .ok_or_else(|| planner_backend_error("visual verification requires the run-start, previous and latest original screenshots"))?;
         let agent = self.agent()?;
-        let vision = if crate::agent_session_backend::AgentSessionBackend::for_provider(&agent.provider)
-            == crate::agent_session_backend::AgentSessionBackend::DevinAcp
-            || crate::multimodal_input::supports_images(&agent, &crate::session_model_settings_for(&agent.id)) { agent }
+        let vision = if crate::multimodal_input::supports_images(&agent, &crate::session_model_settings_for(&agent.id)) { agent }
             else { crate::multimodal_input::configured_vision_agent().map_err(|error| planner_backend_error(error.to_string()))? };
         let images = comparison.images;
         let prompt = json!({"objective":request.objective,"target":request.target,"constraints":request.constraints,

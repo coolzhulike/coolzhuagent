@@ -240,11 +240,11 @@ mod tests {
         )
         .unwrap();
         assert!(a
-            .delete_chat_room_with_attachment_dir(&id, root_a.path())
+            .delete_chat_room_with_attachment_dir(&id, root_a.path(), None)
             .is_err());
         assert!(present(&db_a) && present(&db_b));
         db_a.execute_batch("DROP TRIGGER reject_delete;").unwrap();
-        a.delete_chat_room_with_attachment_dir(&id, root_a.path())
+        a.delete_chat_room_with_attachment_dir(&id, root_a.path(), None)
             .unwrap();
         let remaining: i64 = db_a
             .query_row(

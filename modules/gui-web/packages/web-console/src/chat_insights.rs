@@ -215,7 +215,7 @@ pub(super) async fn insights(AxumPath(room_id): AxumPath<String>, Query(query): 
         let mut timing_statement=connection.prepare("SELECT message_id,elapsed_ms FROM chat_message_timing WHERE room_id=?1 AND message_id IN (SELECT value FROM json_each(?2))").map_err(sqlite_api_error)?;
         let timings=timing_statement.query_map(params![room_id,ids_json],|row| Ok((row.get::<_,String>(0)?,row.get::<_,u64>(1)?))).map_err(sqlite_api_error)?.collect::<rusqlite::Result<BTreeMap<_,_>>>().map_err(sqlite_api_error)?;
         Ok(json!({"room_id":room_id,"usage":usage,"timings":timings,"indices":indices,"message_count":total,
-            "source":"provider_reported/acp_journal","note":"HTTP请求与Devin请求台账按唯一请求去重；网络尝试只计明确已派发，未发送、结果未知和派发未知单独显示。只合计供应商已返回的用量，未知字段显示未知，部分用量不代表完整账单。旧版记录独立列出，旧零值无法证明已知用量；缓存是明细，不重复相加，不推算费用。"}))
+            "source":"provider_reported/history","note":"当前与历史请求记录按唯一请求去重；网络尝试只计明确已派发，未发送、结果未知和派发未知单独显示。只合计供应商已返回的用量，未知字段显示未知，部分用量不代表完整账单。旧版记录独立列出，旧零值无法证明已知用量；缓存是明细，不重复相加，不推算费用。"}))
     }).await.map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR,&error.to_string()))??;
     Ok(Json(result))
 }
@@ -300,7 +300,7 @@ pub(super) async fn trace(AxumPath(room_id): AxumPath<String>, Query(query): Que
         }
         let next_before = if has_more { runs.last().and_then(|run| run["run_id"].as_str()).map(str::to_string) } else { None };
         Ok(json!({"runs":runs,"has_more":has_more,"next_before":next_before,
-            "requested_message_id":query.message_id,"source":"runtime_runs/tool_calls/chat_usage_events/devin_acp_attempts"}))
+            "requested_message_id":query.message_id,"source":"runtime_runs/tool_calls/chat_usage_events"}))
     }).await.map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR,&error.to_string()))??;
     Ok(Json(result))
 }
@@ -373,7 +373,7 @@ mod tests {
         }
         for (run, message) in [("old-reply-run","reply-owned"),
             ("other-workspace-run","reply-foreign-workspace"), ("other-room-run","reply-foreign-room")] {
-            crate::devin_acp::context::record_outputs(&path,run,"reply-room","target-text",&[message.into()]).unwrap();
+            crate::chat_reply_history::record_outputs(&path,run,"reply-room","target-text",&[message.into()]).unwrap();
         }
         let request = |message: &str| TraceQuery {message_id:Some(message.into()),..TraceQuery::default()};
         let Json(found) = trace(AxumPath("reply-room".into()),Query(request("reply-owned"))).await.unwrap();
@@ -386,7 +386,7 @@ mod tests {
         }
         let conflict = TraceQuery {message_id:Some("reply-owned".into()),run_id:Some("newer-reply-run".into()),..TraceQuery::default()};
         assert_eq!(trace(AxumPath("reply-room".into()),Query(conflict)).await.unwrap_err().0,StatusCode::BAD_REQUEST);
-        crate::devin_acp::context::record_outputs(&path,"newer-reply-run","reply-room","target-text",&["reply-owned".into()]).unwrap();
+        crate::chat_reply_history::record_outputs(&path,"newer-reply-run","reply-room","target-text",&["reply-owned".into()]).unwrap();
         assert_eq!(trace(AxumPath("reply-room".into()),Query(request("reply-owned"))).await.unwrap_err().0,StatusCode::CONFLICT);
         connection.execute("DELETE FROM chat_room_messages WHERE id='reply-owned'",[]).unwrap();
         assert_eq!(trace(AxumPath("reply-room".into()),Query(request("reply-owned"))).await.unwrap_err().0,StatusCode::NOT_FOUND);

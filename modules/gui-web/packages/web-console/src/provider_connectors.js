@@ -42,9 +42,24 @@
   }
   window.addEventListener("coolzhu-provider-configure", event => {
     const id = event.detail?.id;
-    if (!profiles[id]) return;
+    if (!Object.hasOwn(profiles, id)) return;
     const panel = document.querySelector(`[data-provider-connector="${id}"]`);
     if (panel) { panel.open = true; makeEditor(id); panel.scrollIntoView({block:"start", behavior:"smooth"}); }
+    else {
+      // 新版共用模型会话表单，通过原有的草稿确认流程，避免改写已选会话。
+      const model = openModelSettings();
+      const editor = model?.__modelSettings;
+      if (!editor) {
+        composerNotice("请先打开工程，再配置模型会话。", true);
+        return;
+      }
+      void editor.newSession(profiles[id]).then(started => {
+        if (model.hidden || editor !== model.__modelSettings || chatToolWindowId !== "settings") return;
+        const target = model.querySelector(started ? '[data-ms="name"]' : '[data-ms="session-select"]');
+        target?.closest("label")?.scrollIntoView({block:"center"});
+        target?.focus({preventScroll:true});
+      });
+    }
   });
   window.addEventListener("coolzhu-workspace-changed", () => {
     for (const editor of editors.values()) editor?.destroy();

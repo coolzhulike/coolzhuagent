@@ -3301,25 +3301,6 @@ button:disabled {
   white-space: nowrap;
 }
 
-.showui-service-toggle {
-  min-width: 38px;
-  min-height: 18px;
-  padding: 0 5px;
-  color: #1b1000;
-  font-size: 10px;
-  font-weight: 1000;
-  border: 2px solid #3a2400;
-  border-radius: 6px;
-  background: linear-gradient(180deg, #ffe36d, #ffad14);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.22);
-}
-
-.showui-service-toggle.is-running {
-  color: #f6f7ef;
-  border-color: rgba(255, 197, 38, 0.78);
-  background: rgba(6, 18, 28, 0.9);
-}
-
 .overview-role-chip {
   display: inline-flex;
   max-width: 100%;
@@ -7708,12 +7689,6 @@ body.ui-3d .workbench-window .window-panel {
   display: none;
 }
 
-.showui-service-toggle {
-  min-height: 18px;
-  padding: 1px 7px;
-  font-size: 9px;
-}
-
 .chat-window-panel {
   grid-template-columns: minmax(190px, 19%) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
@@ -8226,7 +8201,7 @@ body.ui-3d .ui-redesign .auth-tier-head > img {
   height: var(--control-icon-size);
   object-fit: contain;
   image-rendering: auto;
-  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.46));
+  filter: var(--control-icon-filter, drop-shadow(0 1px 2px rgba(0, 0, 0, 0.46)));
 }
 
 body.ui-3d .ui-redesign .window-tab {
@@ -9444,7 +9419,6 @@ body.ui-3d [data-window-theme="communication-bay"] .composer {
 body.ui-3d .metal-button,
 body.ui-3d .pixel-button,
 body.ui-3d .mini-button,
-body.ui-3d .showui-service-toggle,
 body.ui-3d .workbench-window button:not(.window-side-title),
 body.ui-3d .window-tab {
   border-color: color-mix(in srgb, var(--theme-accent, #84d89c) 38%, var(--bamboo-glass-edge));
@@ -10164,11 +10138,6 @@ body.ui-3d .chat-main-column .composer button img {
   object-fit: contain;
 }
 
-body.ui-3d .chat-main-column .composer button span,
-body.ui-3d .chat-main-column .composer [data-action="stt-dictate"] {
-  font-size: 0;
-}
-
 body.ui-3d .chat-main-column .composer button img {
   margin: 0;
 }
@@ -10563,7 +10532,6 @@ body.ui-3d .mini-button,
 body.ui-3d .link-button,
 body.ui-3d .metal-button,
 body.ui-3d .pixel-button,
-body.ui-3d .showui-service-toggle,
 body.ui-3d .workbench-window button:not(.window-side-title) {
   border-color: var(--control-border, rgba(103, 151, 129, 0.36));
   box-shadow: var(--control-shadow, var(--bamboo-glass-shadow));
@@ -17897,16 +17865,6 @@ body.ui-3d [data-role="quick-catalog-detail"] pre {
   background: #091a15;
   color: #e1eadf;
 }
-.devin-plugin-panel { color: #edf1e8; }
-.devin-plugin-panel summary { cursor: pointer; color: #d6d7a2; }
-.devin-plugin-panel label { display: grid; gap: 5px; min-width: 0; }
-.devin-plugin-panel form.dsh-market-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); align-items: end; gap: 12px; }
-.devin-plugin-panel form label:has([data-role="devin-key"]), .devin-plugin-panel form label:has([data-role="devin-org"]) { grid-column: 1 / -1; }
-.devin-plugin-panel p { line-height: 1.5; overflow-wrap: anywhere; }
-.devin-plugin-panel input, .devin-plugin-panel select, .devin-plugin-panel textarea { max-width: 100%; background: #0b211b; color: #edf1e8; border: 1px solid #739a80; border-radius: 6px; padding: 8px; }
-.devin-plugin-panel input[type="checkbox"] { width: 20px; min-height: 20px; }
-.devin-plugin-output { max-height: 420px; overflow: auto; }
-.devin-plugin-output pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
 
 .skill-create-dialog{width:min(680px,90vw);max-height:90vh;overflow:auto;background:var(--surface,#0d1913);color:var(--text,#e7eadf);border:1px solid #55725f;border-radius:14px;padding:24px}.skill-create-dialog::backdrop{background:#0009}.skill-create-dialog label{display:grid;gap:6px;margin:12px 0}.skill-create-dialog input,.skill-create-dialog textarea{width:100%;box-sizing:border-box;padding:9px;background:#07140e;color:inherit;border:1px solid #55725f;border-radius:6px}.skill-create-dialog form>div{display:flex;justify-content:flex-end;gap:12px}
 

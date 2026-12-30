@@ -1,7 +1,16 @@
 const bindings = new Map();
 const actionButtons = new Map();
 const selectedMessageIds = new Set();
-const pendingFileAttachments = [];
+// File 仅留在当前页面的内存中。每个工程、聊天室有独立的文字与附件。
+const composerDrafts = new Map();
+let activeComposerDraft = null;
+let pendingComposerSubmission = null;
+let pendingFileAttachments = [];
+let filePickerDraft = null;
+let composerComposing = false;
+let composerNoticeTimer = null;
+let desktopTasksRunning = false;
+let reportedConsoleBusy = null;
 const composerDraftPrefix = "coolzhu.composer.draft.";
 const chatRecipientStoragePrefix = "coolzhu.chat.recipients.v1.";
 
@@ -79,6 +88,9 @@ const videoRuntimeTasks = new Map(); // message_id -> 视频生成任务项（�
 let taskFullAccessStatus = { active: false, ttl_secs_remaining: 0 };
 let taskScheduleRegistry = { tasks: [], due_count: 0, dev_open_permissions: false };
 let taskScheduleGoalRegistry = { goals: [] };
+let scheduleRequestId = 0;
+let scheduleDraftEdited = false;
+let displayedScheduleView = null;
 let goalEventSources = new Map();
 const seenGoalEventIds = new Set();
 let goalEventRefreshTimer = null;
@@ -118,13 +130,6 @@ let activeChatInterruptPromise = null;
 let activeChatInterruptPending = false;
 let activeChatLocalAbortReason = null;
 const CHAT_TURN_START_TIMEOUT_MS = 1800;
-let showUiServiceStatus = {
-  enabled: false,
-  running: false,
-  available: false,
-  pid: null,
-  disabled: false,
-};
 let activeOverviewVisionAgent = null;
 let visionUnderstandingAgents = [];
 let activeWorkspaceKey = "default";
@@ -137,6 +142,7 @@ const CHAT_LAYOUT_NARROW_MEDIA = "(max-width: 980px)";
 const CHAT_LAYOUT_PANEL_STATES = new Set(["open", "closed", "auto"]);
 const CHAT_LAYOUT_GEOMETRY_VERSION = 2;
 const CHAT_LAYOUT_DEFAULT_WIDTHS = Object.freeze({ left: 285, right: 480 });
+const CHAT_MEMBERS_DEFAULT_WIDTH = 312;
 const CHAT_LAYOUT_KEYBOARD_STEP = 16;
 const CHAT_LAYOUT_CONTROL_ICON_PATHS = Object.freeze({
   left: Object.freeze({
@@ -161,6 +167,8 @@ let chatLayoutState = {
   focus: false,
   leftWidth: CHAT_LAYOUT_DEFAULT_WIDTHS.left,
   rightWidth: CHAT_LAYOUT_DEFAULT_WIDTHS.right,
+  memberWidth: CHAT_MEMBERS_DEFAULT_WIDTH,
+  membersCollapsed: false,
   narrowOpen: null,
 };
 let chatLayoutCompactQuery = null;
@@ -196,14 +204,15 @@ const CHAT_TOOL_WINDOW_META = Object.freeze({
   preview: Object.freeze({ label: "内容预览", kicker: "文件与媒体", asset: "./assets/icons-wuxia/file.svg" }),
   trace: Object.freeze({ label: "运行轨迹", kicker: "过程记录", asset: "./assets/icons-wuxia/route-plan.svg" }),
   history: Object.freeze({ label: "聊天记录", kicker: "搜索与定位", asset: "./assets/icons-wuxia/search.svg" }),
-  usage: Object.freeze({ label: "统计信息", kicker: "使用统计", asset: "./assets/icons-wuxia/model-scroll.svg" }),
+  usage: Object.freeze({ label: "统计信息", kicker: "使用统计", asset: "./assets/icons-wuxia/context-ring.svg" }),
+  "local-model": Object.freeze({ label: "服务设置", kicker: "服务管理", asset: "./assets/icons-wuxia/model-scroll.svg" }),
   project: Object.freeze({ label: "工程目录", kicker: "工程工具", asset: "./assets/icons-wuxia/project.svg" }),
   tasks: Object.freeze({ label: "任务中心", kicker: "任务工具", asset: "./assets/icons-wuxia/tasks.svg" }),
   terminal: Object.freeze({ label: "终端", kicker: "开发工具", asset: "./assets/icons-wuxia/terminal.svg" }),
   browser: Object.freeze({ label: "浏览器", kicker: "浏览工具", asset: "./assets/icons-wuxia/browser.svg" }),
-  skills: Object.freeze({ label: "SKILL", kicker: "本地目录", asset: "./assets/icons-wuxia/skill-star.svg" }),
+  skills: Object.freeze({ label: "技能", kicker: "本地目录", asset: "./assets/icons-wuxia/skill-star.svg" }),
   "plugin-market": Object.freeze({ label: "插件市场", kicker: "本地目录", asset: "./assets/icons-wuxia/package-crate.svg" }),
-  "app-update": Object.freeze({ label: "升级更新", kicker: "版本检查", asset: "./assets/icons-wuxia/refresh.svg" }),
+  "app-update": Object.freeze({ label: "软件更新", kicker: "版本检查", asset: "./assets/icons-wuxia/package-crate.svg" }),
   settings: Object.freeze({ label: "设置", kicker: "控制工具", asset: "./assets/icons-wuxia/settings.svg" }),
   clawbot: Object.freeze({ label: "微信连接", kicker: "连接工具", asset: "./assets/icons-wuxia/link.svg" }),
   memory: Object.freeze({ label: "记忆知识", kicker: "知识工具", asset: "./assets/icons-wuxia/memory.svg" }),
@@ -309,26 +318,34 @@ document.addEventListener("DOMContentLoaded", () => {
     runSafeIsolatedInputTest("drag-select", event.currentTarget);
   });
   actionButtons.get("profile-run")?.addEventListener("click", runComputerUseProfile);
-  actionButtons.get("send-message")?.addEventListener("click", () => {
-    if (activeChatAbortController || activeServerTurnId) {
-      void interruptActiveChatTurn({ reason: "user", waitForDone: true });
-      return;
-    }
-    void sendMessage();
-  });
-  actionButtons.get("showui-service-toggle")?.addEventListener("click", toggleShowUiService);
+  actionButtons.get("send-message")?.addEventListener("click", () => submitComposer());
+  actionButtons.get("stop-reply")?.addEventListener("click", stopComposerReply);
+  actionButtons.get("chat-view-toggle")?.addEventListener("click", toggleChatView);
+  document.querySelectorAll("[data-lm-open]").forEach(button => button.addEventListener("click", () => {
+    window.CoolzhuWorkspacePanels.navigate("local-model");
+    localModelsPanel?.show(button.dataset.lmOpen);
+  }));
   actionButtons.get("composer-attach")?.addEventListener("click", () => {
+    if (!activeComposerDraft?.roomId) return composerNotice("请先选择聊天室，再添加附件。", true);
+    filePickerDraft = activeComposerDraft;
     document.querySelector('[data-role="composer-file-input"]')?.click();
   });
   actionButtons.get("stt-dictate")?.addEventListener("click", sttDictateToggle);
   actionButtons.get("tts-speak")?.addEventListener("click", ttsSpeakLastMessage);
-  actionButtons.get("chat-tool-back")?.addEventListener("click", () => window.CoolzhuWorkspacePanels?.home());
+  actionButtons.get("chat-tool-back")?.addEventListener("click", () => window.CoolzhuWorkspacePanels?.back());
   actionButtons.get("chat-tool-close")?.addEventListener("click", () => window.CoolzhuWorkspacePanels?.home({disposeBrowser:true}));
   actionButtons.get("allowed-root-add")?.addEventListener("click", allowedRootAdd);
   actionButtons.get("clawbot-refresh")?.addEventListener("click", () => refreshClawbotWindow({ silent: false }));
   actionButtons.get("clawbot-login-refresh")?.addEventListener("click", refreshClawbotLogin);
   actionButtons.get("clawbot-login-logout")?.addEventListener("click", logoutClawbotLogin);
   actionButtons.get("clawbot-save-binding")?.addEventListener("click", saveClawbotBinding);
+  actionButtons.get("clawbot-preview-command")?.addEventListener("click", previewClawbotCommand);
+  clawbotRole("clawbot-diagnostic-deliver")?.addEventListener("change", (event) => {
+    actionButtons.get("clawbot-apply-command").textContent = event.target.checked ? "执行并回传…" : "在本机执行";
+  });
+  for (const role of ["clawbot-account-id", "clawbot-peer-id"]) {
+    clawbotRole(role)?.addEventListener("input", () => validateClawbotBinding(false));
+  }
   actionButtons.get("clawbot-apply-command")?.addEventListener("click", applyClawbotCommandFromForm);
   actionButtons.get("clawbot-administrator-claim")?.addEventListener("click", claimClawbotAdministrator);
   actionButtons.get("clawbot-administrator-clear")?.addEventListener("click", clearClawbotAdministrator);
@@ -374,18 +391,41 @@ document.addEventListener("DOMContentLoaded", () => {
   actionButtons.get("fusion-team-save")?.addEventListener("click", saveFusionTeam);
   actionButtons.get("message-load-older")?.addEventListener("click", loadOlderMessages);
   actionButtons.get("message-delete-selected")?.addEventListener("click", deleteSelectedMessages);
-  actionButtons.get("chat-room-new")?.addEventListener("click", createChatRoom);
-  actionButtons.get("chat-room-rename")?.addEventListener("click", renameSelectedChatRoom);
-  actionButtons.get("chat-room-delete")?.addEventListener("click", deleteSelectedChatRoom);
+  actionButtons.get("chat-room-new")?.addEventListener("click", () => enterChatRoom(createChatRoom));
+  initChatRoomManager();
   actionButtons.get("chat-permission-save")?.addEventListener("click", saveChatRoomPermission);
   const topChatPermissions = document.querySelector(".top-chat-permissions");
+  const permissionSelect = topChatPermissions?.querySelector('[data-role="chat-permission-select"]');
+  topChatPermissions?.addEventListener("toggle", () => {
+    updatePermissionDraft(true);
+    if (topChatPermissions.open) focusPermissionEditor();
+  });
+  permissionSelect?.addEventListener("change", () => updatePermissionDraft());
+  topChatPermissions?.querySelector('[data-role="chat-permission-close"]').addEventListener("click", () => closeTopChatPermissions({focusSummary:true}));
+  topChatPermissions?.querySelector('[data-role="chat-permission-reset"]').addEventListener("click", () => {
+    updatePermissionDraft(true);
+    permissionSelect.focus();
+  });
+  topChatPermissions?.querySelector('[data-role="chat-permission-retry"]').addEventListener("click", async () => {
+    await refreshFullAccessStatus();
+    if (topChatPermissions.open && document.activeElement === document.body) focusPermissionEditor();
+  });
   document.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || !topChatPermissions?.open) return;
+    if (event.key !== "Escape" || !topChatPermissions?.open || event.isComposing || event.keyCode === 229
+      || event.target.closest?.("dialog[open]")) return;
     event.preventDefault();
     closeTopChatPermissions({ focusSummary: true });
   }, true);
   actionButtons.get("chat-workspace-edit")?.addEventListener("click", () => beginWorkspaceEdit('[data-role="chat-workspace-path"]'));
   actionButtons.get("overview-agent-settings")?.addEventListener("click", focusChatAgentTargets);
+  initProjectActionMenus();
+  const tabBar = document.querySelector('[data-role="ide-tabbar"]');
+  if (tabBar) {
+    tabBar.addEventListener("focusin", event => revealIdeTab(tabBar, event.target.closest(".ide-tab")));
+    if (typeof ResizeObserver === "function") {
+      new ResizeObserver(() => revealIdeTab(tabBar)).observe(tabBar);
+    }
+  }
   actionButtons.get("project-refresh")?.addEventListener("click", () => loadProjectTree());
   actionButtons.get("project-save")?.addEventListener("click", () => saveActiveIdeFile());
   actionButtons.get("project-new-file")?.addEventListener("click", () => createProjectEntry("file"));
@@ -416,7 +456,7 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   document.addEventListener("click", (event) => {
-    if (topChatPermissions?.open && !topChatPermissions.contains(event.target)) {
+    if (topChatPermissions?.open && !topChatPermissions.contains(event.target) && !event.target.closest(".console-action-review")) {
       closeTopChatPermissions();
     }
     if (!event.target.closest(".session-select-wrap")) {
@@ -448,16 +488,20 @@ document.addEventListener("DOMContentLoaded", () => {
 
   document.querySelector('[data-role="chat-room-list"]')?.addEventListener("click", async (event) => {
     const option = event.target.closest("[data-room-id]");
-    if (!option) {
+    if (!option || activeChatAbortController) {
       return;
     }
-    saveComposerDraft();
-    closeTopChatPermissions();
-    setActiveChatRoom(option.dataset.roomId);
-    await openSelectedChatRoom();
+    await enterChatRoom(() => openSelectedChatRoom(option.dataset.roomId));
   });
 
   document.querySelector('[data-role="chat-room-list"]')?.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
+    const row = event.target.closest(".chat-room-row");
+    if (row && (event.key === "ArrowRight" || event.key === "ArrowLeft")) {
+      event.preventDefault();
+      row.querySelector(event.key === "ArrowRight" ? "[data-manage-room]" : "[data-room-id]")?.focus();
+      return;
+    }
     const option = event.target.closest("button[data-room-id]");
     if (!option || (event.key !== "Enter" && event.key !== " ")) {
       return;
@@ -527,6 +571,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
   document.querySelector('[data-role="composer-file-input"]')?.addEventListener("change", onComposerFilesSelected);
+  document.querySelector('[data-role="composer-file-input"]')?.addEventListener("cancel", () => { filePickerDraft = null; });
   document.querySelector('[data-role="composer-attachments"]')?.addEventListener("click", onComposerAttachmentClick);
   document.querySelector('[data-role="composer-references"]')?.addEventListener("click", onComposerReferenceClick);
   document.querySelector('[data-role="memory-bead-list"]')?.addEventListener("click", onMemoryBeadListClick);
@@ -581,7 +626,7 @@ document.addEventListener("DOMContentLoaded", () => {
   actionButtons.get("browser-window-forward")?.addEventListener("click", browserWindowForward);
   actionButtons.get("browser-window-stop")?.addEventListener("click", browserWindowStop);
   document.querySelector('[data-role="browser-window-input"]')?.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
+    if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229 && !event.repeat) {
       event.preventDefault();
       browserWindowNavigate();
     }
@@ -591,10 +636,13 @@ document.addEventListener("DOMContentLoaded", () => {
   actionButtons.get("terminal-window-interrupt")?.addEventListener("click", terminalWindowInterrupt);
   actionButtons.get("terminal-window-close")?.addEventListener("click", terminalWindowClose);
   // Enter 直接运行，Shift+Enter 换行；输入法组字中的回车不触发。
-  document.querySelector('[data-role="terminal-command"]')?.addEventListener("keydown", (event) => {
+  const terminalCommand = document.querySelector('[data-role="terminal-command"]');
+  terminalCommand?.addEventListener("input", terminalWindowUpdateControls);
+  terminalCommand?.addEventListener("keydown", (event) => {
     if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+    if (event.keyCode === 229) return;
     event.preventDefault();
-    void terminalWindowRunPowerShell();
+    if (!event.repeat) void terminalWindowRunPowerShell();
   });
   const terminalOutput = document.querySelector('[data-role="terminal-window-output"]');
   if (terminalOutput && typeof ResizeObserver === "function") {
@@ -604,8 +652,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (document.hidden) window.clearTimeout(terminalWindowState.resizeTimer);
     else terminalWindowResizeSoon();
   });
-  actionButtons.get("skills-catalog-refresh")?.addEventListener("click", () => refreshQuickCatalogWindow("skills"));
-  actionButtons.get("plugin-market-refresh")?.addEventListener("click", () => refreshQuickCatalogWindow("plugin-market"));
+  initCatalogNavigation();
   actionButtons.get("app-update-check")?.addEventListener("click", () => refreshAppUpdateStatus({ check: true }));
   actionButtons.get("self-update-plan-refresh")?.addEventListener("click", refreshSelfUpdatePlan);
   document.querySelector('[data-role="project-tree"]')?.addEventListener("click", onProjectTreeClick);
@@ -640,6 +687,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const active = ideState.tabs.find((tab) => tab.id === ideState.activeTabId);
       if (active?.kind === "view" && active.payload?.editable) {
         event.preventDefault();
+        if (document.querySelector("dialog[open]")) return;
         void saveActiveIdeFile();
       }
     }
@@ -678,30 +726,53 @@ document.addEventListener("DOMContentLoaded", () => {
   refreshRealtimeSessionStatus();
 
   const messageInput = document.querySelector('[data-role="message-input"]');
-  messageInput?.addEventListener("input", (event) => {
+  messageInput?.addEventListener("compositionstart", () => {
+    composerComposing = true;
+    closeSlashPopover();
+  });
+  messageInput?.addEventListener("compositionend", () => {
+    composerComposing = false;
     saveComposerDraft();
-    renderSlashPopover(event.target);
+    renderSlashPopover(messageInput);
+  });
+  messageInput?.addEventListener("input", (event) => {
+    composerNotice("");
+    saveComposerDraft();
+    if (!composerComposing && !event.isComposing) renderSlashPopover(event.target);
   });
   messageInput?.addEventListener("paste", onComposerPaste);
-  messageInput?.addEventListener("keydown", (event) => {
-    if (slashHandleKeydown(event.target, event)) return;
-    if (event.key === "Enter" && !event.shiftKey) {
-      event.preventDefault();
-      sendMessage();
-    }
-  });
+  messageInput?.addEventListener("keydown", onComposerKeydown);
+  messageInput?.addEventListener("focus", () => renderSlashPopover(messageInput));
+  if (messageInput && typeof ResizeObserver !== "undefined") {
+    const panel = messageInput.closest(".chat-window-panel");
+    const recipients = panel?.querySelector(".chat-recipients");
+    const composer = messageInput.closest(".composer");
+    let width = 0;
+    const observer = new ResizeObserver(entries => {
+      const next = entries.find(entry => entry.target === messageInput)?.contentRect.width;
+      if (next && width !== next) { width = next; resizeComposerInput(messageInput); }
+      if (!panel || !recipients || !chatLayoutIsNarrow()) return;
+      const bounds = panel.getBoundingClientRect();
+      if (!bounds.height) return;
+      // 附件、引用和多行草稿会改变输入区高度，抽屉始终让出收件人与停止按钮。
+      const reserve = Math.ceil(bounds.bottom - recipients.getBoundingClientRect().top);
+      panel.style.setProperty("--chat-composer-reserve", `${reserve}px`);
+    });
+    for (const node of [messageInput, composer, recipients, panel]) if (node) observer.observe(node);
+  }
   messageInput?.addEventListener("blur", () => setTimeout(closeSlashPopover, 120));
   restoreComposerDraft();
   browserWindowUpdateNavigationControls();
+  terminalWindowUpdateControls();
 
   chatMessageList()?.addEventListener("click", (event) => {
-    if (event.target.closest(interactiveMessageSelector())) {
-      return;
-    }
+    const select = event.target.closest("[data-message-select]");
+    if (!select && event.target.closest(interactiveMessageSelector())) return;
     const article = event.target.closest(".message");
-    if (!article?.dataset.messageId) {
-      return;
-    }
+    if (!article?.dataset.messageId || article.classList.contains("is-streaming")) return;
+    // 拖选正文以便复制时，不改变下一条消息的引用。
+    const selection = window.getSelection();
+    if (!select && selection && !selection.isCollapsed && selection.containsNode(article, true)) return;
     article.classList.toggle("is-selected");
     if (article.classList.contains("is-selected")) {
       selectedMessageIds.add(article.dataset.messageId);
@@ -717,8 +788,9 @@ document.addEventListener("DOMContentLoaded", () => {
     ?.addEventListener("click", refreshToolAudit);
   actionButtons.get("task-refresh")?.addEventListener("click", taskRefreshWindow);
   actionButtons.get("goal-create")?.addEventListener("click", taskCreateGoal);
+  document.querySelector('[data-role="goal-refresh"]')?.addEventListener("click", refreshGoals);
   document.querySelector('[data-role="goal-consult-title"]')?.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
+    if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
       event.preventDefault();
       void taskCreateGoal();
     }
@@ -726,6 +798,23 @@ document.addEventListener("DOMContentLoaded", () => {
   actionButtons.get("full-access-enable")?.addEventListener("click", enableFullAccessGrant);
   actionButtons.get("full-access-revoke")?.addEventListener("click", revokeFullAccessGrant);
   actionButtons.get("task-schedule-create")?.addEventListener("click", taskScheduleCreate);
+  initScheduleControls();
+  actionButtons.get("task-schedule-reset")?.addEventListener("click", () => resetTaskScheduleForm());
+  actionButtons.get("schedule-follow-room")?.addEventListener("click", () => {
+    delete scheduleField("room").dataset.manual;
+    renderTaskScheduleRoomOptions();
+    markScheduleEdited();
+  });
+  scheduleField("room")?.addEventListener("change", event => { event.target.dataset.manual = "true"; });
+  scheduleField("relay-timeout")?.addEventListener("input", event => { event.target.dataset.edited = "true"; });
+  const scheduleForm = document.querySelector(".task-schedule-create");
+  const markScheduleEdited = () => {
+    scheduleDraftEdited = true;
+    showScheduleFeedback();
+    updateScheduleSummary();
+  };
+  scheduleForm?.addEventListener("change", markScheduleEdited);
+  scheduleForm?.addEventListener("input", markScheduleEdited);
   document.querySelector('[data-role="task-schedule-kind"]')?.addEventListener("change", taskScheduleSyncKindVisibility);
   document.querySelector('[data-role="task-schedule-task-kind"]')?.addEventListener("change", taskScheduleSyncTaskKindVisibility);
   actionButtons.get("task-schedule-run-due")?.addEventListener("click", taskScheduleRunDue);
@@ -757,6 +846,8 @@ function startPetDroppedAttachmentsPolling() {
   petDroppedAttachmentsTimer = setInterval(pollPetDroppedAttachments, 3000);
 }
 async function pollPetDroppedAttachments() {
+  const draft = activeComposerDraft;
+  if (!draft?.roomId || window.CoolzhuChatExperience?.changingEnvironment) return;
   let data;
   try {
     data = await requestJson("/api/pet/pending-attachments");
@@ -764,7 +855,7 @@ async function pollPetDroppedAttachments() {
     return; // 服务器忙/未就绪时静默跳过
   }
   const incoming = Array.isArray(data?.attachments) ? data.attachments : [];
-  if (!incoming.length) {
+  if (!incoming.length || composerDrafts.get(draft.key) !== draft) {
     return;
   }
   incoming.forEach((att) => {
@@ -772,10 +863,10 @@ async function pollPetDroppedAttachments() {
       return;
     }
     // 已是服务器附件（有 url、无 File 对象）→ 发送时会跳过上传直接用。去重按 url。
-    if (pendingFileAttachments.some((a) => a.url === att.url)) {
+    if (draft.attachments.some((a) => a.url === att.url)) {
       return;
     }
-    pendingFileAttachments.push({
+    draft.attachments.push({
       id: `pet-drop-${Date.now()}-${Math.random().toString(16).slice(2)}`,
       kind: att.kind || "file",
       name: att.name || "拖入文件",
@@ -784,6 +875,8 @@ async function pollPetDroppedAttachments() {
       source: "pet-drop",
     });
   });
+  rememberAttachmentCount(draft);
+  if (draft !== activeComposerDraft) return;
   renderComposerAttachments();
   addMessage({
     author: "桌宠",
@@ -2026,6 +2119,8 @@ function renderAppUpdateStatus(data = {}) {
   setRole("app-update-checked-at", checkedAt);
   setRole("app-update-state", state);
   setRole("app-update-message", data.message || "");
+  const status = document.querySelector('[data-role="app-update-state"]');
+  if (status) status.dataset.updateStatus = data.status || "unknown";
   const release = document.querySelector('[data-role="app-update-release"]');
   const releaseUrl = hasPublishedRelease ? officialReleasePageUrl(data.release_url) : null;
   if (release) {
@@ -2043,13 +2138,18 @@ async function refreshAppUpdateStatus({ check = false } = {}) {
   const button = actionButtons.get("app-update-check");
   const state = document.querySelector('[data-role="app-update-state"]');
   const message = document.querySelector('[data-role="app-update-message"]');
+  const release = document.querySelector('[data-role="app-update-release"]');
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), check ? 18000 : 8000);
   if (check) {
     appUpdateCheckInFlight = true;
     setBusy(button, true, "检查中");
   }
-  if (state) state.textContent = check ? "正在检查正式发布版本…" : "正在读取更新状态…";
+  if (state) {
+    state.dataset.updateStatus = "checking";
+    state.textContent = check ? "正在检查正式发布版本…" : "正在读取更新状态…";
+  }
+  if (release) release.hidden = true;
   if (message) message.textContent = "";
   try {
     const result = await requestJson(
@@ -2067,7 +2167,7 @@ async function refreshAppUpdateStatus({ check = false } = {}) {
         status: "check_failed",
         message: controller.signal.aborted
           ? "更新检查超时。请确认本地服务是否仍在运行后重试。"
-          : `更新状态读取失败：${error.message}`,
+          : check ? error.message : `更新状态读取失败：${error.message}`,
       });
     }
   } finally {
@@ -2164,7 +2264,6 @@ async function refreshAll() {
   const steps = [
     ["avatars", loadAvatarManifest],
     ["state", refreshState],
-    ["showui service", refreshShowUiServiceStatus],
     ["model capabilities", loadModelCapabilities],
     ["agents", loadAgents],
     ["sessions", loadSessions],
@@ -2184,6 +2283,67 @@ async function refreshAll() {
   for (const [label, operation] of steps) {
     await refreshAllStep(label, operation);
   }
+}
+
+// 操作内容只以文本显示，焦点默认落在取消。Esc 和系统关闭均视为取消。
+function confirmConsoleAction(title, description, lines, action, { destructive = false, cancelLabel = "取消", confirmName = "" } = {}) {
+  return new Promise(resolve => {
+    const dialog = document.createElement("dialog");
+    dialog.className = "console-action-review";
+    if (destructive) dialog.classList.add("is-destructive");
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    dialog.setAttribute("aria-label", title);
+    const heading = document.createElement("h2");
+    heading.textContent = title;
+    const hint = document.createElement("p");
+    hint.textContent = description;
+    const list = document.createElement("ul");
+    for (const line of lines) {
+      const item = document.createElement("li");
+      item.textContent = line;
+      list.append(item);
+    }
+    const footer = document.createElement("footer");
+    for (const [text, value] of [[cancelLabel, "cancel"], [action, "accept"]]) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.value = value;
+      button.autofocus = value === "cancel";
+      button.textContent = text;
+      button.addEventListener("click", () => dialog.close(value));
+      footer.append(button);
+    }
+    dialog.append(heading, hint, list, footer);
+    if (confirmName) {
+      const label = document.createElement("label");
+      label.textContent = `工程名「${confirmName}」`;
+      const input = document.createElement("input");
+      input.type = "text";
+      input.autocomplete = "off";
+      input.spellcheck = false;
+      const accept = footer.querySelector('[value="accept"]');
+      accept.disabled = true;
+      input.addEventListener("input", event => { accept.disabled = event.isComposing || input.value !== confirmName; });
+      input.addEventListener("compositionend", () => { accept.disabled = input.value !== confirmName; });
+      label.append(input);
+      footer.before(label);
+    }
+    dialog.addEventListener("close", () => {
+      dialog.remove();
+      resolve(dialog.returnValue === "accept");
+    }, { once: true });
+    document.body.append(dialog);
+    dialog.showModal();
+  });
+}
+
+function showPanelFeedback(role, message, error = false) {
+  const node = document.querySelector(`[data-role="${role}"]`);
+  if (!node) return;
+  node.textContent = message;
+  node.hidden = !message;
+  node.classList.toggle("is-error", error);
 }
 
 function clawbotRole(role) {
@@ -2924,7 +3084,7 @@ function renderClawbotRouteOptions() {
   const roomRegistry = clawbotChannel.roomRegistry || chatRoomRegistry || {};
   const sessionCatalog = clawbotChannel.sessionRegistry || sessionRegistry || {};
   const rooms = Array.isArray(roomRegistry.rooms) ? roomRegistry.rooms : [];
-  const sessions = Array.isArray(sessionCatalog.sessions) ? sessionCatalog.sessions : [];
+  const sessions = Array.isArray(sessionCatalog.sessions) ? sessionCatalog.sessions.filter(s => s.backend_kind !== "retired") : [];
   const roomSelect = clawbotRole("clawbot-room-id");
   const sessionSelect = clawbotRole("clawbot-session-id");
   const previousRoom = roomSelect?.value || "";
@@ -3050,6 +3210,7 @@ function fillClawbotBindingForm(binding) {
   setClawbotChecked("clawbot-enabled", binding.enabled);
   setClawbotInputValue("clawbot-command-account", binding.account_id || "");
   setClawbotInputValue("clawbot-command-peer", binding.peer_id || "");
+  validateClawbotBinding(false);
   setClawbotOutput("clawbot-preview-output", `已载入 ${binding.peer_name || binding.peer_id} 的绑定，可修改后保存。`);
 }
 
@@ -3068,13 +3229,26 @@ function currentClawbotBindingPayload() {
   };
 }
 
+function validateClawbotBinding(submit) {
+  let firstInvalid = null;
+  for (const role of ["clawbot-account-id", "clawbot-peer-id"]) {
+    const field = clawbotRole(role);
+    if (!field) continue;
+    const invalid = !field.value.trim() && (submit || field.getAttribute("aria-invalid") === "true");
+    field.setAttribute("aria-invalid", String(invalid));
+    const hint = document.getElementById(field.getAttribute("aria-describedby"));
+    if (hint) hint.hidden = !invalid;
+    if (invalid) firstInvalid ??= field;
+  }
+  showPanelFeedback("clawbot-binding-feedback", firstInvalid ? "请补全账号和私聊联系人 ID" : "", Boolean(firstInvalid));
+  if (submit) firstInvalid?.focus();
+  return !firstInvalid;
+}
+
 async function saveClawbotBinding() {
   const button = actionButtons.get("clawbot-save-binding");
+  if (!validateClawbotBinding(true)) return;
   const payload = currentClawbotBindingPayload();
-  if (!payload.account_id || !payload.peer_id) {
-    setClawbotOutput("clawbot-preview-output", "保存失败：微信账号与私聊联系人 ID 必填。");
-    return;
-  }
   try {
     setBusy(button, true, "保存中");
     const binding = await requestJson("/api/channels/clawbot/bindings", {
@@ -3083,18 +3257,35 @@ async function saveClawbotBinding() {
     });
     clawbotChannel.lastResult = binding;
     fillClawbotBindingForm(binding);
+    showPanelFeedback("clawbot-binding-feedback", `已保存 · ${payload.peer_name || payload.peer_id}`);
     setClawbotOutput("clawbot-preview-output", binding);
     await refreshClawbotWindow({ silent: true });
   } catch (error) {
+    showPanelFeedback("clawbot-binding-feedback", `保存绑定失败：${error.message}`, true);
     setClawbotOutput("clawbot-preview-output", `保存绑定失败：${error.message}`);
   } finally {
     setBusy(button, false);
   }
 }
 
+function previewClawbotCommand() {
+  const text = clawbotInputValue("clawbot-command-text");
+  const command = parseClawbotCommandText(text);
+  const effects = {
+    select_room: "切换联系人绑定的聊天室", use_session_or_model: "更改会话或模型",
+    select_targets: "更改接收会话", continue_task: "继续指定任务",
+    list_rooms: "列出聊天室", list_sessions: "列出会话", list_tasks: "列出任务",
+    status: "查看当前状态", help: "查看命令帮助",
+  };
+  const effect = effects[command?.type] || "暂不支持预览这条命令，请检查命令名称和参数";
+  setClawbotOutput("clawbot-command-result", `仅预览 · 未执行，未回传\n${effect}\n${text}`);
+}
+
 async function runClawbotPrivateCommand(commandText, outputRole, button) {
-  const account_id = clawbotInputValue("clawbot-command-account") || clawbotInputValue("clawbot-account-id");
-  const peer_id = clawbotInputValue("clawbot-command-peer") || clawbotInputValue("clawbot-peer-id");
+  const diagnostic = outputRole === "clawbot-command-result";
+  const account_id = clawbotInputValue(diagnostic ? "clawbot-command-account" : "clawbot-account-id");
+  const peer_id = clawbotInputValue(diagnostic ? "clawbot-command-peer" : "clawbot-peer-id");
+  const deliver = Boolean(clawbotRole(diagnostic ? "clawbot-diagnostic-deliver" : "clawbot-command-deliver")?.checked);
   const command_text = String(commandText || "").trim();
   if (!account_id || !peer_id) {
     setClawbotOutput(outputRole, "执行失败：请先从联系人绑定列表载入一个已启用且已放行的私聊联系人。");
@@ -3104,10 +3295,15 @@ async function runClawbotPrivateCommand(commandText, outputRole, button) {
     setClawbotOutput(outputRole, "执行失败：请输入以 / 开头的有效微信命令。");
     return null;
   }
-  setClawbotInputValue("clawbot-command-account", account_id);
-  setClawbotInputValue("clawbot-command-peer", peer_id);
-  setClawbotInputValue("clawbot-command-text", command_text);
+  if (diagnostic || deliver) {
+    const accepted = await confirmConsoleAction(deliver ? "执行命令并回传微信" : "在本机执行命令",
+      deliver ? "命令将实际执行，结果会发到以下微信私聊。" : "命令可能修改绑定或任务状态。结果仅在本机显示。",
+      [`微信账号 · ${account_id}`, `私聊联系人 · ${peer_id}`, command_text],
+      deliver ? `执行并发送给 ${peer_id}` : "确认执行");
+    if (!accepted) return null;
+  }
   try {
+    button.dataset.label = button.textContent.trim();
     setBusy(button, true, "执行中");
     const result = await requestJson("/api/channels/clawbot/commands/execute", {
       method: "POST",
@@ -3115,7 +3311,7 @@ async function runClawbotPrivateCommand(commandText, outputRole, button) {
         account_id,
         peer_id,
         command_text,
-        deliver_to_wechat: Boolean(clawbotRole("clawbot-command-deliver")?.checked),
+        deliver_to_wechat: deliver,
       }),
     });
     const delivery = result.delivery_queued
@@ -3655,11 +3851,15 @@ function clearChatStreamingMarkers() {
   });
 }
 
-function renderChatMessageEmptyState(list = chatMessageList(), title = "竹简待书", hint = "选择会话或发送消息，协作记录将在这里展开。") {
+function renderChatMessageEmptyState(list = chatMessageList(), title, hint = "") {
   if (!list || list.querySelector(".message")) {
     return;
   }
-  list.querySelector("[data-role=\"chat-message-empty-state\"]")?.remove();
+  const previous = list.querySelector('[data-role="chat-message-empty-state"]');
+  const start = !title && (!activeChatRoomId ? "room" : sendableTargets().length ? "member" : "model");
+  // 历史增量轮询空结果时保留正在用键盘操作的按钮。
+  if (start && previous?.dataset.start === start) return;
+  previous?.remove();
   const empty = document.createElement("div");
   empty.className = "chat-message-empty-state";
   empty.dataset.role = "chat-message-empty-state";
@@ -3669,10 +3869,44 @@ function renderChatMessageEmptyState(list = chatMessageList(), title = "竹简�
   emblem.append(wuxiaIconElement("chat"));
   const copy = document.createElement("div");
   const heading = document.createElement("strong");
-  heading.textContent = title;
   const description = document.createElement("p");
-  description.textContent = hint;
   copy.append(heading, description);
+  const actions = document.createElement("div");
+  actions.className = "chat-start-actions";
+  const add = (label, run) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.addEventListener("click", async () => {
+      if (window.CoolzhuChatExperience?.changingEnvironment || button.disabled) return;
+      button.disabled = true;
+      try { await run(); } finally { button.disabled = false; }
+    });
+    actions.append(button);
+  };
+  if (start) {
+    empty.dataset.start = start;
+    if (start === "room") {
+      title = "暂无聊天室";
+      hint = "新建一个聊天室，即可选择成员并开始对话。";
+      add("新建聊天室", () => enterChatRoom(createChatRoom));
+    } else if (start === "model") {
+      title = "还没有可发送的会话";
+      hint = "在模型设置中连接或启用一个会话，它的头像会出现在成员栏。";
+      add("连接模型", () => openModelSettings()?.querySelector('[data-ms="name"]')?.focus());
+    } else {
+      title = "竹简待书";
+      hint = "点成员头像选择发送对象，写好消息后按 Enter 发送。";
+      add("选择成员", openChatMemberPicker);
+    }
+    add("打开工程文件", () => window.CoolzhuWorkspacePanels.navigate("project"));
+  } else if (title === "记录加载失败" && activeChatRoomId) {
+    const id = activeChatRoomId;
+    add("重新加载", () => activeChatRoomId === id && enterChatRoom(() => openSelectedChatRoom(id)));
+  }
+  heading.textContent = title;
+  description.textContent = hint;
+  if (actions.childElementCount) copy.append(actions);
   empty.append(emblem, copy);
   list.append(empty);
 }
@@ -3717,7 +3951,7 @@ function chatLayoutWidthBounds(side, elements = chatLayoutElements()) {
     ? { min: 190, max: 360 }
     : { min: 240, max: 500 };
   const minAttribute = separator?.getAttribute("aria-valuemin");
-  const maxAttribute = separator?.getAttribute("aria-valuemax");
+  const maxAttribute = separator?.dataset?.widthLimit || separator?.getAttribute("aria-valuemax");
   const min = minAttribute == null || minAttribute === "" ? Number.NaN : Number(minAttribute);
   const max = maxAttribute == null || maxAttribute === "" ? Number.NaN : Number(maxAttribute);
   return {
@@ -3731,6 +3965,14 @@ function normalizeChatLayoutWidth(side, value, elements = chatLayoutElements()) 
   const fallback = CHAT_LAYOUT_DEFAULT_WIDTHS[side];
   const number = Number(value);
   return Math.round(Math.min(bounds.max, Math.max(bounds.min, Number.isFinite(number) ? number : fallback)));
+}
+
+// 分栏时为输入区和分隔条预留空间。缩窗只限制显示宽度，放大后恢复用户选过的宽度。
+function visibleChatLayoutBounds(side, elements = chatLayoutElements()) {
+  const bounds = chatLayoutWidthBounds(side, elements);
+  const width = elements.panel?.clientWidth;
+  if (side !== "right" || !width || chatLayoutIsCompact()) return bounds;
+  return { min: bounds.min, max: Math.max(bounds.min, Math.min(bounds.max, width - 456)) };
 }
 
 function readChatLayoutState(workspaceKey) {
@@ -3773,6 +4015,8 @@ function persistChatLayoutState(workspaceKey = chatLayoutState.workspaceKey || a
       focus: Boolean(chatLayoutState.focus),
       leftWidth: normalizeChatLayoutWidth("left", chatLayoutState.leftWidth),
       rightWidth: normalizeChatLayoutWidth("right", chatLayoutState.rightWidth),
+      memberWidth: chatLayoutState.memberWidth,
+      membersCollapsed: chatLayoutState.membersCollapsed,
     }));
   } catch {
     // localStorage 不可用时仍保留本页状态。
@@ -3790,8 +4034,10 @@ function restoreChatLayoutState(workspaceKey = activeWorkspaceKey, options = {})
   chatLayoutState = {
     workspaceKey: key,
     left: chatLayoutPanelState(stored?.left),
-    // 工作区在启动后异步恢复；首页不重新展开旧版协作栏，主动打开的面板仍保留。
-    right: chatToolWindowId || pendingChatToolWindowRequest ? "open" : "closed",
+    // 工具栏的开关和预览宽度不应覆盖用户对成员栏的选择。
+    right: chatToolWindowId || pendingChatToolWindowRequest ? "open" : stored?.membersCollapsed ? "closed" : "auto",
+    membersCollapsed: stored?.membersCollapsed === true,
+    memberWidth: normalizeChatLayoutWidth("right", stored?.memberWidth ?? CHAT_MEMBERS_DEFAULT_WIDTH, elements),
     focus: stored?.focus === true,
     leftWidth: normalizeChatLayoutWidth("left", stored?.leftWidth, elements),
     // 预览宽度按会话保存；旧工作区布局仅在尚未加载该作用域时作为兜底。
@@ -3807,6 +4053,7 @@ function restoreChatLayoutState(workspaceKey = activeWorkspaceKey, options = {})
 function updateActiveWorkspaceKey(nextKey, options = {}) {
   const normalized = String(nextKey || "default").trim() || "default";
   const previous = activeWorkspaceKey;
+  if (previous !== normalized) parkComposerDraft();
   activeWorkspaceKey = normalized;
   if (previous !== normalized) {
     chatHistoryLoadVersion++;
@@ -3885,7 +4132,8 @@ function updateChatRailAccessibility(side, open, elements) {
   const toggles = chatLayoutActionNodes(`chat-${side}-rail-toggle`);
   const label = side === "left" ? "聊天导航侧栏" : "扩展栏";
   const separatorAvailable = open && (side === "left" ? !chatLayoutIsNarrow() : !chatLayoutIsCompact());
-  const fallbackToggle = toggles.find((toggle) => !rail?.contains(toggle)) || toggles[0];
+  const fallbackToggle = toggles.find((toggle) => !rail?.contains(toggle))
+    || (side === "right" && document.querySelector('[data-role="chat-members-toggle"]')) || toggles[0];
 
   if (rail) {
     rail.setAttribute("aria-hidden", String(!open));
@@ -4008,6 +4256,11 @@ function scheduleChatMessageScrollRestore(anchor) {
   }, 280);
 }
 
+function chatRailWidthKey(side) {
+  return side === "right" && !chatToolWindowId && chatRightRailTab === "collaboration"
+    ? "memberWidth" : `${side}Width`;
+}
+
 function applyChatLayoutState(options = {}) {
   chatLayoutState.left = "closed";
   if (chatLayoutState.narrowOpen === "left") chatLayoutState.narrowOpen = null;
@@ -4024,7 +4277,13 @@ function applyChatLayoutState(options = {}) {
   const compact = chatLayoutIsCompact();
 
   elements.panel.style.setProperty("--chat-left-width", `${chatLayoutState.leftWidth}px`);
-  elements.panel.style.setProperty("--chat-right-width", `${chatLayoutState.rightWidth}px`);
+  const rightBounds = visibleChatLayoutBounds("right", elements);
+  const rightWidth = Math.min(rightBounds.max, chatLayoutState[chatRailWidthKey("right")]);
+  elements.panel.style.setProperty("--chat-right-width", `${rightWidth}px`);
+  const membersOpen = rightOpen && !chatToolWindowId && chatRightRailTab === "collaboration";
+  document.querySelector('[data-role="chat-members-toggle"]')?.setAttribute("aria-expanded", String(membersOpen));
+  const shortcuts = document.querySelector('[data-role="chat-member-shortcuts"]');
+  if (shortcuts) shortcuts.hidden = membersOpen;
   elements.panel.dataset.leftCollapsed = String(!leftOpen);
   elements.panel.dataset.rightCollapsed = String(!rightOpen);
   elements.panel.dataset.leftState = chatLayoutPanelState(chatLayoutState.left);
@@ -4038,7 +4297,8 @@ function applyChatLayoutState(options = {}) {
     elements.leftSeparator.setAttribute("aria-valuenow", String(chatLayoutState.leftWidth));
   }
   if (elements.rightSeparator) {
-    elements.rightSeparator.setAttribute("aria-valuenow", String(chatLayoutState.rightWidth));
+    elements.rightSeparator.setAttribute("aria-valuemax", String(rightBounds.max));
+    elements.rightSeparator.setAttribute("aria-valuenow", String(rightWidth));
   }
   updateChatRailAccessibility("left", leftOpen, elements);
   updateChatRailAccessibility("right", rightOpen, elements);
@@ -4059,6 +4319,9 @@ function toggleChatLayoutRail(side) {
     return;
   }
   const wasOpen = chatLayoutRailOpen(side);
+  if (side === "right" && !chatLayoutIsNarrow() && !chatToolWindowId && chatRightRailTab === "collaboration") {
+    chatLayoutState.membersCollapsed = wasOpen;
+  }
   if (side === "right" && chatToolWindowId && wasOpen) {
     closeChatToolWindow({
       focusChat: false,
@@ -4091,7 +4354,19 @@ function toggleChatFocusLayout() {
   applyChatLayoutState({ persist: true, preserveScroll: true });
 }
 
-// 环境切换直接在顶栏下拉完成，右侧面板只承载工具页面。
+function toggleChatMembers() {
+  if (chatToolWindowId || chatRightRailTab !== "collaboration") {
+    setChatRightRailTab("collaboration", { fromUser: true });
+    if (chatLayoutRailOpen("right")) {
+      if (!chatLayoutIsNarrow()) chatLayoutState.membersCollapsed = false;
+      applyChatLayoutState({ persist: true });
+      return;
+    }
+  }
+  toggleChatLayoutRail("right");
+}
+
+// 环境切换直接在顶栏下拉完成。
 function focusChatRoomSelector() {
   window.CoolzhuChatExperience?.popup("room");
 }
@@ -4107,7 +4382,8 @@ function focusChatWorkspaceSettings() {
 }
 
 function chatLayoutHandleEscape(event) {
-  if (event.key !== "Escape" || event.defaultPrevented) {
+  if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || composerComposing || event.keyCode === 229
+    || document.querySelector("dialog[open], .ide-file-menu[data-open], .environment-popover")) {
     return;
   }
   const agentDropdownWrap = document.querySelector(".agent-dropdown-wrap.open");
@@ -4146,7 +4422,9 @@ function chatLayoutHandleEscape(event) {
       chatLayoutState[overlaySide] = "closed";
       applyChatLayoutState({ persist: true, preserveScroll: true });
     }
-    chatLayoutActionNodes(`chat-${overlaySide}-rail-toggle`)[0]?.focus({ preventScroll: true });
+    const toggle = overlaySide === "right" ? document.querySelector('[data-role="chat-members-toggle"]')
+      : chatLayoutActionNodes("chat-left-rail-toggle")[0];
+    toggle?.focus({ preventScroll: true });
     return;
   }
   if (chatLayoutState.focus) {
@@ -4161,8 +4439,9 @@ function setChatLayoutWidth(side, value, options = {}) {
   if (side !== "left" && side !== "right") {
     return;
   }
-  chatLayoutState[`${side}Width`] = normalizeChatLayoutWidth(side, value);
-  if (side === "right" && options.persist !== false) window.CoolzhuWorkspacePanels?.widthChanged(chatLayoutState.rightWidth);
+  const key = options.tool ? "rightWidth" : chatRailWidthKey(side);
+  chatLayoutState[key] = normalizeChatLayoutWidth(side, value);
+  if (key === "rightWidth" && options.persist !== false) window.CoolzhuWorkspacePanels?.widthChanged(chatLayoutState.rightWidth);
   applyChatLayoutState({
     persist: options.persist !== false,
     preserveScroll: options.preserveScroll !== false,
@@ -4170,12 +4449,13 @@ function setChatLayoutWidth(side, value, options = {}) {
 }
 
 function resetChatLayoutWidth(side) {
-  setChatLayoutWidth(side, CHAT_LAYOUT_DEFAULT_WIDTHS[side], { persist: true, preserveScroll: true });
+  const width = chatRailWidthKey(side) === "memberWidth" ? CHAT_MEMBERS_DEFAULT_WIDTH : CHAT_LAYOUT_DEFAULT_WIDTHS[side];
+  setChatLayoutWidth(side, width, { persist: true, preserveScroll: true });
 }
 
 function chatLayoutHandleSeparatorKeydown(side, event) {
-  const bounds = chatLayoutWidthBounds(side);
-  const current = chatLayoutState[`${side}Width`];
+  const bounds = visibleChatLayoutBounds(side);
+  const current = Math.min(bounds.max, chatLayoutState[chatRailWidthKey(side)]);
   const step = CHAT_LAYOUT_KEYBOARD_STEP * (event.shiftKey ? 2 : 1);
   let next = null;
   if (event.key === "Home") {
@@ -4191,7 +4471,7 @@ function chatLayoutHandleSeparatorKeydown(side, event) {
     return;
   }
   event.preventDefault();
-  setChatLayoutWidth(side, next, { persist: true, preserveScroll: true });
+  setChatLayoutWidth(side, Math.min(next, bounds.max), { persist: true, preserveScroll: true });
 }
 
 function beginChatLayoutSeparatorDrag(side, separator, event) {
@@ -4204,7 +4484,8 @@ function beginChatLayoutSeparatorDrag(side, separator, event) {
   const anchor = captureChatMessageScrollAnchor();
   const pointerId = event.pointerId;
   const startX = event.clientX;
-  const startWidth = chatLayoutState[`${side}Width`];
+  const widthKey = chatRailWidthKey(side);
+  const startWidth = Math.min(visibleChatLayoutBounds(side, elements).max, chatLayoutState[widthKey]);
   elements.panel?.classList.add("is-resizing-rails");
   try {
     separator.setPointerCapture(pointerId);
@@ -4219,7 +4500,7 @@ function beginChatLayoutSeparatorDrag(side, separator, event) {
     moveEvent.preventDefault();
     const delta = moveEvent.clientX - startX;
     const next = startWidth + (side === "left" ? delta : -delta);
-    chatLayoutState[`${side}Width`] = normalizeChatLayoutWidth(side, next, elements);
+    chatLayoutState[widthKey] = Math.min(visibleChatLayoutBounds(side, elements).max, normalizeChatLayoutWidth(side, next, elements));
     applyChatLayoutState({ persist: false, preserveScroll: false });
     restoreChatMessageScrollAnchor(anchor);
   };
@@ -4237,7 +4518,7 @@ function beginChatLayoutSeparatorDrag(side, separator, event) {
       // 捕获已自动释放。
     }
     chatLayoutDragCleanup = null;
-    if (side === "right") window.CoolzhuWorkspacePanels?.widthChanged(chatLayoutState.rightWidth);
+    if (widthKey === "rightWidth") window.CoolzhuWorkspacePanels?.widthChanged(chatLayoutState.rightWidth);
     persistChatLayoutState();
     scheduleChatMessageScrollRestore(anchor);
   };
@@ -4276,6 +4557,9 @@ function initializeChatLayout() {
 
   bindChatLayoutAction("chat-left-rail-toggle", () => toggleChatLayoutRail("left"));
   bindChatLayoutAction("chat-right-rail-toggle", () => toggleChatLayoutRail("right"));
+  document.querySelector('[data-role="chat-members-toggle"]')?.addEventListener("click", toggleChatMembers);
+  document.querySelector('[data-role="chat-recipient-current"]')?.addEventListener("click", openChatMemberPicker);
+  document.querySelector('[data-role="chat-members-more"]')?.addEventListener("click", openChatMemberPicker);
   bindChatLayoutAction("chat-focus-layout", toggleChatFocusLayout);
   bindChatLayoutAction("chat-handoff-manual", () => void manualHandoffSelectedMessages());
   bindChatLayoutAction("chat-task-chain", openCurrentTaskChain);
@@ -4284,10 +4568,21 @@ bindChatLayoutAction("chat-terminal-open", () => openChatToolWindow("terminal"))
   initializeChatRightRailTabs();
   bindChatLayoutSeparator("left", elements.leftSeparator);
   bindChatLayoutSeparator("right", elements.rightSeparator);
+  if (typeof ResizeObserver === "function") {
+    let previousWidth = elements.panel.clientWidth;
+    new ResizeObserver(() => {
+      if (previousWidth === elements.panel.clientWidth) return;
+      previousWidth = elements.panel.clientWidth;
+      applyChatLayoutState({ persist: false, preserveScroll: true });
+    }).observe(elements.panel);
+  }
   document.addEventListener("keydown", chatLayoutHandleEscape);
 
   const onBreakpointChange = () => {
-    chatLayoutState.narrowOpen = null;
+    chatLayoutState.narrowOpen = chatToolWindowId && chatLayoutState.right === "open" && chatLayoutIsNarrow() ? "right" : null;
+    if (!chatToolWindowId && chatRightRailTab === "collaboration") {
+      chatLayoutState.right = chatLayoutState.membersCollapsed ? "closed" : "auto";
+    }
     applyChatLayoutState({ persist: false, preserveScroll: true });
   };
   for (const query of [chatLayoutCompactQuery, chatLayoutNarrowQuery]) {
@@ -4301,7 +4596,6 @@ bindChatLayoutAction("chat-terminal-open", () => openChatToolWindow("terminal"))
     persistChatLayoutState();
   });
   restoreChatLayoutState(activeWorkspaceKey, { preserveScroll: false });
-  if (!pendingChatToolWindowRequest) { chatLayoutState.right = "closed"; applyChatLayoutState({persist:false,preserveScroll:true}); }
   flushPendingChatToolWindowRequest();
 }
 
@@ -4687,7 +4981,9 @@ async function refreshGoalRoleRisks() {
 async function refreshGoals() {
   const scope = chatViewScope("goals");
   try {
-    const data = await requestJson("/api/goals?limit=30");
+    // 目标页与可绑定目标使用同一范围，避免从第 31～50 项跳转后找不到卡片。
+    const browsingGoals = document.querySelector('[data-task-pane="goals"]')?.hidden === false;
+    const data = await requestJson(browsingGoals ? "/api/goals?limit=50" : "/api/goals?limit=30");
     if (!scope.current()) return;
     taskGoals = Array.isArray(data.goals) ? data.goals : [];
     taskRenderGoals(taskGoals);
@@ -4704,18 +5000,24 @@ async function refreshGoals() {
 }
 
 async function refreshTaskSchedules() {
+  const scope = projectRequestScope();
+  const request = ++scheduleRequestId;
+  const previousGoals = taskScheduleGoalRegistry;
   try {
-    // 目标列表用于目标推进型绑定；失败不阻塞定时任务渲染（目标可选）。
-    try {
-      taskScheduleGoalRegistry = await requestJson("/api/goals");
-    } catch (_goalError) {
-      taskScheduleGoalRegistry = { goals: [] };
-    }
-    taskScheduleRegistry = await requestJson("/api/task-schedules");
-    taskRenderSchedules(taskScheduleRegistry);
+    const [registry, goals] = await Promise.all([
+      requestJson("/api/task-schedules"),
+      requestJson("/api/goals").catch(error => ({ ...previousGoals, loadError: error.message })),
+    ]);
+    if (request !== scheduleRequestId || !projectRequestScopeCurrent(scope)) return;
+    // 新建目标时可能刚好收到较早发出的刷新响应，保留刚绑定的目标。
+    if (taskScheduleGoalRegistry === previousGoals) taskScheduleGoalRegistry = goals;
+    taskScheduleRegistry = registry;
+    taskRenderSchedules(registry);
     loadRelayTimeout();
   } catch (error) {
-    taskRenderSchedules({ tasks: [], due_count: 0 }, error);
+    if (request !== scheduleRequestId || !projectRequestScopeCurrent(scope)) return;
+    taskScheduleRegistry = { tasks: [], loadError: error.message };
+    renderScheduleList(taskScheduleRegistry);
   }
 }
 
@@ -4727,7 +5029,7 @@ async function loadRelayTimeout() {
   }
   try {
     const cfg = await requestJson("/api/chat/relay-config");
-    if (cfg && Number.isFinite(cfg.relay_timeout_seconds)) {
+    if (!input.dataset.edited && cfg && Number.isFinite(cfg.relay_timeout_seconds)) {
       input.value = cfg.relay_timeout_seconds;
     }
   } catch (_error) {
@@ -4738,9 +5040,9 @@ async function loadRelayTimeout() {
 async function saveRelayTimeout(event) {
   const button = event?.currentTarget || actionButtons.get("task-schedule-relay-timeout-save");
   const input = document.querySelector('[data-role="task-schedule-relay-timeout"]');
-  const seconds = Number.parseInt(input?.value, 10);
-  if (!Number.isFinite(seconds) || seconds < 5 || seconds > 600) {
-    addMessage({ author: "定时任务", text: "接力超时需为 5-600 秒。", kind: "thought", icon: "warn-log" });
+  const seconds = Number(input?.value);
+  if (!Number.isInteger(seconds) || seconds < 5 || seconds > 600) {
+    showPanelFeedback("relay-feedback", "请输入 5 到 600 之间的整数秒数", true);
     return;
   }
   setBusy(button, true, "保存中");
@@ -4750,12 +5052,13 @@ async function saveRelayTimeout(event) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ relay_timeout_seconds: seconds }),
     });
-    if (input && cfg && Number.isFinite(cfg.relay_timeout_seconds)) {
+    if (input && Number(input.value) === seconds && cfg && Number.isFinite(cfg.relay_timeout_seconds)) {
       input.value = cfg.relay_timeout_seconds;
+      delete input.dataset.edited;
     }
-    addMessage({ author: "定时任务", text: `接力超时已设为 ${cfg.relay_timeout_seconds} 秒。`, kind: "thought", icon: "ok-log" });
+    showPanelFeedback("relay-feedback", `已保存接力超时 · ${cfg.relay_timeout_seconds} 秒`);
   } catch (error) {
-    addMessage({ author: "定时任务", text: `保存接力超时失败：${error.message}`, kind: "thought", icon: "error-log" });
+    showPanelFeedback("relay-feedback", `保存失败 · ${error.message}`, true);
   } finally {
     setBusy(button, false);
   }
@@ -4838,30 +5141,153 @@ async function allowedRootRemove(path) {
   }
 }
 
+function scheduleField(name) {
+  return document.querySelector(`[data-role="task-schedule-${name}"]`);
+}
+
+// 矮窗口的提交栏会滚出视口。复用同一个提示区，随校验字段移动。
+function showScheduleFeedback(message = "", error = false, field = "") {
+  const note = document.getElementById("schedule-feedback");
+  if (!note || (!message && note.hidden)) return;
+  const previous = document.querySelector('.task-schedule-create [aria-describedby~="schedule-feedback"]');
+  if (previous) {
+    previous.removeAttribute("aria-invalid");
+    const ids = previous.getAttribute("aria-describedby").split(/\s+/).filter(id => id !== note.id);
+    if (ids.length) previous.setAttribute("aria-describedby", ids.join(" "));
+    else previous.removeAttribute("aria-describedby");
+  }
+  const target = field && scheduleField(field);
+  const control = field === "weekdays" ? target?.querySelector("input") : target;
+  if (control) {
+    target.after(note);
+    control.setAttribute("aria-describedby", [control.getAttribute("aria-describedby"), note.id].filter(Boolean).join(" "));
+    if (error) control.setAttribute("aria-invalid", "true");
+  } else {
+    document.querySelector(".task-schedule-footer-row").prepend(note);
+  }
+  showPanelFeedback("schedule-feedback", message, error);
+  if (control) {
+    control.focus({ preventScroll: true });
+    control.scrollIntoView({ block: "center", inline: "nearest" });
+  }
+}
+
+function scheduleTimingLabel(task) {
+  if (task.schedule_kind === "once") return task.run_at_ms ? new Date(task.run_at_ms).toLocaleString() : "请选择时间";
+  if (task.schedule_kind === "interval") return `立即首次执行 · 每 ${task.interval_ms / 60000} 分钟`;
+  const time = [task.wall_hour, task.wall_minute].map(n => String(n).padStart(2, "0")).join(":");
+  if (task.schedule_kind === "weekly") {
+    const days = (task.weekdays || []).map(day => "日一二三四五六"[day]).join("、");
+    return days ? `每周${days} ${time}` : "请选择星期";
+  }
+  return `每天 ${time}`;
+}
+
+function schedulePermissionLabel(task) {
+  const permissions = task.permissions || [];
+  if (!permissions.length) return "无额外授权";
+  return permissions.map(id => ({"full-access":"完全访问", "external-files":"外部文件"})[id] || id).join("、");
+}
+
+function scheduleDestination(task) {
+  if (task.task_kind === "goal") {
+    return (taskScheduleGoalRegistry.goals || []).find(goal => goal.id === task.goal_id)?.title || task.goal_id || "请选择目标";
+  }
+  if (!task.chat_room_id) return task.id ? "定时任务（系统聊天室）" : "请选择聊天室";
+  return (chatRoomRegistry.rooms || []).find(room => room.id === task.chat_room_id)?.name || "聊天室不可用";
+}
+
+function scheduleTargetName(task) {
+  const session = sessionById(task.target_session_id);
+  return session?.display_name || session?.name || task.target_session_name || task.target_session_id || "请选择会话";
+}
+
+function scheduleRouteLabel(task) {
+  return task.task_kind === "goal"
+    ? `目标 · ${scheduleDestination(task)}（按阶段角色执行）`
+    : `${scheduleTargetName(task)} → ${scheduleDestination(task)}`;
+}
+
+function scheduleGoalNotice(goal) {
+  if (!goal) return "目标任务由阶段角色执行。请选择已有目标，或新建并绑定。";
+  if (["cancelled", "completed"].includes(goal.status)) return "该目标已结束，定时触发时将停止推进。";
+  if (goal.status === "paused") return "该目标已暂停，恢复后才能继续推进。";
+  if (!goal.phases?.length) return "目标尚无阶段。请先生成计划并分配角色，定时触发后才能推进。";
+  if (!goalRolesReady()) return "请核对阶段角色分配，缺少执行会话的阶段无法推进。";
+  return "各阶段按目标中的角色分配执行。";
+}
+
+function updateScheduleSummary() {
+  const node = document.querySelector('[data-role="schedule-summary"]');
+  if (!node) return;
+  const task = taskSchedulePayloadFromForm();
+  const other = document.querySelector('[data-role="schedule-other-room"]');
+  other.hidden = !task.chat_room_id || task.chat_room_id === activeChatRoomId || !activeChatRoomId;
+  const isGoal = task.task_kind === "goal";
+  if (isGoal) {
+    const goal = (taskScheduleGoalRegistry.goals || []).find(item => item.id === task.goal_id);
+    scheduleField("open-goal").hidden = !goal;
+    scheduleField("goal-hint").textContent = scheduleGoalNotice(goal);
+  }
+  scheduleField("files-hint").hidden = !task.permissions.includes("external-files");
+  const grant = task.permissions.includes("full-access") ? "（每次授权 5 分钟）" : "";
+  const detail = isGoal ? `关联会话 · ${scheduleTargetName(task)}` : schedulePermissionLabel(task) + grant;
+  node.textContent = `${scheduleRouteLabel(task)}\n${scheduleTimingLabel(task)} · ${detail}`;
+  node.classList.toggle("has-grant", Boolean(task.permissions.length));
+}
+
+function resetTaskScheduleForm(message = "") {
+  const form = document.querySelector(".task-schedule-create");
+  if (!form) return;
+  scheduleDraftEdited = false;
+  for (const input of form.querySelectorAll("input,textarea")) {
+    if (input.type === "checkbox") input.checked = input.defaultChecked;
+    else input.value = input.defaultValue;
+  }
+  for (const select of form.querySelectorAll("select")) select.selectedIndex = 0;
+  scheduleField("session").value = scheduleInitialSessionId();
+  delete scheduleField("room").dataset.manual;
+  renderTaskScheduleRoomOptions();
+  taskScheduleSyncKindVisibility();
+  taskScheduleSyncTaskKindVisibility();
+  showScheduleFeedback(message);
+  updateScheduleSummary();
+}
+
+// 只在新建或主动重置时取聊天室单选。多人、团队、待确认名单都需要明确选择会话。
+function scheduleInitialSessionId() {
+  if (!activeChatRoomId || window.CoolzhuChatExperience?.changingEnvironment) return "";
+  const ids = getSelectedAgentIds();
+  if (ids.length !== 1 || agentTargetSelectionError(ids)) return "";
+  return sessionById(ids[0])?.id || "";
+}
+
 function renderTaskScheduleSessionOptions() {
   const select = document.querySelector('[data-role="task-schedule-session"]');
   if (!select) {
     return;
   }
-  const current = select.value || activeSessionId || "";
+  const current = select.value;
   select.replaceChildren();
-  (sessionRegistry.sessions || []).forEach((session) => {
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = "请选择一个会话";
+  select.append(placeholder);
+  (sessionRegistry.sessions || []).filter(s => s.backend_kind !== "retired").forEach((session) => {
     const option = document.createElement("option");
     option.value = session.id;
     option.textContent = session.display_name || session.name || session.id;
     select.append(option);
   });
-  if (current) {
-    select.value = current;
-  }
+  // 刷新时不能把草稿里已删除的会话自动替换成其他执行人。
+  select.value = sessionById(current)?.id || "";
 }
 
 function renderTaskScheduleRoomOptions() {
   const select = document.querySelector('[data-role="task-schedule-room"]');
   if (!select) return;
   const rooms = chatRoomRegistry.rooms || [];
-  const current = select.dataset.roomOptionsInitialized === "true"
-    ? select.value : (select.value || activeChatRoomId || "");
+  const current = select.dataset.manual === "true" ? select.value : (activeChatRoomId || "");
   select.replaceChildren();
   const placeholder = document.createElement("option");
   placeholder.value = "";
@@ -4875,7 +5301,7 @@ function renderTaskScheduleRoomOptions() {
   });
   // 已删除目标保持空选项，不能无提示改投其它房间。
   select.value = current;
-  if (rooms.length) select.dataset.roomOptionsInitialized = "true";
+  updateScheduleSummary();
 }
 
 // 目标推进型：把可绑定目标填入选择器（数据来自 refreshTaskSchedules 拉取的 /api/goals）。
@@ -4887,13 +5313,11 @@ function renderTaskScheduleGoalOptions() {
   const current = select.value || "";
   select.replaceChildren();
   const goals = taskScheduleGoalRegistry.goals || [];
-  if (!goals.length) {
-    const option = document.createElement("option");
-    option.value = "";
-    option.textContent = "（暂无目标，请先在目标模式中创建）";
-    select.append(option);
-    return;
-  }
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = taskScheduleGoalRegistry.loadError ? "目标读取失败，请刷新"
+    : goals.length ? "请选择要推进的目标" : "暂无目标，可新建并绑定";
+  select.append(placeholder);
   goals.forEach((goal) => {
     const option = document.createElement("option");
     option.value = goal.id;
@@ -4901,9 +5325,7 @@ function renderTaskScheduleGoalOptions() {
     option.textContent = `${goal.title || goal.id}${status}`;
     select.append(option);
   });
-  if (current) {
-    select.value = current;
-  }
+  select.value = goals.some(goal => goal.id === current) ? current : "";
 }
 
 // 任务类型切换：目标推进型显示目标选择器并调整内容输入框提示。
@@ -4915,6 +5337,9 @@ function taskScheduleSyncTaskKindVisibility() {
   if (goalSelect) {
     goalSelect.hidden = kind !== "goal";
   }
+  scheduleField("goal-tools").hidden = kind !== "goal";
+  scheduleField("permissions").hidden = kind === "goal";
+  scheduleField("session-label").textContent = kind === "goal" ? "关联会话" : "执行会话";
   if (roomSelect) roomSelect.hidden = kind === "goal";
   if (content) {
     content.placeholder =
@@ -4924,35 +5349,145 @@ function taskScheduleSyncTaskKindVisibility() {
   }
 }
 
-function taskRenderSchedules(registry = {}, error = null) {
+function initScheduleControls() {
+  scheduleField("new")?.addEventListener("click", () => showScheduleEditor(true));
+  scheduleField("back")?.addEventListener("click", () => showScheduleEditor(false));
+  scheduleField("refresh")?.addEventListener("click", async event => {
+    const button = event.currentTarget;
+    setBusy(button, true, "刷新中");
+    try { await refreshTaskSchedules(); }
+    finally { setBusy(button, false); }
+  });
+  for (const field of ["search", "grant", "state"]) {
+    scheduleField(field)?.addEventListener(field === "search" ? "input" : "change", () => {
+      showPanelFeedback("schedule-list-feedback", "");
+      renderScheduleList();
+    });
+  }
+  scheduleField("clear")?.addEventListener("click", () => {
+    clearScheduleFilters();
+    renderScheduleList();
+    scheduleField("search").focus();
+  });
+  initScheduleGoalDialog();
+}
+
+function showScheduleEditor(open, focus = true) {
+  const editor = document.querySelector('[data-role="schedule-editor"]');
+  const list = document.querySelector('[data-role="schedule-list-view"]');
+  if (!editor || !list) return;
+  editor.hidden = !open;
+  list.hidden = open;
+  const newButton = scheduleField("new");
+  newButton.textContent = scheduleDraftEdited ? "继续编辑" : "新建计划";
+  if (open) {
+    if (scheduleDraftEdited) updateScheduleSummary();
+    else resetTaskScheduleForm();
+  }
+  if (!focus || editor.closest("[data-task-pane]")?.hidden) return;
+  const control = open ? scheduleField("session") : newButton;
+  control.focus({ preventScroll: true });
+  const panel = document.querySelector('[data-role="schedules-panel"]');
+  if (panel) panel.scrollTop = 0;
+}
+
+function clearScheduleFilters() {
+  for (const field of ["search", "grant", "state"]) scheduleField(field).value = "";
+  showPanelFeedback("schedule-list-feedback", "");
+}
+
+function scheduleFilters() {
+  return {
+    search: scheduleField("search").value.trim().toLowerCase(),
+    grant: scheduleField("grant").value,
+    state: scheduleField("state").value,
+  };
+}
+
+// 列表、计数、人工运行核对共用相同的权限与领取状态判定。双授权可分别命中两项。
+function scheduleView(registry, filters = scheduleFilters()) {
+  const tasks = registry.tasks || [];
+  const claimed = new Map((registry.occurrences || []).map(item => [`${item.id}:${Number(item.scheduled_for_ms)}`, item]));
+  const counts = { "": tasks.length, extra: 0, "full-access": 0, "external-files": 0, none: 0 };
+  const rows = [];
+  const runnable = [];
+  let reviewCount = 0;
+  let extraCount = 0;
+  for (const task of tasks) {
+    const permissions = task.permissions || [];
+    const group = permissions.length ? "extra" : "none";
+    counts[group]++;
+    for (const grant of ["full-access", "external-files"]) {
+      if (permissions.includes(grant)) counts[grant]++;
+    }
+    if (filters.grant && filters.grant !== group && !permissions.includes(filters.grant)) continue;
+    const occurrence = claimed.get(`${task.id}:${Number(task.run_at_ms)}`);
+    const due = task.status === "scheduled" && task.run_at_ms <= registry.generated_at;
+    const state = occurrence ? "review" : due ? "due"
+      : task.status === "scheduled" ? "upcoming" : task.status;
+    const issue = task.last_error || ["failed", "error"].includes(task.status);
+    if (filters.state && !(filters.state === "error" ? issue : state === filters.state)) continue;
+    if (filters.search && ![task.content, scheduleTargetName(task), scheduleDestination(task)]
+      .some(value => String(value || "").toLowerCase().includes(filters.search))) continue;
+    rows.push({ task, occurrence, state });
+    if (due && !occurrence) runnable.push(task);
+    if (state === "review") reviewCount++;
+    if (permissions.length) extraCount++;
+  }
+  return { rows, runnable, counts, reviewCount, extraCount, filtered: Object.values(filters).some(Boolean) };
+}
+
+function updateDueButton(view) {
+  const button = actionButtons.get("task-schedule-run-due");
+  if (!button || button.getAttribute("aria-busy") === "true") return;
+  const count = view.runnable.length;
+  const label = view.filtered ? "运行筛选内到期任务" : "运行全部到期任务";
+  button.textContent = button.dataset.label = `${label}（${count}）`;
+  button.setAttribute("aria-label", button.textContent);
+  button.disabled = !count;
+}
+
+function taskRenderSchedules(registry = taskScheduleRegistry) {
   renderTaskScheduleSessionOptions();
   renderTaskScheduleRoomOptions();
   renderTaskScheduleGoalOptions();
   taskScheduleSyncTaskKindVisibility();
-  const list = document.querySelector('[data-role="task-schedule-list"]');
-  const occurrences = Array.isArray(registry.occurrences) ? registry.occurrences : [];
-  const occurrenceById = new Map(occurrences.map((item) => [item.id, item]));
-  const dueCount = Math.max(0, Number(registry.due_count) || 0);
-  const reviewCount = Math.min(dueCount, occurrences.length);
-  setBindText("tasks.scheduleDue", reviewCount
-    ? `${dueCount - reviewCount} 项可执行 · ${reviewCount} 项待核对`
-    : `${dueCount} 项待执行`);
-  if (!list) {
-    return;
+  updateScheduleSummary();
+  renderScheduleList(registry);
+}
+
+function renderScheduleList(registry = taskScheduleRegistry) {
+  const list = scheduleField("list");
+  if (!list) return;
+  const filters = scheduleFilters();
+  const view = scheduleView(registry, filters);
+  displayedScheduleView = { registry, filters, view };
+  updateDueButton(view);
+  const { rows, counts, extraCount, reviewCount, filtered } = view;
+  const count = document.querySelector('[data-role="schedule-count"]');
+  count.textContent = registry.loadError ? "计划列表" : filtered ? `显示 ${rows.length} / ${counts[""]} 项` : `全部 ${rows.length} 项`;
+  scheduleField("filters").hidden = !counts[""] && !filtered;
+  scheduleField("operations").hidden = !counts[""];
+  for (const option of scheduleField("grant").options) {
+    option.dataset.label ||= option.textContent;
+    option.textContent = `${option.dataset.label}（${counts[option.value]}）`;
   }
+  scheduleField("clear").disabled = !filtered;
+  scheduleField("scope").hidden = !filtered;
+  setBindText("tasks.scheduleDue", [
+    `${view.runnable.length} 项可执行`,
+    reviewCount && `${reviewCount} 项待核对`,
+    extraCount && `${extraCount} 项有额外授权`,
+  ].filter(Boolean).join(" · "));
+  const expanded = new Set(Array.from(list.querySelectorAll("details[open]"), node => node.closest("article").dataset.scheduleId));
+  const focused = list.contains(document.activeElement) ? document.activeElement : null;
+  const focusedId = focused?.closest("article")?.dataset.scheduleId;
   list.replaceChildren();
-  if (error) {
+  if (registry.loadError || !rows.length) {
     const empty = document.createElement("div");
     empty.className = "task-window-empty";
-    empty.textContent = `定时任务加载失败：${error.message}`;
-    list.append(empty);
-    return;
-  }
-  const tasks = registry.tasks || [];
-  if (!tasks.length) {
-    const empty = document.createElement("div");
-    empty.className = "task-window-empty";
-    empty.textContent = "暂无定时任务。";
+    empty.textContent = registry.loadError ? `定时任务读取失败，请刷新重试。${registry.loadError}`
+      : counts[""] ? "没有符合条件的计划。可清除筛选后查看全部。" : "还没有计划。点击「新建计划」安排任务。";
     list.append(empty);
     return;
   }
@@ -4963,7 +5498,7 @@ function taskRenderSchedules(registry = {}, error = null) {
     if (task.schedule_kind === "daily") return `每天 ${hh}:${mm}`;
     if (task.schedule_kind === "weekly") {
       const days = (task.weekdays || []).map((d) => "周" + (names[d] || d)).join("、");
-      return `每周${days || "（全周）"} ${hh}:${mm}`;
+      return `${days ? "每" + days : "每周（全周）"} ${hh}:${mm}`;
     }
     if (task.schedule_kind === "interval" && task.interval_ms) {
       return `每 ${Math.round(task.interval_ms / 60000)} 分钟`;
@@ -4974,7 +5509,7 @@ function taskRenderSchedules(registry = {}, error = null) {
     const goal = (taskScheduleGoalRegistry.goals || []).find((item) => item.id === goalId);
     return goal ? goal.title || goal.id : goalId;
   };
-  function taskScheduleMetaLine(task, describeSchedule) {
+  function taskScheduleMetaLine(task, state) {
     const parts = [describeSchedule(task)];
     const status = String(task.status || "").trim().toLowerCase();
     const runAt = Number(task.run_at_ms || 0);
@@ -4982,15 +5517,15 @@ function taskRenderSchedules(registry = {}, error = null) {
       parts.push(`${["scheduled", "pending"].includes(status) ? "下次" : "计划"} ${new Date(runAt).toLocaleString()}`);
     }
     if (status) {
-      parts.push(({ scheduled: "待执行", executed: "已执行" })[status] || goalStatusDisplay(status));
+      parts.push(({ due: "到期可执行", review: "待核对", upcoming: "未到期", executed: "已执行" })[state] || goalStatusDisplay(status));
     }
     return parts.join(" · ");
   }
-  tasks.forEach((task) => {
+  rows.forEach(({ task, occurrence, state }) => {
     const item = document.createElement("article");
     item.className = `task-schedule-item is-${task.status || "scheduled"}`;
-    const occurrence = occurrenceById.get(task.id);
-    const occurrenceLine = occurrence && Number(occurrence.scheduled_for_ms) === Number(task.run_at_ms)
+    item.dataset.scheduleId = task.id;
+    const occurrenceLine = occurrence
       ? `<small class="task-schedule-error"><img class="wuxia-inline-icon" src="./assets/icons-wuxia/alert-triangle.svg" alt="" /> ${escapeHtml(occurrence.message || "执行状态暂不可用，请核查")}</small>`
       : "";
     const isGoal = task.task_kind === "goal";
@@ -5008,26 +5543,32 @@ function taskRenderSchedules(registry = {}, error = null) {
     const errLine = task.last_error
       ? `<small class="task-schedule-error"><img class="wuxia-inline-icon" src="./assets/icons-wuxia/alert-triangle.svg" alt="" /> ${escapeHtml(task.last_error)}</small>`
       : "";
-    const targetSession = (sessionRegistry.sessions || []).find((session) => session.id === task.target_session_id);
-    const targetName = task.target_session_name || targetSession?.display_name || targetSession?.name || "会话已不可用";
+    const targetName = scheduleTargetName(task);
     const content = String(task.content || "");
     const characters = Array.from(content);
-    const preview = characters.slice(0, 240).join("") + (characters.length > 240 ? "…" : "");
-    const fullContent = characters.length > 240 ? `<details class="task-schedule-full-content"><summary title="展开任务全文" aria-label="展开任务全文"><img class="wuxia-inline-icon" src="./assets/icons-wuxia/chevron.svg" alt="" /></summary><pre>${escapeHtml(content)}</pre></details>` : "";
+    const needsFullText = characters.length > 72 || content.split("\n").length > 3;
+    const preview = needsFullText ? characters.slice(0, 72).join("").split("\n").slice(0, 3).join("\n") + "…" : content;
+    const fullContent = needsFullText ? `<details class="task-schedule-full-content"${expanded.has(task.id) ? " open" : ""}><summary>任务全文</summary><pre>${escapeHtml(content)}</pre></details>` : "";
+    const grantNote = isGoal ? "（按阶段角色执行）"
+      : task.permissions?.includes("full-access") ? "（完全访问每次 5 分钟）" : "";
     item.innerHTML = `
       <div>
         <header class="task-schedule-heading"><strong title="${escapeHtml(targetName)}">${escapeHtml(targetName)}</strong><span class="task-schedule-badge ${isGoal ? "is-goal" : "is-poll"}">${kindBadge}</span></header>
         ${goalLine}
         ${roomLine}
-        <small class="task-schedule-status">${escapeHtml(taskScheduleMetaLine(task, describeSchedule))}</small>
+        ${task.permissions?.length ? `<small class="schedule-grant">权限标记 · ${escapeHtml(schedulePermissionLabel(task))}${grantNote}</small>` : ""}
+        <small class="task-schedule-status">${escapeHtml(taskScheduleMetaLine(task, state))}</small>
         ${occurrenceLine}
         ${errLine}
         <p class="task-schedule-preview">${escapeHtml(preview)}</p>
         ${fullContent}
       </div>
-      <button type="button" class="task-schedule-delete" data-schedule-delete="${escapeHtml(task.id || "")}" title="删除定时任务" aria-label="删除定时任务"><img class="wuxia-inline-icon" src="./assets/icons-wuxia/delete.svg" alt="" /></button>
+      <button type="button" class="task-schedule-delete" data-schedule-delete="${escapeHtml(task.id || "")}" title="删除定时任务" aria-label="删除定时任务 · ${escapeHtml(targetName)} · ${escapeHtml(preview.slice(0, 32))}"><img class="wuxia-inline-icon" src="./assets/icons-wuxia/delete.svg" alt="" /></button>
     `;
     list.append(item);
+    if (focusedId === task.id) {
+      item.querySelector(focused.tagName === "SUMMARY" ? "summary" : "button")?.focus({ preventScroll: true });
+    }
   });
 }
 
@@ -5056,9 +5597,9 @@ function taskSchedulePayloadFromForm() {
   const goalId = document.querySelector('[data-role="task-schedule-goal"]')?.value || "";
   const tzOffset = -new Date().getTimezoneOffset(); // 东八区 = +480
   const payload = {
-    target_session_id: document.querySelector('[data-role="task-schedule-session"]')?.value || activeSessionId || "",
+    target_session_id: document.querySelector('[data-role="task-schedule-session"]')?.value || "",
     content: document.querySelector('[data-role="task-schedule-content"]')?.value || "",
-    permissions,
+    permissions: taskKind === "poll" ? permissions : [],
     schedule_kind: kind,
     tz_offset_minutes: tzOffset,
     task_kind: taskKind,
@@ -5081,8 +5622,7 @@ function taskSchedulePayloadFromForm() {
     payload.run_at_ms = Date.now();
   } else {
     const timeInput = document.querySelector('[data-role="task-schedule-time"]');
-    const runAt = timeInput?.value ? new Date(timeInput.value).getTime() : Date.now();
-    payload.run_at_ms = Number.isFinite(runAt) ? runAt : Date.now();
+    payload.run_at_ms = timeInput?.value ? new Date(timeInput.value).getTime() : null;
   }
   return payload;
 }
@@ -5090,47 +5630,94 @@ function taskSchedulePayloadFromForm() {
 async function taskScheduleCreate(event) {
   const button = event?.currentTarget || actionButtons.get("task-schedule-create");
   const payload = taskSchedulePayloadFromForm();
-  if (!payload.target_session_id || !payload.content.trim()) {
-    addMessage({ author: "定时任务", text: "请选择会话并填写任务内容。", kind: "thought", icon: "warn-log" });
-    return;
-  }
+  const issue = (message, field) => showScheduleFeedback(message, true, field);
+  if (!payload.target_session_id) return issue(payload.task_kind === "goal" ? "请选择关联会话" : "请选择执行会话", "session");
   if (payload.task_kind === "goal" && !payload.goal_id) {
-    addMessage({ author: "定时任务", text: "目标推进型任务需要绑定目标（请先在目标模式中创建）。", kind: "thought", icon: "warn-log" });
-    return;
+    return issue("请选择要推进的目标，或点击「新建并绑定目标」", "goal");
   }
   if (payload.task_kind === "poll" && !payload.chat_room_id) {
-    addMessage({ author: "定时任务", text: "请选择结果聊天室；任务将固定投递到所选聊天室。", kind: "thought", icon: "warn-log" });
-    return;
+    return issue("请选择接收任务结果的聊天室", "room");
   }
-  setBusy(button, true, "添加中");
+  if (payload.schedule_kind === "once" && !(payload.run_at_ms > Date.now())) return issue("请选择未来的执行时间", "time");
+  if (payload.schedule_kind === "weekly" && !payload.weekdays.length) return issue("请选择每周的执行日", "weekdays");
+  if (["daily", "weekly"].includes(payload.schedule_kind) && !scheduleField("wall-time").value) return issue("请选择触发时刻", "wall-time");
+  if (payload.schedule_kind === "interval" && (!scheduleField("interval-min").value || !scheduleField("interval-min").checkValidity())) return issue("执行间隔必须是正整数分钟", "interval-min");
+  if (!payload.content.trim()) return issue("请填写任务内容", "content");
+  const scope = projectRequestScope();
+  const form = document.querySelector(".task-schedule-create");
+  if (form.inert) return;
+  form.inert = true;
+  scheduleField("back").disabled = true;
+  setBusy(button, true, "创建中");
   try {
-    taskScheduleRegistry = await requestJson("/api/task-schedules", {
+    const registry = await requestJson("/api/task-schedules", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const content = document.querySelector('[data-role="task-schedule-content"]');
-    if (content) {
-      content.value = "";
-    }
+    if (!projectRequestScopeCurrent(scope)) return;
+    scheduleRequestId++;
+    taskScheduleRegistry = registry;
+    resetTaskScheduleForm();
+    clearScheduleFilters();
     taskRenderSchedules(taskScheduleRegistry);
+    showScheduleEditor(false);
+    showPanelFeedback("schedule-list-feedback", `计划已创建 · ${scheduleRouteLabel(payload)}`);
   } catch (error) {
-    addMessage({ author: "定时任务", text: `创建失败：${error.message}`, kind: "thought", icon: "error-log" });
+    if (projectRequestScopeCurrent(scope)) issue(`创建失败 · ${error.message}`);
   } finally {
+    form.inert = false;
+    scheduleField("back").disabled = false;
     setBusy(button, false);
   }
 }
 
 async function taskScheduleRunDue(event) {
   const button = event?.currentTarget || actionButtons.get("task-schedule-run-due");
-  setBusy(button, true, "执行中");
+  if (button?.getAttribute("aria-busy") === "true") return;
+  if (!displayedScheduleView || displayedScheduleView.registry !== taskScheduleRegistry) return;
+  const { filters, view } = displayedScheduleView;
+  const sameFilters = () => JSON.stringify(filters) === JSON.stringify(scheduleFilters());
+  if (!view.runnable.length || !sameFilters()) return;
+  const scope = projectRequestScope();
+  const workspaceId = taskScheduleRegistry.workspace_id;
+  const clicked = new Map(view.runnable.map(task => [task.id, task.run_at_ms]));
+  const request = ++scheduleRequestId;
+  setBusy(button, true, "正在核对");
   try {
-    await requestJson("/api/task-schedules/run-due", { method: "POST" });
+    const latest = await requestJson("/api/task-schedules");
+    if (!projectRequestScopeCurrent(scope)) return;
+    if (request !== scheduleRequestId || !sameFilters() || (workspaceId && workspaceId !== latest.workspace_id)) {
+      return showPanelFeedback("schedule-list-feedback", "列表或筛选已变化，请重新核对到期任务。", true);
+    }
+    taskScheduleRegistry = latest;
+    taskRenderSchedules(latest);
+    // 点击后才到期、刚改期或不再满足筛选条件的任务，一律留给下一次核对。
+    const tasks = scheduleView(latest, filters).runnable.filter(task =>
+      clicked.has(task.id) && clicked.get(task.id) === task.run_at_ms);
+    if (!tasks.length) return showPanelFeedback("schedule-list-feedback", "原清单中已无可执行的到期任务。");
+    const lines = tasks.map(task => `${scheduleRouteLabel(task)}\n${schedulePermissionLabel(task)} · ${task.content}`);
+    const accepted = await confirmConsoleAction(`运行 ${tasks.length} 项到期任务？`,
+      view.filtered ? "仅运行当前筛选内列出的计划。其余计划仍按原定时间自动调度。"
+        : "范围为当前工程。仅执行下列仍到期且配置未变的任务。", lines, "确认运行");
+    if (!accepted || !projectRequestScopeCurrent(scope)) return;
+    if (!sameFilters() || request !== scheduleRequestId) {
+      return showPanelFeedback("schedule-list-feedback", "列表或筛选已变化，请重新核对到期任务。", true);
+    }
+    setBusy(button, true, "执行中");
+    const result = await requestJson("/api/task-schedules/run-due/reviewed", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ workspace_id: latest.workspace_id, tasks }),
+    });
+    if (!projectRequestScopeCurrent(scope)) return;
+    const ran = (result.ran || []).filter(item => item.status === "executed").length;
+    showPanelFeedback("schedule-list-feedback", `已执行 ${ran} 项 · 跳过或未完成 ${tasks.length - ran} 项`);
     await refreshTaskSchedules();
   } catch (error) {
-    addMessage({ author: "定时任务", text: `执行失败：${error.message}`, kind: "thought", icon: "error-log" });
+    if (projectRequestScopeCurrent(scope)) showPanelFeedback("schedule-list-feedback", `执行失败 · ${error.message}`, true);
   } finally {
     setBusy(button, false);
+    if (displayedScheduleView) updateDueButton(displayedScheduleView.view);
   }
 }
 
@@ -5143,14 +5730,26 @@ async function taskScheduleHandleListClick(event) {
   if (!scheduleId) {
     return;
   }
+  const task = taskScheduleRegistry.tasks.find(item => item.id === scheduleId);
+  const scope = projectRequestScope();
+  if (!task || !await confirmConsoleAction("删除定时任务？", "删除后将停止后续调度。",
+    [scheduleRouteLabel(task), `${schedulePermissionLabel(task)} · ${task.content}`], "删除计划", { destructive: true })) return;
+  if (!projectRequestScopeCurrent(scope)) return;
   setBusy(deleteButton, true, "删除中");
   try {
-    taskScheduleRegistry = await requestJson(`/api/task-schedules/${encodeURIComponent(scheduleId)}`, {
+    const registry = await requestJson(`/api/task-schedules/${encodeURIComponent(scheduleId)}`, {
       method: "DELETE",
     });
+    if (!projectRequestScopeCurrent(scope)) return;
+    scheduleRequestId++;
+    taskScheduleRegistry = registry;
     taskRenderSchedules(taskScheduleRegistry);
+    showPanelFeedback("schedule-list-feedback", `计划已删除 · ${scheduleTargetName(task)}`);
+    if (deleteButton === document.activeElement || document.activeElement === document.body) {
+      scheduleField("search")?.focus({ preventScroll: true });
+    }
   } catch (error) {
-    addMessage({ author: "定时任务", text: `删除失败：${error.message}`, kind: "thought", icon: "error-log" });
+    if (projectRequestScopeCurrent(scope)) showPanelFeedback("schedule-list-feedback", `删除失败 · ${error.message}`, true);
   } finally {
     setBusy(deleteButton, false);
   }
@@ -5600,41 +6199,64 @@ function chatPermissionRequestCurrent(roomId, scope, requestSerial) {
   return activeChatRoomId === roomId && projectRequestScopeCurrent(scope) && chatPermissionRequestSerial === requestSerial;
 }
 
+function focusPermissionEditor() {
+  const panel = document.querySelector(".top-chat-permission-dialog");
+  const target = panel.querySelector('select:enabled, [data-role="chat-permission-retry"]:not([hidden])')
+    || panel.querySelector('[data-role="chat-permission-close"]');
+  target.focus({preventScroll:true});
+}
+
+// 顶栏只显示服务端已确认的权限。下拉框的选择仅在本次展开期间有效。
+function updatePermissionDraft(reset = false) {
+  const panel = document.querySelector(".top-chat-permission-dialog");
+  if (!panel) return;
+  const field = role => panel.querySelector(`[data-role="chat-permission-${role}"]`);
+  const select = field("select"), save = actionButtons.get("chat-permission-save");
+  const status = taskFullAccessStatus;
+  const known = chatPermissionStatusKnown(), busy = save.classList.contains("is-busy");
+  const active = known && status.permission_profile === "full-access" && status.full_access === true;
+  const profile = active ? "full-access" : "workspace-write";
+  const room = chatRoomRegistry.rooms?.find(item => item.id === activeChatRoomId);
+  const name = activeChatRoomId ? room?.name || (known && status.room_name) || activeChatRoomId : "尚未选择聊天室";
+  field("room").textContent = name;
+  field("room").title = name;
+  field("current").textContent = known ? (active ? "已生效 · 完全访问" : "已生效 · 默认权限") : "尚未确认权限";
+  if (reset || !known) select.value = known ? profile : "";
+  const changed = known && select.value !== profile;
+  const elevate = select.value === "full-access";
+  select.disabled = !known || busy;
+  field("reset").hidden = !changed || busy;
+  field("retry").hidden = !activeChatRoomId || known || Boolean(status.loading) || busy;
+  showPanelFeedback("chat-permission-error", "", false);
+  panel.classList.toggle("is-risk", known && elevate);
+  const hint = !activeChatRoomId ? "请先选择聊天室。"
+    : !known ? status.loading ? "正在读取本聊天室的权限…" : "无法确认当前权限，请重新读取。"
+    : changed && elevate ? "尚未生效。完全访问允许执行命令和写入工程外文件，需两次确认。应用重启后失效。"
+    : changed ? "应用后将撤销本聊天室的完全访问权限。"
+    : active ? "仅限本聊天室，应用重启后失效。选择默认权限可撤销。"
+    : "仅更改本聊天室的权限。开启完全访问需要两次确认。";
+  field("hint").textContent = hint + (known && status.dev_open_permissions
+    ? " 工程调试权限已开放，桌面操作仍需本聊天室的完全访问授权。" : "");
+  if (!busy) {
+    save.textContent = changed ? (elevate ? "确认开启…" : "恢复默认权限") : "应用更改";
+    save.dataset.label = save.textContent;
+    save.disabled = !changed;
+  }
+  save.hidden = !known && !busy;
+}
+
 function taskRenderFullAccessStatus(status = {}) {
   const hasRoom = Boolean(activeChatRoomId);
   const known = hasRoom && Boolean(projectWorkspaceScope) && status.room_id === activeChatRoomId && !status.error && !status.loading;
   // 顶栏与授权详情描述当前聊天室已保存的授权；工程调试开放不等于 CU 房间授权。
   const active = known && status.permission_profile === "full-access" && status.full_access === true;
-  const permissionProfile = known ? status.permission_profile || "workspace-write" : "workspace-write";
   setBindText("tasks.fullAccessStatus", !hasRoom ? "未选择聊天室" : !known ? (status.loading ? "加载中" : status.error ? "读取失败" : "状态未知") : active ? "已启用 · 完全访问" : "未启用 · 工作区范围");
-  const permissionSelect = document.querySelector('[data-role="chat-permission-select"]');
   const permissionStatus = document.querySelector('[data-role="chat-permission-status"]');
-  const permissionHint = document.querySelector('[data-role="chat-permission-hint"]');
-  if (permissionSelect) {
-    permissionSelect.value = permissionProfile;
-    permissionSelect.disabled = !known;
-  }
-  const permissionSaveButton = actionButtons.get("chat-permission-save");
-  if (permissionSaveButton && !permissionSaveButton.classList.contains("is-busy")) {
-    permissionSaveButton.disabled = !known;
-  }
   if (permissionStatus) {
     permissionStatus.textContent = !hasRoom ? "未选择" : !known ? (status.loading ? "加载中" : status.error ? "读取失败" : "状态未知") : active ? "完全访问" : "默认权限";
     permissionStatus.title = known && status.dev_open_permissions && !active
       ? "工程默认开放不代表当前聊天室已授权桌面操作；computer-use 仍需本聊天室的完全访问授权。"
       : permissionStatus.textContent;
-  }
-  if (permissionHint) {
-    permissionHint.textContent = !hasRoom
-      ? "请选择聊天室后设置权限。"
-      : !known
-      ? status.loading ? "正在读取当前聊天室权限，请稍后。" : "权限状态未能读取，请刷新后重试。"
-      : status.dev_open_permissions && !active
-      ? "工程默认开放不代表当前聊天室已授权桌面操作；如需 computer-use，请为本聊天室选择完全访问并完成双重确认。"
-      : permissionProfile === "full-access"
-      ? "当前聊天室已启用完全访问；撤销或切换权限需要经过安全确认。"
-      : "权限只对当前聊天室生效；启用完全访问仍需双重确认。";
-    permissionHint.title = permissionHint.textContent;
   }
   const roomName = status.room_name || chatRoomRegistry.rooms?.find((item) => item.id === activeChatRoomId)?.name;
   const roomEl = document.querySelector('[data-role="authorization-selected-room"]');
@@ -5663,6 +6285,7 @@ function taskRenderFullAccessStatus(status = {}) {
   const enable = actionButtons.get("full-access-enable");
   if (enable && !enable.classList.contains("is-busy")) enable.disabled = !known;
   taskFullAccessStatus = status;
+  updatePermissionDraft(true);
   renderChatRightRailStatus();
 }
 
@@ -5671,7 +6294,7 @@ async function saveChatRoomPermission(event) {
   const select = document.querySelector('[data-role="chat-permission-select"]');
   const roomId = activeChatRoomId;
   const scope = projectRequestScope();
-  if (!roomId || !select) {
+  if (!roomId || !select || select.disabled || button?.disabled) {
     return;
   }
   if (!chatPermissionStatusKnown(roomId) || !scope.workspace) {
@@ -5688,10 +6311,20 @@ async function saveChatRoomPermission(event) {
   let riskAcknowledged = false;
   let confirmedTwice = false;
   if (selectedProfile === "full-access") {
-    riskAcknowledged = window.confirm("确认将当前聊天室权限提升为完全访问？这会允许更广泛的文件和命令操作。");
-    confirmedTwice = riskAcknowledged && window.confirm("再次确认：完全访问仍受工具审批和安全策略约束，是否继续？");
-    if (!riskAcknowledged || !confirmedTwice) {
-      select.value = currentProfile;
+    const serial = chatPermissionRequestSerial;
+    const roomName = chatRoomRegistry.rooms?.find(item => item.id === roomId)?.name || taskFullAccessStatus.room_name || roomId;
+    const valid = () => chatPermissionRequestCurrent(roomId, scope, serial) && chatPermissionStatusKnown(roomId)
+      && select.value === selectedProfile && document.querySelector(".top-chat-permissions")?.open;
+    riskAcknowledged = await confirmConsoleAction("允许完全访问？",
+      "本聊天室将可以执行命令、写入工程外的文件，并在已配置时使用桌面操作。", [`聊天室　${roomName}`], "继续核对");
+    if (!valid()) return;
+    confirmedTwice = riskAcknowledged && await confirmConsoleAction("再次确认完全访问",
+      "仍受工具审批和安全策略约束。可随时恢复默认权限，应用重启后授权失效。",
+      [`聊天室　${roomName}`, workspaceDisplayPath(scope.workspace)], "开启完全访问");
+    if (!valid()) return;
+    if (!confirmedTwice) {
+      updatePermissionDraft(true);
+      select.focus();
       return;
     }
   }
@@ -5699,6 +6332,8 @@ async function saveChatRoomPermission(event) {
   const requestSerial = ++chatPermissionRequestSerial;
   chatPermissionInFlight=null;
   setBusy(button, true, "保存中");
+  updatePermissionDraft();
+  let saveError = "";
   try {
     const status = await requestJson(`/api/chat/rooms/${encodeURIComponent(roomId)}/permissions`, {
       method: "PATCH",
@@ -5715,17 +6350,22 @@ async function saveChatRoomPermission(event) {
       return;
     }
     taskRenderFullAccessStatus(status);
-    closeTopChatPermissions();
+    closeTopChatPermissions({focusSummary:true});
+    if (["skills","plugin-market"].includes(chatToolWindowId)) void refreshQuickCatalogWindow(chatToolWindowId);
     await refreshToolAudit();
   } catch (error) {
     if (!chatPermissionRequestCurrent(roomId, scope, requestSerial)) return;
-    select.value = currentProfile;
-    taskRenderFullAccessStatus(taskFullAccessStatus);
-    addMessage({ author: "聊天室权限", text: `权限保存失败：${error.message}`, kind: "thought", icon: "error-log" });
-    void refreshFullAccessStatus();
+    saveError = `权限保存失败。${error.message}`;
+    await refreshFullAccessStatus();
   } finally {
     setBusy(button, false);
-    if (button) button.disabled = !chatPermissionStatusKnown();
+    updatePermissionDraft(true);
+    if (saveError && activeChatRoomId === roomId && projectRequestScopeCurrent(scope)) {
+      if (document.querySelector(".top-chat-permissions")?.open) {
+        showPanelFeedback("chat-permission-error", saveError, true);
+        if (document.activeElement === document.body) focusPermissionEditor();
+      } else window.CoolzhuChatExperience?.report(saveError);
+    }
   }
 }
 
@@ -6382,270 +7022,270 @@ function approvalHandleTaskListClick(event) {
   respondToApproval("approve", action === "approve-session" ? "session" : "once");
 }
 
+async function createGoalRecord(title, roomId, scope) {
+  const result = await requestJson("/api/goals", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      title, chat_room_id: roomId, max_iterations: 20, background: true,
+      completion_condition: { type: "UserConfirm" },
+    }),
+  });
+  if (!projectRequestScopeCurrent(scope)) return null;
+  const goal = result.goal;
+  if (!goal?.id || (goal.chat_room_id && goal.chat_room_id !== roomId)) {
+    throw new Error("未能核对返回的目标，请刷新目标列表。");
+  }
+  taskScheduleGoalRegistry = {
+    ...taskScheduleGoalRegistry,
+    goals: [goal, ...(taskScheduleGoalRegistry.goals || []).filter(item => item.id !== goal.id)],
+    loadError: null,
+  };
+  renderTaskScheduleGoalOptions();
+  return goal;
+}
+
 async function taskCreateGoal() {
   const input = document.querySelector('[data-role="goal-consult-title"]');
-  const title = input?.value?.trim() || "";
+  const button = actionButtons.get("goal-create");
+  if (!input || button.disabled) return;
+  const title = input.value.trim();
   if (!title) {
-    addMessage({ author: "目标任务", text: "请填写目标标题。", kind: "thought", icon: "task-list" });
+    showPanelFeedback("goal-create-feedback", "请填写目标标题。", true);
+    input.focus();
     return;
   }
-  const button = actionButtons.get("goal-create");
+  if (!activeChatRoomId) return showPanelFeedback("goal-create-feedback", "请先选择聊天室。", true);
+  const scope = projectRequestScope();
   setBusy(button, true, "创建中");
+  input.readOnly = true;
   try {
-    await requestJson("/api/goals", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        title,
-        chat_room_id: activeChatRoomId,
-        max_iterations: 20,
-        background: true,
-        completion_condition: { type: "UserConfirm" },
-      }),
-    });
-    if (input) {
-      input.value = "";
-    }
+    const goal = await createGoalRecord(title, activeChatRoomId, scope);
+    if (!goal) return;
+    input.value = "";
+    showPanelFeedback("goal-create-feedback", `已创建目标 · ${goal.title || title}`);
     await refreshGoals();
   } catch (error) {
-    addMessage({ author: "目标任务", text: `创建失败：${error.message}`, kind: "thought", icon: "error-log" });
+    if (projectRequestScopeCurrent(scope)) showPanelFeedback("goal-create-feedback", `创建失败 · ${error.message}`, true);
   } finally {
+    input.readOnly = false;
     setBusy(button, false);
   }
 }
 
-async function taskHandleGoalListClick(event) {
-  const action = event.target.closest("[data-goal-action]")?.dataset.goalAction;
-  const item = event.target.closest("[data-goal-id]");
-  if (!action || !item?.dataset.goalId) {
-    return;
-  }
-  const button = event.target.closest("button");
-  if (action === "task-chain") {
-    openGoalTaskChain(item.dataset.goalId);
-    return;
-  }
-  if (action === "cancel") {
-    setBusy(button, true, "取消中");
-    try {
-      await requestJson(`/api/goals/${encodeURIComponent(item.dataset.goalId)}/cancel`, { method: "POST" });
-      await refreshGoals();
-      refreshOpenGoalTaskChain(item.dataset.goalId);
-    } catch (error) {
-      console.warn("目标取消失败：", error);
-    } finally {
-      setBusy(button, false);
+function initScheduleGoalDialog() {
+  const dialog = document.querySelector('[data-role="schedule-goal-dialog"]');
+  if (!dialog) return;
+  const input = dialog.querySelector("input");
+  const cancel = dialog.querySelector('button[type="button"]');
+  const submit = dialog.querySelector('button[type="submit"]');
+  let context = null;
+  scheduleField("new-goal").addEventListener("click", () => {
+    const room = chatRoomRegistry.rooms.find(item => item.id === activeChatRoomId);
+    if (!room) return showScheduleFeedback("请先选择目标所属的聊天室。", true, "goal");
+    context = { scope: projectRequestScope(), roomId: room.id };
+    dialog.querySelector("#schedule-goal-room").textContent = `所属聊天室 · ${room.name || room.id}`;
+    input.value = "";
+    showPanelFeedback("schedule-goal-feedback", "");
+    dialog.showModal();
+    input.focus();
+  });
+  cancel.addEventListener("click", () => dialog.close());
+  dialog.addEventListener("cancel", event => { if (submit.disabled) event.preventDefault(); });
+  dialog.querySelector("form").addEventListener("submit", async event => {
+    event.preventDefault();
+    if (submit.disabled || !context) return;
+    const { scope, roomId } = context;
+    const title = input.value.trim();
+    if (!title) {
+      showPanelFeedback("schedule-goal-feedback", "请填写目标标题。", true);
+      input.focus();
+      return;
     }
-    return;
-  }
-  if (["goal-status", "goal-pause", "goal-resume"].includes(action)) {
-    const controls = {
-      "goal-status": { path: "/status", method: "GET", label: "状态", busy: "加载中" },
-      "goal-pause": { path: "/pause", method: "POST", label: "暂停", busy: "暂停中" },
-      "goal-resume": { path: "/resume", method: "POST", label: "继续", busy: "恢复中" },
-    };
-    const control = controls[action];
-    setBusy(button, true, control.busy);
-    try {
-      const result = await requestJson(`/api/goals/${encodeURIComponent(item.dataset.goalId)}${control.path}`, {
-        method: control.method,
-      });
-      await refreshGoals();
-      refreshOpenGoalTaskChain(item.dataset.goalId);
-    } catch (error) {
-      console.warn("目标状态操作失败：", error);
-    } finally {
-      setBusy(button, false);
+    if (!projectRequestScopeCurrent(scope) || roomId !== activeChatRoomId) {
+      dialog.close();
+      return showScheduleFeedback("聊天室已变化，请重新选择。", true, "goal");
     }
-    return;
-  }
-  if (action === "seed-plan") {
-    const goal = taskGoals.find((candidate) => candidate.id === item.dataset.goalId);
-    setBusy(button, true, "生成计划中");
+    setBusy(submit, true, "创建中");
+    cancel.disabled = input.readOnly = true;
     try {
-      await requestJson(`/api/goals/${encodeURIComponent(item.dataset.goalId)}/plan`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(goalSeedPlanPayload(goal)),
-      });
-      await refreshGoals();
-      refreshOpenGoalTaskChain(item.dataset.goalId);
+      const goal = await createGoalRecord(title, roomId, scope);
+      if (!goal) return;
+      dialog.close();
+      void refreshGoals();
+      if (roomId !== activeChatRoomId || scheduleField("task-kind").value !== "goal") {
+        return showScheduleFeedback("目标已保存。当前聊天室或类型已变化，请手动选择目标。", true);
+      }
+      scheduleField("goal").value = goal.id;
+      scheduleDraftEdited = true;
+      updateScheduleSummary();
+      showScheduleFeedback(`已绑定「${goal.title || title}」，计划尚未创建。`, false, "goal");
     } catch (error) {
-      console.warn("目标计划生成失败：", error);
+      if (projectRequestScopeCurrent(scope)) showPanelFeedback("schedule-goal-feedback", `创建失败 · ${error.message}`, true);
     } finally {
-      setBusy(button, false);
+      cancel.disabled = input.readOnly = false;
+      setBusy(submit, false);
     }
-    return;
+  });
+}
+
+function goalPhaseNote(goal, phase, complete) {
+  const dialog = document.createElement("dialog");
+  dialog.className = "console-action-review goal-phase-note";
+  const title = complete ? "完成阶段" : "拒绝阶段";
+  dialog.setAttribute("aria-label", title);
+  dialog.innerHTML = `<h2>${title}</h2><p></p>
+    <label>${complete ? "完成证据" : "拒绝理由（选填）"}<textarea rows="3"></textarea></label>
+    <footer><button type="button" value="cancel" autofocus>取消</button>
+    <button type="button" value="accept">${complete ? "确认完成" : "确认拒绝"}</button></footer>`;
+  dialog.querySelector("p").textContent = `${goal.title || goal.id} · ${phase.title || phase.id}`;
+  const note = dialog.querySelector("textarea");
+  for (const button of dialog.querySelectorAll("button")) {
+    button.addEventListener("click", () => dialog.close(button.value));
   }
-  if (action === "confirm-roles-plan") {
-    const goal = taskGoals.find((candidate) => candidate.id === item.dataset.goalId);
-    await confirmGoalRolesAndPlan(goal, button);
-    return;
+  return new Promise(resolve => {
+    dialog.addEventListener("close", () => {
+      dialog.remove();
+      resolve(dialog.returnValue === "accept" ? note.value.trim() : null);
+    }, { once: true });
+    document.body.append(dialog);
+    dialog.showModal();
+    note.focus();
+  });
+}
+
+function goalActionFeedback(goalId, message, error = false) {
+  const host = document.querySelector('[data-role="goal-consult-list"]');
+  const item = Array.from(host?.children || []).find(node => node.dataset.goalId === goalId);
+  const chain = document.querySelector(".goal-chain-modal");
+  const targets = [item, chain?.dataset.goalId === goalId && chain].filter(Boolean);
+  if (!targets.length) return showPanelFeedback("goal-create-feedback", message, error);
+  for (const target of targets) {
+    const status = target.querySelector(".goal-action-feedback");
+    status.textContent = message;
+    status.hidden = !message;
+    status.classList.toggle("is-error", error);
+  }
+}
+
+function goalActionResult(action, result, label) {
+  if (action === "goal-status") return [goalStatusDisplay(result.goal?.status), result.latest_event?.message].filter(Boolean).join(" · ");
+  if (action === "loop-status") {
+    const state = result.stop_requested && result.running ? "正在停止" : result.running ? "运行中" : "未运行";
+    return [`循环${state}`, `${result.completed_steps || 0} / ${result.max_steps || 0} 步`, result.stopped_reason].filter(Boolean).join(" · ");
   }
   if (action === "commander-review") {
-    setBusy(button, true, "审查中");
-    try {
-      await requestJson(`/api/goals/${encodeURIComponent(item.dataset.goalId)}/commander/review`, {
-        method: "POST",
-      });
-      await refreshGoals();
-      refreshOpenGoalTaskChain(item.dataset.goalId);
-    } catch (error) {
-      console.warn("目标指挥官审查失败：", error);
-    } finally {
-      setBusy(button, false);
-    }
-    return;
+    return [result.pause_recommended ? "审查建议暂停" : "已审查", ...(result.blocking_reasons || [])].join(" · ");
   }
-  if (action === "dispatch-ready") {
-    setBusy(button, true, "派发中");
-    try {
-      await requestJson(`/api/goals/${encodeURIComponent(item.dataset.goalId)}/dispatch-ready`, {
-        method: "POST",
-      });
-      await refreshGoals();
-      await refreshHandoffs();
-      refreshOpenGoalTaskChain(item.dataset.goalId);
-    } catch (error) {
-      console.warn("目标派发失败：", error);
-    } finally {
-      setBusy(button, false);
-    }
-    return;
-  }
-  if (action === "run-next") {
-    setBusy(button, true, "执行中");
-    try {
-      await requestJson(`/api/goals/${encodeURIComponent(item.dataset.goalId)}/run-next`, {
-        method: "POST",
-      });
-      await refreshGoals();
-      await refreshHandoffs();
-      await loadGoalRoles();
-      refreshOpenGoalTaskChain(item.dataset.goalId);
-    } catch (error) {
-      console.warn("目标执行下一阶段失败：", error);
-    } finally {
-      setBusy(button, false);
-    }
-    return;
-  }
-  if (action === "run-all") {
-    setBusy(button, true, "执行中");
-    try {
-      await requestJson(`/api/goals/${encodeURIComponent(item.dataset.goalId)}/run-all`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ max_steps: 8 }),
-      });
-      await refreshGoals();
-      await refreshHandoffs();
-      await loadGoalRoles();
-      refreshOpenGoalTaskChain(item.dataset.goalId);
-    } catch (error) {
-      console.warn("目标执行全部失败：", error);
-    } finally {
-      setBusy(button, false);
-    }
-    return;
-  }
-  if (["loop-start", "loop-stop", "loop-status"].includes(action)) {
-    const controls = {
-      "loop-start": {
-        path: "/loop/start",
-        method: "POST",
-        label: "启动循环",
-        busy: "启动中",
-        body: { max_steps: 20 },
-      },
-      "loop-stop": { path: "/loop/stop", method: "POST", label: "停止循环", busy: "停止中" },
-      "loop-status": { path: "/loop/status", method: "GET", label: "循环状态", busy: "加载中" },
-    };
-    const control = controls[action];
-    setBusy(button, true, control.busy);
-    try {
-      await requestJson(`/api/goals/${encodeURIComponent(item.dataset.goalId)}${control.path}`, {
-        method: control.method,
-        headers: control.body ? { "Content-Type": "application/json" } : undefined,
-        body: control.body ? JSON.stringify(control.body) : undefined,
-      });
-      await refreshGoals();
-      await refreshHandoffs();
-      await loadGoalRoles();
-      refreshOpenGoalTaskChain(item.dataset.goalId);
-    } catch (error) {
-      console.warn("目标循环操作失败：", error);
-    } finally {
-      setBusy(button, false);
-    }
-    return;
-  }
-  if (action === "phase-complete") {
-    const phaseId = event.target.closest("[data-phase-id]")?.dataset.phaseId;
-    if (!phaseId) return;
-    const goal = taskGoals.find((candidate) => candidate.id === item.dataset.goalId);
-    const phase = goal?.phases?.find((candidate) => candidate.id === phaseId);
-    const evidence = window.prompt("完成证据", phase?.title ? `${phase.title} 已完成。` : "阶段已完成。") || "";
-    setBusy(button, true, "提交中");
-    try {
-      await requestJson(`/api/goals/${encodeURIComponent(item.dataset.goalId)}/phases/${encodeURIComponent(phaseId)}/complete`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ evidence }),
-      });
-      await refreshGoals();
-      await loadGoalRoles();
-      refreshOpenGoalTaskChain(item.dataset.goalId);
-    } catch (error) {
-      console.warn("目标阶段完成失败：", error);
-    } finally {
-      setBusy(button, false);
-    }
-  }
-  if (action === "phase-run") {
-    const phaseId = event.target.closest("[data-phase-id]")?.dataset.phaseId;
-    if (!phaseId) return;
-    setBusy(button, true, "执行中");
-    try {
-      await requestJson(`/api/goals/${encodeURIComponent(item.dataset.goalId)}/phases/${encodeURIComponent(phaseId)}/run`, {
-        method: "POST",
-      });
-      await refreshGoals();
-      await refreshHandoffs();
-      await loadGoalRoles();
-      refreshOpenGoalTaskChain(item.dataset.goalId);
-    } catch (error) {
-      console.warn("目标阶段执行失败：", error);
-    } finally {
-      setBusy(button, false);
-    }
-  }
+  if (action === "run-all") return [`已执行 ${result.runs?.length || 0} 步`, result.stopped_reason].filter(Boolean).join(" · ");
+  if (action === "run-next" && result.blocked_reason) return `暂时无法推进 · ${result.blocked_reason}`;
+  return `已提交 · ${label}`;
+}
 
-  // GL-13：高风险阶段的人工放行入口。没有它这个断点只能靠 curl 解，
-  // 等于把 goal 卡死在界面上（codex 场景实测指出的缺口）。
-  if (action === "phase-approve" || action === "phase-reject") {
-    const phaseId = event.target.closest("[data-phase-id]")?.dataset.phaseId;
-    if (!phaseId) return;
-    const approved = action === "phase-approve";
-    let reason = null;
-    if (!approved) {
-      reason = window.prompt("拒绝理由（可留空）：", "");
-      if (reason === null) return; // 用户取消
-    }
-    setBusy(button, true, approved ? "批准中" : "拒绝中");
-    try {
-      await requestJson(`/api/goals/${encodeURIComponent(item.dataset.goalId)}/phases/${encodeURIComponent(phaseId)}/ack`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ approved, reason }),
-      });
-      await refreshGoals();
-      refreshOpenGoalTaskChain(item.dataset.goalId);
-    } catch (error) {
-      console.warn("目标阶段确认失败：", error);
-      window.alert(`人工确认失败：${error.message}`);
-    } finally {
-      setBusy(button, false);
+function goalReviewKey(goal) {
+  if (!goal) return "";
+  return JSON.stringify([goal.id, goal.title, goal.status, goal.chat_room_id, goal.current_iteration,
+    (goal.phases || []).map(phase => [phase.id, phase.title, phase.status, phase.human_ack,
+      phase.assigned_role, phase.assigned_session_id])]);
+}
+
+const pendingPhaseAcks = new Set();
+async function taskHandleGoalListClick(event) {
+  const button = event.target.closest("[data-goal-action]");
+  const item = event.target.closest("[data-goal-id]");
+  const id = item?.dataset.goalId;
+  const goal = taskGoals.find(candidate => candidate.id === id);
+  if (!button || !id || !goal || button.disabled || item.getAttribute("aria-busy") === "true") return;
+  const action = button.dataset.goalAction;
+  if (action === "task-chain") return openGoalTaskChain(id);
+  const scope = projectRequestScope();
+  const phaseId = button.dataset.phaseId;
+  const phase = goal.phases?.find(candidate => candidate.id === phaseId);
+  if (action.startsWith("phase-") && !phase) return;
+  const ack = action === "phase-approve" || action === "phase-reject";
+  const ackKey = ack && JSON.stringify([scope.workspace, scope.generation, id, phaseId]);
+  if (ack && (phase.human_ack !== "awaiting" || ["completed", "cancelled"].includes(goal.status))) {
+    return goalActionFeedback(id, "此阶段已不需要审批，请核对当前进度。", true);
+  }
+  if (ack && pendingPhaseAcks.has(ackKey)) return goalActionFeedback(id, "正在提交该阶段的审批。");
+  const reviewed = goalReviewKey(goal);
+  const reviews = {
+    "cancel": ["取消目标？", "目标将停止继续推进。", "确认取消目标"],
+    "run-all": ["执行全部可用阶段？", "将按计划连续执行，本次最多执行 8 步。", "确认执行"],
+    "loop-start": ["启动目标循环？", "将持续推进可用阶段，本次最多执行 20 步。", "启动循环"],
+    "phase-approve": ["批准此阶段？", "批准后，该阶段可以继续派发。", "批准阶段"],
+  };
+  if (reviews[action]) {
+    const [title, hint, accept] = reviews[action];
+    const details = [goal.title || id, phase?.title || phaseId, phase && goalPhaseRoleTargetText(phase)].filter(Boolean);
+    if (!await confirmConsoleAction(title, hint, details, accept, {
+      destructive: action === "cancel", cancelLabel: action === "cancel" ? "保留目标" : "取消",
+    })) return;
+  }
+  let note = null;
+  if (action === "phase-complete" || action === "phase-reject") {
+    note = await goalPhaseNote(goal, phase, action === "phase-complete");
+    if (note === null) return;
+  }
+  if (!projectRequestScopeCurrent(scope)) return;
+  const latest = taskGoals.find(candidate => candidate.id === id);
+  if (goalReviewKey(latest) !== reviewed || item.isConnected === false) {
+    return goalActionFeedback(id, "目标状态已变化，请重新核对。", true);
+  }
+  if (action === "confirm-roles-plan") return confirmGoalRolesAndPlan(latest, button);
+
+  const controls = {
+    "goal-status": { path: "/status", method: "GET" },
+    "goal-pause": { path: "/pause" },
+    "goal-resume": { path: "/resume" },
+    "cancel": { path: "/cancel" },
+    "seed-plan": { path: "/plan" },
+    "commander-review": { path: "/commander/review", failure: "目标指挥官审查失败" },
+    "dispatch-ready": { path: "/dispatch-ready", handoffs: true },
+    "run-next": { path: "/run-next", handoffs: true, roles: true, failure: "目标执行下一阶段失败" },
+    "run-all": { path: "/run-all", body: { max_steps: 8 }, handoffs: true, roles: true, failure: "目标执行全部失败" },
+    "loop-start": { path: "/loop/start", body: { max_steps: 20 }, handoffs: true, roles: true },
+    "loop-stop": { path: "/loop/stop", handoffs: true, roles: true },
+    "loop-status": { path: "/loop/status", method: "GET" },
+    "phase-complete": { path: `/phases/${encodeURIComponent(phaseId)}/complete`, body: { evidence: note }, roles: true },
+    "phase-run": { path: `/phases/${encodeURIComponent(phaseId)}/run`, handoffs: true, roles: true, failure: "目标阶段执行失败" },
+    "phase-approve": { path: `/phases/${encodeURIComponent(phaseId)}/ack`, body: { approved: true, reason: null } },
+    "phase-reject": { path: `/phases/${encodeURIComponent(phaseId)}/ack`, body: { approved: false, reason: note } },
+  };
+  const control = controls[action];
+  if (!control?.path) return;
+  const label = button.textContent.trim();
+  const restoreFocus = document.activeElement === button;
+  if (action === "seed-plan") control.body = goalSeedPlanPayload(latest);
+  if (ack) {
+    if (pendingPhaseAcks.has(ackKey)) return;
+    pendingPhaseAcks.add(ackKey);
+  }
+  item.setAttribute("aria-busy", "true");
+  setBusy(button, true, "处理中");
+  try {
+    const result = await requestJson(`/api/goals/${encodeURIComponent(id)}${control.path}`, {
+      method: control.method || "POST",
+      headers: control.body ? { "Content-Type": "application/json" } : undefined,
+      body: control.body ? JSON.stringify(control.body) : undefined,
+    });
+    if (!projectRequestScopeCurrent(scope)) return;
+    const operations = [refreshGoals()];
+    if (control.handoffs) operations.push(refreshHandoffs());
+    if (control.roles) operations.push(loadGoalRoles());
+    await Promise.allSettled(operations);
+    if (!projectRequestScopeCurrent(scope)) return;
+    goalActionFeedback(id, goalActionResult(action, result, label));
+  } catch (error) {
+    if (projectRequestScopeCurrent(scope)) goalActionFeedback(id, `${control.failure || label + "失败"} · ${error.message}`, true);
+  } finally {
+    if (ack) pendingPhaseAcks.delete(ackKey);
+    setBusy(button, false);
+    item.removeAttribute("aria-busy");
+    if (restoreFocus && document.activeElement === document.body && item.isConnected && !item.closest("[hidden]")) {
+      const next = Array.from(item.querySelectorAll("[data-goal-action]")).find(node =>
+        node.dataset.goalAction === action && node.dataset.phaseId === phaseId);
+      (next || item.querySelector("button"))?.focus({ preventScroll: true });
     }
   }
 }
@@ -6749,110 +7389,149 @@ function goalPhaseVerdictBadge(phase) {
   return `<span class="task-goal-phase-verdict verdict-${kind}"${title}>${escapeHtml(label)}</span>${reasonText}`;
 }
 
+function goalPhaseAckControls(goal, phase, className) {
+  if (phase.human_ack !== "awaiting" || ["completed", "cancelled"].includes(goal.status)) return "";
+  const id = escapeHtml(phase.id || "");
+  return `<div class="${className}">
+    <button type="button" class="phase-ack-approve" data-goal-action="phase-approve" data-phase-id="${id}">批准</button>
+    <button type="button" class="phase-ack-reject" data-goal-action="phase-reject" data-phase-id="${id}">拒绝</button>
+  </div>`;
+}
+
+function goalCardMarkup(goal) {
+  const phases = goal.phases || [];
+  const terminal = ["completed", "cancelled"].includes(goal.status);
+  const paused = goal.status === "paused";
+  const awaiting = phases.filter(phase => phase.human_ack === "awaiting").length;
+  const done = phases.filter(phase => phase.status === "completed").length;
+  const phaseItems = phases.map(phase => {
+    const id = escapeHtml(phase.id || "");
+    const canRun = !terminal && !paused && phase.status === "running" && phase.human_ack !== "awaiting";
+    return `<li class="task-goal-phase-target ${phase.assigned_session_available ? "available" : "missing"}">
+      <span>${escapeHtml(taskChainPhaseStatusMeta(phase.status).label)}</span>
+      <strong>${escapeHtml(phase.title || phase.id || "阶段")}</strong>
+      ${goalPhaseVerdictBadge(phase)}
+      <small>${escapeHtml(goalPhaseRoleTargetText(phase))}</small>
+      ${goalPhaseAckControls(goal, phase, "task-goal-phase-buttons")}
+      ${canRun ? `<div class="task-goal-phase-buttons">
+        <button type="button" data-goal-action="phase-run" data-phase-id="${id}">执行阶段</button>
+        <button type="button" data-goal-action="phase-complete" data-phase-id="${id}">完成阶段</button>
+      </div>` : ""}
+    </li>`;
+  }).join("");
+  const room = (chatRoomRegistry.rooms || []).find(item => item.id === goal.chat_room_id);
+  const event = goal.recent_events?.[0]?.message;
+  return `<div class="goal-card-title">
+      <strong>${escapeHtml(goal.title || goal.id || "目标")}</strong>
+      <span>${escapeHtml(taskChainPhaseStatusMeta(goal.status).label)}</span>
+    </div>
+    <small>${escapeHtml(room?.name || goal.chat_room_id || "当前工程")} · ${phases.length ? `已完成 ${done} / ${phases.length} 个阶段` : "暂无阶段"} · 第 ${Number(goal.current_iteration) || 0} / ${Number(goal.max_iterations) || 0} 轮</small>
+    ${event ? `<small class="goal-card-event">${escapeHtml(event)}</small>` : ""}
+    <div class="task-goal-actions">
+      <button type="button" data-goal-action="task-chain">任务链</button>
+      ${terminal ? "" : paused
+        ? '<button type="button" data-goal-action="goal-resume" title="继续当前目标"><img src="./assets/icons-wuxia/send.svg" alt="" aria-hidden="true" />继续</button>'
+        : '<button type="button" data-goal-action="goal-pause" title="暂停当前目标"><img src="./assets/icons-wuxia/pause.svg" alt="" aria-hidden="true" />暂停</button>'}
+      ${!terminal && !paused && !phases.length ? '<button type="button" data-goal-action="seed-plan">生成计划</button>' : ""}
+    </div>
+    ${phaseItems ? `<details class="goal-phases"${awaiting ? " open" : ""}>
+      <summary>阶段详情${awaiting ? ` <b>${awaiting} 项待审批</b>` : ""}</summary>
+      <ol class="task-goal-phase-list">${phaseItems}</ol>
+    </details>` : ""}
+    <details class="goal-more">
+      <summary>更多操作</summary>
+      <div class="task-goal-actions">
+        <button type="button" data-goal-action="goal-status">目标状态</button>
+        ${!terminal && !paused ? `<button type="button" data-goal-action="confirm-roles-plan">确认角色${phases.length ? "" : "并规划"}</button>
+          <button type="button" data-goal-action="commander-review">审查</button>` : ""}
+      </div>
+      ${phases.length && !terminal && !paused ? `<div class="task-goal-actions">
+        <button type="button" data-goal-action="dispatch-ready">派发</button>
+        <button type="button" data-goal-action="run-next">执行下一阶段</button>
+        <button type="button" data-goal-action="run-all">执行全部</button>
+      </div>` : ""}
+      ${phases.length ? `<div class="task-goal-actions">
+        <button type="button" data-goal-action="loop-status">循环状态</button>
+        ${!terminal && !paused ? '<button type="button" data-goal-action="loop-start">启动循环</button>' : ""}
+        ${!terminal ? '<button type="button" data-goal-action="loop-stop">停止循环</button>' : ""}
+      </div>` : ""}
+      ${!terminal ? '<div class="task-goal-actions"><button type="button" data-goal-action="cancel">取消目标</button></div>' : ""}
+    </details>`;
+}
+
+const goalCardTemplates = new WeakMap();
 function taskRenderGoals(goals = [], error = null) {
   const host = document.querySelector('[data-role="goal-consult-list"]');
   setBindText("tasks.goalCount", String(goals.length));
-  if (!host) {
-    return;
-  }
-  host.replaceChildren();
+  if (!host) return;
   syncGoalEventSources(goals);
-  if (error) {
+  if (error || !goals.length) {
     const empty = document.createElement("div");
     empty.className = "task-window-empty";
-    empty.textContent = `目标任务加载失败：${error.message}`;
-    host.append(empty);
+    empty.textContent = error ? `目标读取失败，请刷新重试。${error.message}` : "暂无目标。输入标题创建目标后，可在这里查看阶段进度。";
+    host.replaceChildren(empty);
     return;
   }
-  if (!goals.length) {
-    const empty = document.createElement("div");
-    empty.className = "task-window-empty";
-    empty.textContent = "暂无目标任务，可在上方填写目标后创建。";
-    host.append(empty);
-    return;
-  }
+  // 轮询时复用未变化的卡片。进度更新也保留原有的展开状态、反馈和键盘焦点。
+  const previous = new Map(Array.from(host.children, item => [item.dataset.goalId, item]));
+  const focus = host.contains(document.activeElement) ? document.activeElement : null;
+  const focusId = focus?.closest("article")?.dataset.goalId;
   goals.forEach((goal, index) => {
-    const item = document.createElement("article");
-    item.className = `task-goal-phase task-goal-item status-${goal.status || "unknown"}`;
-    item.dataset.goalId = goal.id || "";
-    const event = goal.recent_events?.[0];
-    const hasPhases = Boolean(goal.phases?.length);
-    const phaseText = goal.phases?.length
-      ? `${goal.phases.length} 个阶段`
-      : "暂无阶段；当前先保存目标契约。";
-    const phaseItems = (goal.phases || [])
-      .slice(0, 5)
-      .map((phase) => {
-        const targetClass = phase.assigned_session_available ? "available" : "missing";
-        return `
-          <li class="task-goal-phase-target ${targetClass}">
-            <span>${escapeHtml(taskChainPhaseStatusMeta(phase.status).label)}</span>
-            <strong>${escapeHtml(phase.title || phase.id || "Phase")}</strong>
-            ${goalPhaseVerdictBadge(phase)}
-            <small>${escapeHtml(goalPhaseRoleTargetText(phase))}</small>
-            <div class="task-goal-phase-buttons">
-              ${phase.human_ack === "awaiting" ? `
-              <button type="button" class="phase-ack-approve" data-goal-action="phase-approve" data-phase-id="${escapeHtml(phase.id || "")}">批准</button>
-              <button type="button" class="phase-ack-reject" data-goal-action="phase-reject" data-phase-id="${escapeHtml(phase.id || "")}">拒绝</button>
-              ` : ""}
-              <button type="button" data-goal-action="phase-run" data-phase-id="${escapeHtml(phase.id || "")}" ${phase.status === "running" ? "" : "disabled"}>执行阶段</button>
-              <button type="button" data-goal-action="phase-complete" data-phase-id="${escapeHtml(phase.id || "")}" ${phase.status === "running" ? "" : "disabled"}>完成</button>
-            </div>
-          </li>
-        `;
-      })
-      .join("");
-    const terminal = ["completed", "cancelled"].includes(goal.status);
-    const paused = goal.status === "paused";
-    item.innerHTML = `
-      <span>${index + 1}</span>
-      <div>
-        <strong>${escapeHtml(goal.title || goal.id || "目标")}</strong>
-        <p>${escapeHtml(phaseText)}</p>
-        ${phaseItems ? `<ol class="task-goal-phase-list">${phaseItems}</ol>` : ""}
-        <small>${escapeHtml(event?.message || goal.id || "")}</small>
-      </div>
-      <div class="task-goal-actions">
-        <small>${escapeHtml(taskChainPhaseStatusMeta(goal.status).label)} · ${goal.current_iteration || 0}/${goal.max_iterations || 0}</small>
-        <button type="button" data-goal-action="task-chain">任务链</button>
-        <button type="button" data-goal-action="goal-status">状态</button>
-        <button type="button" data-goal-action="goal-pause" title="暂停当前目标" ${terminal || paused ? "disabled" : ""}><img src="./assets/icons-wuxia/pause.svg" alt="" aria-hidden="true" />暂停</button>
-        <button type="button" data-goal-action="goal-resume" title="继续当前目标" ${paused ? "" : "disabled"}><img src="./assets/icons-wuxia/send.svg" alt="" aria-hidden="true" />继续</button>
-        <button type="button" data-goal-action="seed-plan" ${terminal || hasPhases ? "disabled" : ""}>生成计划</button>
-        <button type="button" data-goal-action="confirm-roles-plan" ${terminal || paused ? "disabled" : ""}>确认角色</button>
-        <button type="button" data-goal-action="commander-review" ${terminal || paused ? "disabled" : ""}>审查</button>
-        <button type="button" data-goal-action="dispatch-ready" ${terminal || paused || !hasPhases ? "disabled" : ""}>派发</button>
-        <button type="button" data-goal-action="run-next" ${terminal || paused || !hasPhases ? "disabled" : ""}>执行下一阶段</button>
-        <button type="button" data-goal-action="run-all" ${terminal || paused || !hasPhases ? "disabled" : ""}>执行全部</button>
-        <button type="button" data-goal-action="loop-start" ${terminal || paused || !hasPhases ? "disabled" : ""}>启动循环</button>
-        <button type="button" data-goal-action="loop-stop" ${!hasPhases ? "disabled" : ""}>停止循环</button>
-        <button type="button" data-goal-action="loop-status" ${!hasPhases ? "disabled" : ""}>循环状态</button>
-        <button type="button" data-goal-action="cancel" ${terminal ? "disabled" : ""}>取消</button>
-      </div>
-    `;
-    host.append(item);
+    const item = previous.get(goal.id) || document.createElement("article");
+    const markup = goalCardMarkup(goal);
+    if (goalCardTemplates.get(item) !== markup) {
+      const previousPhases = item.querySelector(".goal-phases");
+      const more = item.querySelector(".goal-more")?.open;
+      const feedback = item.querySelector(".goal-action-feedback") || document.createElement("div");
+      feedback.className = feedback.className || "goal-action-feedback";
+      feedback.setAttribute("role", "status");
+      feedback.hidden = !feedback.textContent;
+      item.className = `task-goal-phase task-goal-item status-${goal.status || "unknown"}`;
+      item.dataset.goalId = goal.id;
+      item.innerHTML = markup;
+      item.append(feedback);
+      const phases = item.querySelector(".goal-phases");
+      if (phases && previousPhases && !(phases.open && !previousPhases.querySelector(".verdict-await"))) {
+        phases.open = previousPhases.open;
+      }
+      if (more) item.querySelector(".goal-more").open = true;
+      goalCardTemplates.set(item, markup);
+    }
+    if (host.children[index] !== item) host.insertBefore(item, host.children[index] || null);
+    previous.delete(goal.id);
   });
+  previous.forEach(item => item.remove());
+  if (focusId && document.activeElement !== focus) {
+    const item = Array.from(host.children).find(node => node.dataset.goalId === focusId);
+    const control = focus.dataset.goalAction
+      ? Array.from(item?.querySelectorAll("[data-goal-action]") || []).find(node =>
+        node.dataset.goalAction === focus.dataset.goalAction && node.dataset.phaseId === focus.dataset.phaseId)
+      : item?.querySelector(focus.closest(".goal-more") ? ".goal-more summary" : ".goal-phases summary");
+    (control || item?.querySelector("button"))?.focus({ preventScroll: true });
+  }
 }
 
 // 任务链弹层顶部摘要头：承载从任务卡片迁出的摘要 / 成功率 / todo 清单 / 计划数。
-// 弹层是打开即快照的模式（refreshOpenGoalTaskChain 靠整体重建刷新），此处按当前状态计算一次即可，
-// 数据口径与任务卡片一致（taskCardVisibleGoals + mergedRuntimeTaskItems）。
+// 每次刷新按当前状态计算，数据口径与任务卡片一致。
 function taskChainSummaryHeadHtml({ goal = null, runtimeTask = null } = {}) {
-  const runtimeItems = mergedRuntimeTaskItems();
-  const visibleGoals = taskCardVisibleGoals(taskGoals, runtimeItems);
+  // 从目标卡打开的任务链只统计该目标，不能混入其他目标或聊天室的后台任务。
+  const runtimeItems = goal ? [] : mergedRuntimeTaskItems();
+  const visibleGoals = goal ? [goal] : taskCardVisibleGoals(taskGoals, runtimeItems);
   const summaryGoal = goal || selectTaskCardGoal(visibleGoals);
   const summaryText = runtimeTask
     ? chatTaskRuntimeSummary(runtimeTask)
     : taskCardSummaryText({ activeGoal: summaryGoal });
   const snapshot = taskStatusSnapshot(visibleGoals, runtimeItems);
-  const todoItems = collectTaskTodoItems(visibleGoals, runtimeItems).slice(0, 6);
+  const finished = snapshot.completed + snapshot.failed;
+  const todoItems = collectTaskTodoItems(visibleGoals, runtimeItems)
+    .filter(item => !["completed", "cancelled", "skipped"].includes(item.status)).slice(0, 6);
   const scheduleDue = Number(taskScheduleRegistry?.due_count || 0);
 
   const todoRows = todoItems.length
     ? todoItems
         .map((item) => {
           const meta = taskTodoStatusMeta(item.status);
-          const badge = meta.retry > 0 && meta.cls === "failed" ? `失败重试${item.retry}` : meta.label;
+          const badge = item.retry > 0 && meta.cls === "failed" ? `${meta.label} · 已重试 ${item.retry} 次` : meta.label;
           return `
             <li class="task-todo-item">
               <span class="task-todo-name" title="${escapeHtml(item.title || item.name || "")}">${escapeHtml(item.name)}</span>
@@ -6867,110 +7546,108 @@ function taskChainSummaryHeadHtml({ goal = null, runtimeTask = null } = {}) {
     <li class="task-chain-summary-head">
       <p class="task-chain-summary-line"><span>摘要</span><b>${escapeHtml(summaryText || "暂无摘要")}</b></p>
       <div class="task-chain-summary-rate">
-        <span>成功率</span>
+        <span>已结束${goal ? "阶段" : "任务"}成功率</span>
         <div class="task-success-rate-track" aria-hidden="true"><i data-role="task-chain-summary-rate-bar" style="width:${snapshot.successRate}%"></i></div>
-        <b>${snapshot.successRate}%</b>
+        <b>${finished ? `${snapshot.successRate}%（${snapshot.completed}/${finished}）` : "暂无结果"}</b>
       </div>
       <ul class="task-todo-list task-chain-summary-todo">${todoRows}</ul>
-      <p class="task-chain-summary-plan"><span>计划</span><b>${scheduleDue} 项待办</b></p>
+      ${goal ? "" : `<p class="task-chain-summary-plan"><span>工程定时计划</span><b>${scheduleDue} 项到期</b></p>`}
     </li>
   `;
 }
 
+const goalChainTemplates = new WeakMap();
 function openGoalTaskChain(goalId) {
   const previousModal = document.querySelector(".task-chain-modal");
   if (!previousModal && document.activeElement instanceof HTMLElement) {
     taskChainReturnFocus = document.activeElement;
   }
+  previousModal?.close?.();
   previousModal?.remove();
-  const goal = taskGoals.find((candidate) => candidate.id === goalId);
-  const modal = document.createElement("div");
-  modal.className = "task-chain-modal";
+  const modal = document.createElement("dialog");
+  modal.className = "task-chain-modal goal-chain-modal";
+  modal.setAttribute("aria-label", "目标任务链");
   modal.dataset.goalId = goalId || "";
   modal.innerHTML = `
-    <div class="task-chain-dialog" role="dialog" aria-modal="true" aria-label="目标任务链">
+    <div class="task-chain-dialog">
       <header>
         <div>
           <strong>任务链</strong>
-          <span>${escapeHtml(goal?.title || goalId || "目标")}</span>
+          <span data-chain-title></span>
+          <div class="goal-action-feedback" role="status" hidden></div>
         </div>
-        <button type="button" data-task-chain-close aria-label="关闭任务链"><img class="wuxia-icon-only" src="./assets/icons-wuxia/stop.svg" alt="" /></button>
+        <button type="button" data-chain-pending hidden>定位待审批</button>
+        <button type="button" data-task-chain-close autofocus aria-label="关闭任务链"><img class="wuxia-icon-only" src="./assets/icons-wuxia/stop.svg" alt="" /></button>
       </header>
-      <ol class="task-chain-list">
-        ${taskChainSummaryHeadHtml({ goal })}
-        ${goalTaskChainRows(goal).join("")}
-      </ol>
+      <ol class="task-chain-list" tabindex="0" aria-label="任务阶段和进度"></ol>
     </div>
   `;
-  modal.addEventListener("click", (event) => {
+  modal.addEventListener("cancel", event => {
+    event.preventDefault();
+    closeTaskChainModal(modal);
+  });
+  modal.addEventListener("click", event => {
     if (event.target === modal || event.target.closest("[data-task-chain-close]")) {
       closeTaskChainModal(modal);
       return;
     }
-    // GL-13：人工确认入口。弹窗是动态创建的，用它自己的委托监听
-    //（页面初始化时那套监听绑不到动态节点）。
-    const ackBtn = event.target.closest("[data-goal-ack]");
-    if (ackBtn) {
-      handleGoalPhaseAck(ackBtn);
+    if (event.target.closest("[data-chain-pending]")) {
+      const pending = Array.from(modal.querySelectorAll(".task-chain-ack [data-goal-action='phase-approve']"));
+      const index = pending.findIndex(button => button.dataset.phaseId === modal.dataset.lastPending);
+      const next = pending[index + 1] || pending[0];
+      if (!next) return;
+      modal.dataset.lastPending = next.dataset.phaseId;
+      const row = next.closest("li");
+      row.focus({ preventScroll: true });
+      row.scrollIntoView({ block: "center", inline: "nearest" });
+      return;
     }
+    if (event.target.closest("[data-goal-action]")) void taskHandleGoalListClick(event);
   });
   document.body.append(modal);
-  window.requestAnimationFrame(() => modal.querySelector("[data-task-chain-close]")?.focus({ preventScroll: true }));
+  refreshOpenGoalTaskChain(goalId);
+  modal.showModal();
 }
 
 function closeTaskChainModal(modal = document.querySelector(".task-chain-modal")) {
-  if (!modal) {
-    return;
-  }
+  if (!modal) return;
+  modal.close?.();
   modal.remove();
   const returnFocus = taskChainReturnFocus;
   taskChainReturnFocus = null;
   if (returnFocus?.isConnected) {
     returnFocus.focus({ preventScroll: true });
-  }
-}
-
-/// GL-13：批准/拒绝一个等待人工确认的阶段，完成后刷新任务链与 Goal 数据。
-async function handleGoalPhaseAck(button) {
-  const approved = button.dataset.goalAck === "approve";
-  const goalId = button.dataset.goalId;
-  const phaseId = button.dataset.phaseId;
-  if (!goalId || !phaseId) return;
-  let reason = null;
-  if (!approved) {
-    reason = window.prompt("拒绝理由（可留空）：", "");
-    if (reason === null) return; // 用户取消
-  }
-  setBusy(button, true, approved ? "批准中" : "拒绝中");
-  try {
-    await requestJson(
-      `/api/goals/${encodeURIComponent(goalId)}/phases/${encodeURIComponent(phaseId)}/ack`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ approved, reason }),
-      },
-    );
-    await refreshGoals();
-    refreshOpenGoalTaskChain(goalId);
-  } catch (error) {
-    console.warn("目标阶段确认失败：", error);
-    window.alert(`人工确认失败：${error.message}`);
-  } finally {
-    setBusy(button, false);
+  } else if (modal.dataset.goalId) {
+    // 进度更新可能替换了打开任务链的按钮。
+    const cards = document.querySelectorAll('[data-role="goal-consult-list"] [data-goal-id]');
+    const card = Array.from(cards).find(item => item.dataset.goalId === modal.dataset.goalId);
+    card?.querySelector('[data-goal-action="task-chain"]')?.focus({ preventScroll: true });
   }
 }
 
 function refreshOpenGoalTaskChain(goalId = null) {
-  const modal = document.querySelector(".task-chain-modal");
-  if (!modal) {
-    return;
+  const modal = document.querySelector(".goal-chain-modal");
+  const openGoalId = modal?.dataset.goalId;
+  if (!openGoalId || (goalId && openGoalId !== goalId)) return;
+  const goal = taskGoals.find(candidate => candidate.id === openGoalId);
+  const list = modal.querySelector(".task-chain-list");
+  const markup = (goal ? taskChainSummaryHeadHtml({ goal }) : "") + goalTaskChainRows(goal).join("");
+  if (goalChainTemplates.get(list) === markup) return;
+  const focus = list.contains(document.activeElement) ? document.activeElement : null;
+  const scroll = list.scrollTop;
+  modal.querySelector("[data-chain-title]").textContent = goal?.title || openGoalId;
+  list.innerHTML = markup;
+  goalChainTemplates.set(list, markup);
+  const pending = list.querySelectorAll(".task-chain-ack").length;
+  const jump = modal.querySelector("[data-chain-pending]");
+  jump.hidden = !pending;
+  jump.textContent = `定位待审批（${pending}）`;
+  list.scrollTop = scroll;
+  if (focus && focus !== list) {
+    const control = Array.from(list.querySelectorAll("[data-goal-action]")).find(button =>
+      button.dataset.phaseId === focus.dataset.phaseId && button.dataset.goalAction === focus.dataset.goalAction);
+    (control || list).focus({ preventScroll: true });
   }
-  const openGoalId = modal.dataset.goalId || "";
-  if (!openGoalId || (goalId && openGoalId !== goalId)) {
-    return;
-  }
-  openGoalTaskChain(openGoalId);
 }
 
 function openCurrentTaskChain() {
@@ -7088,17 +7765,9 @@ function goalTaskChainRows(goal) {
   `);
   (goal.phases || []).forEach((phase, index) => {
     const meta = taskChainPhaseStatusMeta(phase.status);
-    // GL-11/13：verdict 徽标与人工确认入口挂在任务链弹窗（用户实际可达的地方）。
-    // 与 Goal 列表和任务链弹窗共用同一套人工确认入口，确保两处状态一致。
-    const awaitingAck = phase.human_ack === "awaiting";
-    const ackControls = awaitingAck
-      ? `<div class="task-chain-ack">
-           <button type="button" class="phase-ack-approve" data-goal-ack="approve" data-goal-id="${escapeHtml(goal.id || "")}" data-phase-id="${escapeHtml(phase.id || "")}">批准</button>
-           <button type="button" class="phase-ack-reject" data-goal-ack="reject" data-goal-id="${escapeHtml(goal.id || "")}" data-phase-id="${escapeHtml(phase.id || "")}">拒绝</button>
-         </div>`
-      : "";
+    const ackControls = goalPhaseAckControls(goal, phase, "task-chain-ack");
     rows.push(`
-      <li class="task-chain-node">
+      <li class="task-chain-node"${ackControls ? ' tabindex="-1"' : ""}>
         <span class="task-chain-dot ${meta.cls}"></span>
         <strong>${index + 1}. ${escapeHtml(goalRoleDisplay(phase.assigned_role || "role"))}</strong>
         <p>${escapeHtml(phase.title || phase.id || "阶段")} <em class="task-chain-status-tag ${meta.cls}">${escapeHtml(meta.label)}</em>${goalPhaseVerdictBadge(phase)}</p>
@@ -7114,12 +7783,13 @@ function goalTaskChainRows(goal) {
   }
   events.forEach((event) => {
     const detail = goalTaskChainEventDetail(event);
+    const message = taskChainReadableDetailText(event.message || detail || "");
     rows.push(`
       <li class="task-chain-event">
         <span class="task-chain-dot ${taskChainEventDotClass(event.event_type)}"></span>
         <strong>${escapeHtml(taskChainEventLabel(event.event_type))}</strong>
-        <p>${escapeHtml(compactGoalText(taskChainReadableDetailText(event.message || detail || ""), 180))}</p>
-        <small>${escapeHtml(compactGoalText(detail || "", 220))}</small>
+        <p>${escapeHtml(compactGoalText(message, 180))}</p>
+        ${detail && detail !== message ? `<small>${escapeHtml(compactGoalText(detail, 220))}</small>` : ""}
       </li>
     `);
   });
@@ -7627,13 +8297,13 @@ function renderOverviewMascot() {
     : hasRecipientControls
       ? "未配置"
       : agent?.display_name || agent?.name || "未配置";
-  const labelText = needsConfirmation ? `${targetLabel}（需确认）` : targetLabel;
+  const labelText = !activeChatRoomId ? "未选聊天室" : needsConfirmation ? `${targetLabel}（需确认）` : targetLabel;
   image.title = selectedNames.length
     ? `当前发送对象：${selectedNames.join("、")}`
     : hasRecipientControls ? "当前发送对象未配置" : agent?.display_name || agent?.name || "智能体概览";
   if (label) {
     label.textContent = labelText;
-    label.title = selectedNames.length
+    label.title = !activeChatRoomId ? "请先新建或选择聊天室" : selectedNames.length
       ? `当前发送对象：${selectedNames.join("、")}${needsConfirmation ? "；历史选择包含不可用对象，请重新确认" : ""}`
       : "当前发送对象未配置";
   }
@@ -7867,9 +8537,11 @@ function taskCardSummaryText({ activeGoal = null, runtimeTask = null } = {}) {
   }
   if (activeGoal) {
     const phase = taskCardActivePhase(activeGoal);
-    const phaseLabel = phase?.title || activeGoal.title || activeGoal.id || "Goal";
-    const role = phase?.assigned_role || "";
-    const status = phase?.status || activeGoal.status || "";
+    const phaseLabel = phase?.title || activeGoal.title || activeGoal.id || "目标";
+    const role = phase?.assigned_role ? goalRoleDisplay(phase.assigned_role) : "";
+    const status = ["cancelled", "completed", "paused", "failed"].includes(activeGoal.status)
+      ? goalStatusDisplay(activeGoal.status)
+      : phase?.human_ack === "awaiting" ? "待审批" : taskChainPhaseStatusMeta(phase?.status || activeGoal.status).label;
     return compactGoalText([role, phaseLabel, status].filter(Boolean).join(" · "), 120);
   }
   return "";
@@ -7965,12 +8637,13 @@ function syncTaskCardFromGoals(goals = [], runtimeTasks = taskRuntimeItems) {
 // 任务状态 → 徽章类名 + 中文标签（运行中/排队中/完成/失败重试），与截图配色一致
 const TASK_TODO_STATUS = {
   running: { cls: "running", label: "运行中" },
+  awaiting: { cls: "pending", label: "待审批" },
   pending: { cls: "pending", label: "排队中" },
   completed: { cls: "done", label: "完成" },
   succeeded: { cls: "done", label: "完成" },
-  failed: { cls: "failed", label: "失败重试" },
-  rejected: { cls: "failed", label: "失败重试" },
-  blocked: { cls: "failed", label: "失败重试" },
+  failed: { cls: "failed", label: "失败" },
+  rejected: { cls: "failed", label: "校验未过" },
+  blocked: { cls: "failed", label: "已阻塞" },
   paused: { cls: "pending", label: "已暂停" },
   cancelled: { cls: "muted", label: "已取消" },
   canceled: { cls: "muted", label: "已取消" },
@@ -8098,9 +8771,12 @@ function collectTaskTodoItems(goals = [], runtimeTasks = taskRuntimeItems) {
       return;
     }
     phases.forEach((phase) => {
+      const status = ["completed", "cancelled", "skipped", "failed", "rejected", "blocked"].includes(phase.status)
+        ? phase.status : ["paused", "cancelled"].includes(goal.status) ? goal.status
+        : phase.human_ack === "awaiting" ? "awaiting" : phase.status || "pending";
       items.push({
-        name: phase.title || phase.id || "Phase",
-        status: goal.status === "paused" ? "paused" : (phase.status || "pending"),
+        name: phase.title || phase.id || "阶段",
+        status,
         startedAt: phase.updated_at || phase.created_at || goalUpdatedAt(goal),
         retry: Number(phase.retry_count || phase.impl_retry_count || 0),
       });
@@ -8115,8 +8791,8 @@ function collectTaskTodoItems(goals = [], runtimeTasks = taskRuntimeItems) {
     });
     items.push(...runtimeTaskReadinessGateTodoItems(task));
   });
-  // 排序：运行中 > 排队中 > 失败 > 完成
-  const order = { running: 0, pending: 1, paused: 1, failed: 2, rejected: 2, blocked: 2, completed: 3, cancelled: 4, skipped: 4 };
+  // 待审批项需要用户响应，展示在正在运行和排队的阶段之前。
+  const order = { awaiting: -1, running: 0, pending: 1, paused: 1, failed: 2, rejected: 2, blocked: 2, completed: 3, cancelled: 4, skipped: 4 };
   items.sort((a, b) => (order[a.status] ?? 5) - (order[b.status] ?? 5));
   return items;
 }
@@ -8228,6 +8904,8 @@ function syncChatTaskFeedback({
 
 function renderTaskStatusSummary(goals = [], runtimeTasks = taskRuntimeItems) {
   const snapshot = taskStatusSnapshot(goals, runtimeTasks);
+  desktopTasksRunning = snapshot.running > 0;
+  reportConsoleActivity();
   setBindText("task.statusRunning", String(snapshot.running));
   setBindText("task.statusQueued", String(snapshot.queued));
   setBindText("task.statusCompleted", String(snapshot.completed));
@@ -8275,7 +8953,7 @@ function renderTaskTodoList(goals = [], runtimeTasks = taskRuntimeItems) {
     name.title = item.title || item.name;
     const badge = document.createElement("em");
     badge.className = `task-todo-badge ${meta.cls}`;
-    badge.textContent = meta.retry > 0 && meta.cls === "failed" ? `失败重试${item.retry}` : meta.label;
+    badge.textContent = item.retry > 0 && meta.cls === "failed" ? `${meta.label} · 已重试 ${item.retry} 次` : meta.label;
     const time = document.createElement("b");
     time.className = "task-todo-time";
     // 只有运行中的当前任务滚动计时；完成/排队显示明确状态，避免旧任务出现数百小时计时。
@@ -8693,69 +9371,6 @@ async function copyOverviewWorkspacePath() {
   }
 }
 
-function renderShowUiServiceStatus(status = {}) {
-  showUiServiceStatus = {
-    enabled: Boolean(status.enabled),
-    running: Boolean(status.running),
-    // 桌宠壳可存活但 ShowUI 端点未监听；以 backend capability 的 available 为准。
-    available: status.available == null ? Boolean(status.running) : Boolean(status.available),
-    pid: status.pid ?? null,
-    disabled: Boolean(status.disabled),
-    message: status.message || "",
-  };
-  const enabled = showUiServiceStatus.enabled && !showUiServiceStatus.disabled;
-  const showUiServiceActive =
-    enabled && showUiServiceStatus.running && showUiServiceStatus.available;
-  const label = showUiServiceStatus.disabled
-    ? "ShowUI 已停用"
-    : showUiServiceActive
-      ? `ShowUI 运行中${showUiServiceStatus.pid ? ` · 进程 ${showUiServiceStatus.pid}` : ""}`
-      : showUiServiceStatus.running
-        ? `ShowUI 外壳运行中，后端不可用${showUiServiceStatus.pid ? ` · 进程 ${showUiServiceStatus.pid}` : ""}`
-        : "ShowUI 已停止";
-  setBindText("showui.serviceStatus", label);
-  const button = actionButtons.get("showui-service-toggle");
-  if (!button) {
-    return;
-  }
-  button.classList.toggle("is-running", showUiServiceActive);
-  button.setAttribute("aria-pressed", showUiServiceActive ? "true" : "false");
-  button.dataset.label = showUiServiceActive ? "停止" : "启动";
-  button.textContent = showUiServiceActive ? "停止" : "启动";
-  button.disabled = showUiServiceStatus.disabled;
-  button.title = showUiServiceStatus.message || label;
-}
-
-async function refreshShowUiServiceStatus() {
-  try {
-    const status = await requestJson("/api/showui/service");
-    renderShowUiServiceStatus(status);
-  } catch (error) {
-    setBindText("showui.serviceStatus", `ShowUI 异常：${error.message}`);
-  }
-}
-
-async function toggleShowUiService() {
-  const button = actionButtons.get("showui-service-toggle");
-  const nextEnabled = !(
-    showUiServiceStatus.running && showUiServiceStatus.available
-  );
-  setBusy(button, true, nextEnabled ? "启动中..." : "停止中...");
-  try {
-    const status = await requestJson("/api/showui/service", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ enabled: nextEnabled }),
-    });
-    renderShowUiServiceStatus(status);
-  } catch (error) {
-    setBindText("showui.serviceStatus", `ShowUI 异常：${error.message}`);
-  } finally {
-    setBusy(button, false);
-    renderShowUiServiceStatus(showUiServiceStatus);
-  }
-}
-
 function overviewVisionAgentLabel(agent) {
   if (!agent) {
     return "未配置";
@@ -8917,6 +9532,8 @@ function resetWorkspaceBoundUiState(workspace) {
   document.querySelector(".chat-room-diagnostics-modal")?.remove();
   if (projectWorkspaceScope) ideWorkspaceStates.set(projectWorkspaceScope, ideState);
   projectInvalidateWorkspaceRequests(workspace);
+  const indexStatus = document.querySelector('[data-role="project-symbol-index-status"]');
+  if (indexStatus) indexStatus.hidden = true;
   if (projectTreeClickTimer) {
     clearTimeout(projectTreeClickTimer);
     projectTreeClickTimer = null;
@@ -8942,10 +9559,11 @@ function resetWorkspaceBoundUiState(workspace) {
   setWorkbenchMotionState("project", WORKBENCH_MOTION_STATES.project, false);
   updateActiveWorkspaceKey(composerDraftWorkspaceKey(workspace), { preserveScroll: false });
   agentRegistry = { agents: [], active_agent_ids: [] };
+  fusionTeams = [];
   sessionRegistry = { sessions: [], active_session_id: null, max_sessions: 10 };
   goalRoleRegistry = { roles: [], commander_session_id: null, generated_at: null };
   chatRoomRegistry = { rooms: [], active_room_id: null, max_rooms: 8 };
-  chatRoomSearchQuery = "";
+  resetRoomSearch();
   chatRoster = { room_id: null, members: [] };
   chatHandoffs = [];
   taskGoals = [];
@@ -8953,6 +9571,20 @@ function resetWorkspaceBoundUiState(workspace) {
   handoffDrawerOpen = false;
   activeSessionId = null;
   setActiveChatRoom(null);
+  scheduleRequestId++;
+  taskScheduleRegistry = { tasks: [], due_count: 0, occurrences: [] };
+  taskScheduleGoalRegistry = { goals: [] };
+  document.querySelector('[data-role="schedule-goal-dialog"]')?.close();
+  closeTaskChainModal(document.querySelector(".goal-chain-modal, .handoff-modal"));
+  const goalTitle = document.querySelector('[data-role="goal-consult-title"]');
+  if (goalTitle) goalTitle.value = "";
+  showPanelFeedback("goal-create-feedback", "");
+  showPanelFeedback("goal-role-feedback", "");
+  clearScheduleFilters();
+  resetTaskScheduleForm();
+  showScheduleEditor(false, false);
+  taskRenderSchedules(taskScheduleRegistry);
+  taskRenderGoals(taskGoals);
   clearStaleApprovalForActiveScope();
   activeOverviewVisionAgent = null;
   visionUnderstandingAgents = [];
@@ -8962,13 +9594,12 @@ function resetWorkspaceBoundUiState(workspace) {
   expandedProjectPaths.clear();
   toolDetailCache = new Map();
   selectedMessageIds.clear();
-  pendingFileAttachments.length = 0;
+  parkComposerDraft();
   closeGoalEventSources();
 
   renderAgentOptions([], []);
   renderSessionList([], null);
   renderChatRoomList([], null);
-  renderChatRoster([]);
   renderHandoffList([]);
   taskRenderGoalRoleRisks([]);
   renderVisionAgentSelect(null);
@@ -8977,22 +9608,12 @@ function resetWorkspaceBoundUiState(workspace) {
   setSessionForm(null);
   updateSessionTrigger("暂无会话");
   updateChatRoomTrigger("主聊天室");
-  const roomSearch = document.querySelector('[data-role="chat-room-search"]');
-  if (roomSearch) {
-    roomSearch.value = "";
-  }
   setChatWorkspacePath(workspace);
   taskRenderFullAccessStatus(taskFullAccessStatus);
   setText("session.active", "加载中");
   setText("chat.current", "加载中");
   clearChatMessagesUi();
-  clearComposerAttachments();
   restoreIdeTabsOnInit();
-
-  const input = document.querySelector('[data-role="message-input"]');
-  if (input) {
-    input.value = "";
-  }
 }
 
 async function loadAvatarManifest() {
@@ -9009,7 +9630,8 @@ async function loadAvatarManifest() {
     avatarManifest = Array.isArray(manifest) ? manifest.filter((item) => avatarPathAllowed(item?.file)) : [];
     avatarManifestByFile = new Map(avatarManifest.map((item) => [avatarPathFromFile(item.file), item]));
     renderSessionList(sessionRegistry.sessions || [], activeSessionId);
-    renderAgentOptions(agentRegistry.agents || [], agentRegistry.active_agent_ids || []);
+    // 头像清单可能晚于房间选择返回，不能用默认会话重置当前收件人。
+    renderAgentOptions(sendableTargets(), getSelectedAgentIds());
     renderAvatarPicker();
     renderOverviewMascot();
   } catch (error) {
@@ -9085,42 +9707,22 @@ function setWuxiaIconOnly(node, name, label) {
 // 仅转换固定操作控件，保留模型、工程、聊天室等选择器的当前值文字。
 function initializeIconControls() {
   const actions = {
-    "send-message": ["send", "发送消息"],
-    "chat-tool-back": ["chevron", "返回此前的右栏视图"],
-    "chat-tool-close": ["stop", "关闭当前工具"],
     "browser-window-back": ["chevron", "后退"],
     "browser-window-forward": ["chevron", "前进"],
-    "browser-window-go": ["search", "打开网址"],
     "browser-window-reload": ["refresh", "刷新网页"],
-    "browser-window-stop": ["stop", "停止加载"],
     "skills-catalog-refresh": ["refresh", "刷新 SKILL 目录"],
     "plugin-market-refresh": ["refresh", "刷新插件目录"],
     "dsh-market-search": ["search", "搜索插件"],
     "dsh-market-prev": ["chevron", "上一页"],
     "dsh-market-next": ["chevron", "下一页"],
-    "app-update-check": ["refresh", "检查更新"],
-    "terminal-window-interrupt": ["pause", "中断当前命令（Ctrl+C）"],
-    "terminal-window-close": ["stop", "关闭终端"],
-    "terminal-window-run": ["terminal", "运行命令"],
-    "terminal-window-clear": ["delete", "清空终端显示"],
     "chat-terminal-open": ["terminal", "在右栏打开终端"],
-    "chat-history-open": ["search", "搜索聊天记录与消息索引"],
-    "task-schedule-create": ["plus", "添加定时任务"],
-    "task-schedule-run-due": ["send", "运行到期任务"],
-    "task-schedule-relay-timeout-save": ["save", "保存接力超时"],
+    "chat-history-open": ["search", "搜索聊天记录（Ctrl+Shift+F）"],
     "session-save": ["save", "保存模型会话配置"],
     "session-create": ["plus", "新建模型会话"],
     "session-reset": ["refresh", "重置模型会话"],
     "session-delete": ["delete", "删除模型会话"],
     "message-load-older": ["chevron", "加载更早消息"],
-    "project-mode-toggle": ["diff", "切换到文件对比"],
-    "project-save": ["save", "保存当前文件"],
-    "project-new-file": ["file", "新建文件"],
-    "project-new-dir": ["folder", "新建目录"],
-    "project-rename": ["rename", "重命名文件或目录"],
-    "project-delete": ["delete", "删除文件或目录"],
     "project-refresh": ["refresh", "刷新工程文件"],
-    "project-symbol-index": ["search", "构建符号索引"],
     "lsp-preview-start": ["settings", "配置并启动语言服务"],
     "lsp-preview-refresh": ["refresh", "刷新语言服务诊断"],
     "lsp-preview-definition": ["crosshair", "跳转定义"],
@@ -9130,12 +9732,22 @@ function initializeIconControls() {
   for (const [action, [icon, label]] of Object.entries(actions)) {
     setWuxiaIconOnly(actionButtons.get(action), icon, label);
   }
+  // 终端操作保留动词，区分中断一条命令与结束整个进程。
+  const terminalActions = {
+    "terminal-window-interrupt": ["pause", "中断当前命令（向终端发送 Ctrl+C）"],
+    "terminal-window-close": ["stop", "结束终端及正在运行的命令"],
+  };
+  for (const [action, [icon, label]] of Object.entries(terminalActions)) {
+    const button = actionButtons.get(action);
+    if (!button) continue;
+    button.prepend(wuxiaIconElement(icon));
+    button.title = label;
+    button.setAttribute("aria-label", label);
+  }
   setWuxiaIconOnly(document.querySelector('[data-role="chat-usage-refresh"]'), "refresh", "刷新统计");
   const roles = {
     "chat-trace-refresh": ["refresh", "刷新运行轨迹"],
     "chat-trace-more": ["chevron", "查看更早轮次"],
-    "chat-history-more": ["chevron", "加载更多聊天记录"],
-    "chat-return-latest": ["chevron", "回到最新消息"],
     "preview-tabs-reopen": ["file", "打开已保留的预览标签"],
   };
   for (const [role, [icon, label]] of Object.entries(roles)) {
@@ -9164,7 +9776,9 @@ function avatarForSession(session) {
 
 function avatarForAuthor(author, sessionId, role, kind) {
   if (role === "user" || role === "tool" || kind === "user" || String(kind || "").startsWith("tool-") || kind === "computer-use") return null;
-  const session = sessionById(sessionId) || sessionByAuthor(author);
+  const session = role === "assistant"
+    ? chatMessageRecipient(sessionRegistry.sessions || [], sessionId, author)
+    : sessionById(sessionId) || sessionByAuthor(author);
   return session ? avatarForSession(session) : null;
 }
 
@@ -9181,10 +9795,6 @@ function defaultIconUrlForIcon(icon) {
 
 function defaultIconUrlForMessage(message) {
   return defaultIconUrlForIcon(iconForMessage(message));
-}
-
-function defaultIconUrlForSession(session) {
-  return avatarUrl(avatarForSession(session));
 }
 
 function currentAvatarPathFromForm() {
@@ -9338,10 +9948,13 @@ function setFusionTeamStatus(text) {
 }
 
 async function loadFusionTeams() {
+  const scope = projectRequestScope();
   try {
     const registry = await requestJson("/api/fusion/teams");
+    if (!projectRequestScopeCurrent(scope)) return;
     fusionTeams = Array.isArray(registry?.teams) ? registry.teams : [];
   } catch (error) {
+    if (!projectRequestScopeCurrent(scope)) return;
     fusionTeams = [];
     console.warn("Fusion Team 加载失败:", error);
   }
@@ -9422,10 +10035,13 @@ async function saveFusionTeam() {
 }
 
 async function loadAgents() {
+  const scope = projectRequestScope();
   try {
     const registry = await requestJson("/api/agents");
+    if (!projectRequestScopeCurrent(scope)) return;
     agentRegistry = registry;
     await loadFusionTeams();
+    if (!projectRequestScopeCurrent(scope) || agentRegistry !== registry) return;
     const selectable = registry.agents.filter(canSendToAgent);
     const active = selectable.find((agent) => registry.active_agent_ids.includes(agent.id)) ?? selectable[0];
 
@@ -9442,7 +10058,9 @@ async function loadAgents() {
     renderOverviewHealth(agentRegistry);
     renderOverviewMascot();
   } catch (error) {
+    if (!projectRequestScopeCurrent(scope)) return;
     agentRegistry = { agents: [], active_agent_ids: [] };
+    fusionTeams = [];
     setText("agent.current", "加载失败");
     setText("agent.provider", "加载失败");
     setText("agent.model", "加载失败");
@@ -9468,6 +10086,7 @@ async function loadSessions() {
     activeSessionId = registry.active_session_id ?? registry.sessions[0]?.id ?? null;
     clearStaleApprovalForActiveScope();
     renderSessionList(registry.sessions, activeSessionId);
+    renderChatRoster();
     renderTaskScheduleSessionOptions();
     renderGoalRoleAssignmentMatrix();
     renderFusionTeamPanel();
@@ -9510,6 +10129,7 @@ async function loadSessions() {
 
 function syncActiveSessionSummary(session) {
   window.CoolzhuWorkspacePanels?.scopeChanged();
+  if (chatToolWindowId === "terminal") void terminalWindowRestore();
   if (!session) {
     setText("session.active", "暂无会话");
     setText("agent.current", "暂无会话");
@@ -9530,34 +10150,13 @@ function syncActiveSessionSummary(session) {
 }
 
 async function loadChatRooms() {
+  const scope = projectRequestScope();
+  const serial = chatRoomSwitchSerial;
   const registry = await requestJson("/api/chat/rooms");
+  if (!projectRequestScopeCurrent(scope) || serial !== chatRoomSwitchSerial) return;
   chatRoomRegistry = registry;
-  closeTopChatPermissions();
-  setActiveChatRoom(registry.active_room_id ?? registry.rooms[0]?.id ?? null);
-  taskRenderFullAccessStatus(activeChatRoomId ? { room_id: activeChatRoomId, loading: true } : {});
-  clearStaleApprovalForActiveScope();
-  renderChatRoomList(registry.rooms, activeChatRoomId);
-  renderTaskScheduleRoomOptions();
-
-  const active = registry.rooms.find((room) => room.id === activeChatRoomId) ?? registry.rooms[0];
-  if (active) {
-    updateChatRoomTrigger(active.name);
-    restoreAgentTargets(
-      sendableTargets(),
-      agentRegistry.active_agent_ids,
-      active.id,
-    );
-    await loadChatRoomMessages(active.id);
-    await refreshChatCollaboration(active.id);
-    await refreshFullAccessStatus();
-    await refreshChatRoomDiagnosticsPreferences();
-    restoreComposerDraft(active.id);
-  } else {
-    updateChatRoomTrigger("暂无聊天室");
-    clearChatMessagesUi("暂无聊天室");
-  }
-  await refreshPendingApprovals();
-  void terminalWindowRestore();
+  const active = registry.rooms.find(room => room.id === registry.active_room_id) ?? registry.rooms[0];
+  await showActiveChatRoom(active);
 }
 
 function clearChatMessagesUi(label = "暂无聊天记录") {
@@ -9565,13 +10164,13 @@ function clearChatMessagesUi(label = "暂无聊天记录") {
   chatHistorySync?.stop();
   const list = chatMessageList();
   list?.replaceChildren();
-  renderChatMessageEmptyState(list, label, "选择聊天室后即可继续对话。");
+  renderChatMessageEmptyState(list, label);
   messagePaging = { roomId: null, hasMore: false, nextBefore: null };
   selectedMessageIds.clear();
   updateLoadOlderButton();
   updateReferenceSelection();
-  setText("chat.current", label);
-  renderChatRoster([]);
+  setText("chat.current", label || "暂无聊天室");
+  renderChatRoster();
   renderHandoffList([]);
 }
 
@@ -10702,26 +11301,35 @@ function browserWindowSetStatus(text) {
 }
 
 function browserWindowResetContext() {
+  cancelBrowserProbe();
   const { input, frame } = browserWindowElements();
   if (input) input.value = "";
   if (frame) { frame.src = "about:blank"; delete frame.dataset.currentUrl; }
-  browserWindowSetStatus("");
+  browserWindowSetStatus("输入网址或关键词，按 Enter 打开。");
   activeBrowserHostName = window.CoolzhuNativeBrowserPanel?.available() ? "nativePanel" : "iframePreview";
   browserWindowUpdateNavigationControls();
 }
 
 const BROWSER_NAVIGATION_ACTIONS = ["back", "forward", "reload", "stop"];
+let browserFrameProbe = null;
+
+function cancelBrowserProbe() {
+  browserFrameProbe?.abort();
+  browserFrameProbe = null;
+}
 
 function browserWindowUpdateNavigationControls(hostName = activeBrowserHostName) {
   const externalOnly = hostName === "systemBrowser";
+  const url = browserWindowElements().frame?.dataset.currentUrl;
+  const empty = !url || url === "about:blank";
   const reason = "系统默认浏览器由外部进程管理，控制台无法发送此导航命令。";
   BROWSER_NAVIGATION_ACTIONS.forEach((action) => {
     const button = actionButtons.get(`browser-window-${action}`);
     if (!button) {
       return;
     }
-    button.disabled = externalOnly;
-    button.title = externalOnly ? reason : "";
+    button.disabled = externalOnly || (browserFrameProbe ? action !== "stop" : empty);
+    button.title = externalOnly ? reason : button.getAttribute("aria-label");
   });
 }
 
@@ -10784,8 +11392,10 @@ const browserHosts = {
       if (!frame) {
         return { opened: "none" };
       }
-      frame.dataset.currentUrl = url;
       if (/^https?:/i.test(url)) {
+        const controller = new AbortController();
+        browserFrameProbe = controller;
+        browserWindowUpdateNavigationControls();
         if (status) {
           status.textContent = `正在探测是否可内嵌：${url} …`;
         }
@@ -10793,6 +11403,7 @@ const browserHosts = {
         let reason = "";
         try {
           const probe = await requestJson('/api/browser/embeddable', {
+            signal: controller.signal,
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ url }),
@@ -10803,15 +11414,22 @@ const browserHosts = {
           embeddable = false;
           reason = error.message || "探测失败";
         }
+        // 新地址、停止和收起面板都可取消探测，旧响应不得覆盖当前页面。
+        if (controller !== browserFrameProbe) return { opened: "cancelled" };
+        browserFrameProbe = null;
         if (!embeddable) {
           frame.src = 'about:blank';
+          delete frame.dataset.currentUrl;
+          browserWindowUpdateNavigationControls();
           if (status) {
-            status.textContent = `${url} 不可内嵌${reason ? `（${reason}）` : ''}。请点“独立窗口”。`;
+            status.textContent = `此页面无法内嵌${reason ? `（${reason}）` : ''}。可复制地址到系统浏览器打开。`;
           }
           return { opened: "blocked", reason };
         }
       }
+      frame.dataset.currentUrl = url;
       frame.src = url;
+      browserWindowUpdateNavigationControls();
       if (status) {
         status.textContent = url === 'about:blank' ? '' : `已在主面板内嵌：${url}`;
       }
@@ -10923,11 +11541,19 @@ async function browserWindowOpenIndependent(url) {
 
 async function browserWindowNavigate() {
   const { input, frame } = browserWindowElements();
+  cancelBrowserProbe();
+  if (!input?.value.trim()) {
+    browserWindowUpdateNavigationControls();
+    browserWindowSetStatus("请先输入网址或搜索关键词。");
+    input?.focus();
+    return;
+  }
   const url = browserWindowNormalizeTarget(input?.value);
   if (!frame) {
     return;
   }
   if (browserWindowIsConsoleOrigin(url)) {
+    browserWindowUpdateNavigationControls();
     browserWindowSetStatus("当前控制台不能在浏览器预览中再次打开，请输入其他网页地址。");
     return;
   }
@@ -10935,16 +11561,16 @@ async function browserWindowNavigate() {
   if (input) {
     input.value = url === 'about:blank' ? '' : url;
   }
-  frame.dataset.currentUrl = url;
   const nextHost = browserWindowClassifyTarget(url);
   try {
     if (activeBrowserHostName === "nativePanel" && nextHost !== "nativePanel") {
       await window.CoolzhuNativeBrowserPanel?.close();
     }
     activeBrowserHostName = nextHost;
+    if (nextHost !== "iframePreview") frame.dataset.currentUrl = url;
     browserWindowUpdateNavigationControls();
     const result = await browserHosts[activeBrowserHostName].navigate(url);
-    if (result?.opened && !["iframe", "nativePanel", "blocked"].includes(result.opened)) {
+    if (result?.opened && !["iframe", "nativePanel", "blocked", "cancelled"].includes(result.opened)) {
       browserWindowSetStatus(`已用${browserOpenedHowLabel(result.opened)}打开：${url}`);
     }
   } catch (error) {
@@ -10978,6 +11604,12 @@ function browserWindowForward() {
 }
 
 function browserWindowStop() {
+  if (browserFrameProbe) {
+    cancelBrowserProbe();
+    browserWindowUpdateNavigationControls();
+    browserWindowSetStatus("已停止加载。");
+    return;
+  }
   return browserWindowRunNavigation("stop", "停止加载");
 }
 
@@ -11080,7 +11712,29 @@ function terminalWindowScopeKey(scope) {
 
 function terminalWindowStatus(message) {
   const status = document.querySelector('[data-role="terminal-window-status"]');
-  if (status) status.textContent = message;
+  if (status && status.textContent !== message) status.textContent = message;
+}
+
+function terminalWindowUpdateControls() {
+  const { handle, closed, busy } = terminalWindowState;
+  const connected = Boolean(handle && !closed);
+  const hasCommand = Boolean(document.querySelector('[data-role="terminal-command"]')?.value.trim());
+  const run = actionButtons.get("terminal-window-run");
+  const scope = terminalWindowScope();
+  if (run) {
+    const label = busy ? "处理中" : hasCommand || connected ? "运行" : "启动";
+    if (run.textContent !== label) run.textContent = label;
+    run.title = !scope ? "请先选择会话和聊天室" : hasCommand ? "运行命令（Enter）"
+      : connected ? "请输入要运行的命令" : "启动 PowerShell";
+    run.disabled = busy || !scope || (connected && !hasCommand);
+    run.setAttribute("aria-busy", String(busy));
+  }
+  for (const action of ["interrupt", "close"]) {
+    const button = actionButtons.get(`terminal-window-${action}`);
+    if (button) button.disabled = !connected || busy;
+  }
+  const clear = actionButtons.get("terminal-window-clear");
+  if (clear) clear.disabled = !handle || !document.querySelector('[data-role="terminal-window-output"]')?.textContent;
 }
 
 function terminalWindowStopPolling() {
@@ -11088,8 +11742,14 @@ function terminalWindowStopPolling() {
   terminalWindowState.pollTimer = 0;
 }
 
-function terminalWindowReset(scopeKey = "") {
+function terminalWindowReset(scopeKey = "", { restarting = false } = {}) {
   terminalWindowStopPolling();
+  terminalWindowState.busy = restarting;
+  if (terminalWindowState.scopeKey !== scopeKey) {
+    // 收起面板保留未提交的命令，切换工程、聊天室或会话时隔离命令输入。
+    const field = document.querySelector('[data-role="terminal-command"]');
+    if (field) field.value = "";
+  }
   if (terminalWindowState.resizeTimer) window.clearTimeout(terminalWindowState.resizeTimer);
   terminalWindowState.resizeTimer = 0;
   terminalWindowState.handle = null;
@@ -11101,7 +11761,8 @@ function terminalWindowReset(scopeKey = "") {
   terminalWindowState.epoch += 1;
   const output = document.querySelector('[data-role="terminal-window-output"]');
   if (output) output.textContent = "启动后可在当前工程目录运行 PowerShell 命令。";
-  terminalWindowStatus("终端尚未启动");
+  terminalWindowStatus(scopeKey ? "终端尚未启动" : "请先选择会话和聊天室");
+  terminalWindowUpdateControls();
 }
 
 function terminalWindowResetProjection() {
@@ -11258,6 +11919,7 @@ async function terminalWindowResize() {
 }
 
 function terminalWindowApply(response, { replace = false } = {}) {
+  const wasClosed = terminalWindowState.closed;
   if (replace) terminalWindowResetProjection();
   if (response?.handle) terminalWindowState.handle = response.handle;
   if (Number.isSafeInteger(response?.next_cursor)) terminalWindowState.cursor = response.next_cursor;
@@ -11276,6 +11938,7 @@ function terminalWindowApply(response, { replace = false } = {}) {
     }
   }
   terminalWindowStatus(response?.message || (response?.closed ? "终端已退出" : "终端正在运行"));
+  if (replace || wasClosed !== terminalWindowState.closed || response?.text) terminalWindowUpdateControls();
   if (response?.closed) terminalWindowStopPolling();
   else terminalWindowResizeSoon();
 }
@@ -11314,7 +11977,11 @@ async function terminalWindowRestore() {
   const scope = terminalWindowScope();
   const scopeKey = terminalWindowScopeKey(scope);
   if (scopeKey !== terminalWindowState.scopeKey) terminalWindowReset(scopeKey);
-  if (!scope) return;
+  if (!scope) {
+    terminalWindowStatus("请先选择会话和聊天室");
+    terminalWindowUpdateControls();
+    return;
+  }
   // 已连接时继续读取增量；重新打开侧栏不重置正在投影的输出。
   if (terminalWindowState.handle) {
     if (!terminalWindowState.closed) terminalWindowSchedulePoll();
@@ -11326,7 +11993,8 @@ async function terminalWindowRestore() {
     const params = new URLSearchParams(scope);
     const response = await requestJson(`/api/terminal?${params}`);
     // 初始化恢复、侧栏打开和用户启动可能重叠，迟到恢复不得覆盖新句柄。
-    if (epoch !== terminalWindowState.epoch || terminalWindowState.handle || terminalWindowState.busy) return;
+    if (epoch !== terminalWindowState.epoch || terminalWindowState.handle || terminalWindowState.busy
+        || scopeKey !== terminalWindowScopeKey(terminalWindowScope())) return;
     if (!response.active || !response.handle) return;
     terminalWindowApply(response, { replace: true });
     if (!response.closed || response.text) terminalWindowSchedulePoll(response.closed ? 0 : 450);
@@ -11342,24 +12010,31 @@ async function terminalWindowRunPowerShell() {
   const scope = terminalWindowScope();
   if (!scope) { terminalWindowStatus("请先选择当前 Agent 和聊天室"); return; }
   const scopeKey = terminalWindowScopeKey(scope);
-  if (scopeKey !== terminalWindowState.scopeKey) terminalWindowReset(scopeKey);
+  if (scopeKey !== terminalWindowState.scopeKey) {
+    await terminalWindowRestore();
+    return;
+  }
   const command = document.querySelector('[data-role="terminal-command"]')?.value || "";
-  const button = actionButtons.get("terminal-window-run");
+  if (!command.trim() && terminalWindowState.handle && !terminalWindowState.closed) return;
+  let epoch = terminalWindowState.epoch;
+  const current = () => epoch === terminalWindowState.epoch && scopeKey === terminalWindowScopeKey(terminalWindowScope());
   terminalWindowState.busy = true;
-  setBusy(button, true, "运行中");
+  terminalWindowUpdateControls();
   try {
     if (terminalWindowState.handle && terminalWindowState.closed) {
       await requestJson(`/api/terminal/${encodeURIComponent(terminalWindowState.handle)}/close`, {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(scope),
       });
-      terminalWindowReset(scopeKey);
+      if (!current()) return;
+      terminalWindowReset(scopeKey, { restarting: true });
+      epoch = terminalWindowState.epoch;
     }
     if (!terminalWindowState.handle) {
       const started = await requestJson("/api/terminal/start", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...scope, cols: 90, rows: 30 }),
       });
-      if (scopeKey !== terminalWindowScopeKey(terminalWindowScope())) return;
+      if (!current()) return;
       terminalWindowApply(started, { replace: true });
     }
     if (command.trim()) {
@@ -11367,6 +12042,7 @@ async function terminalWindowRunPowerShell() {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...scope, text: `${command.replace(/\r?\n/g, "\r\n")}\r\n` }),
       });
+      if (!current()) return;
       const field = document.querySelector('[data-role="terminal-command"]');
       if (field && field.value === command) field.value = "";
       terminalWindowSchedulePoll(50);
@@ -11374,10 +12050,12 @@ async function terminalWindowRunPowerShell() {
       terminalWindowSchedulePoll();
     }
   } catch (error) {
-    terminalWindowStatus(error.message || "终端运行失败");
+    if (current()) terminalWindowStatus(error.message || "终端运行失败");
   } finally {
-    terminalWindowState.busy = false;
-    setBusy(button, false);
+    if (current()) {
+      terminalWindowState.busy = false;
+      terminalWindowUpdateControls();
+    }
   }
 }
 
@@ -11385,33 +12063,53 @@ async function terminalWindowRun() { return terminalWindowRunPowerShell(); }
 
 async function terminalWindowInterrupt() {
   const scope = terminalWindowScope();
-  if (!scope || !terminalWindowState.handle) return;
+  const { handle, closed, busy, scopeKey } = terminalWindowState;
+  if (!scope || !handle || closed || busy || scopeKey !== terminalWindowScopeKey(scope)) return;
   try {
-    await requestJson(`/api/terminal/${encodeURIComponent(terminalWindowState.handle)}/interrupt`, {
+    await requestJson(`/api/terminal/${encodeURIComponent(handle)}/interrupt`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(scope),
     });
+    if (handle !== terminalWindowState.handle) return;
     terminalWindowStatus("正在中断当前命令…");
     terminalWindowSchedulePoll(50);
-  } catch (error) { terminalWindowStatus(error.message || "中断失败"); }
+  } catch (error) { if (handle === terminalWindowState.handle) terminalWindowStatus(error.message || "中断失败"); }
 }
 
 async function terminalWindowClose() {
   const scope = terminalWindowScope();
-  if (!scope || !terminalWindowState.handle) return;
+  const { handle, closed, busy, scopeKey, epoch } = terminalWindowState;
+  if (!scope || !handle || closed || busy || scopeKey !== terminalWindowScopeKey(scope)) return;
+  const room = chatRoomRegistry.rooms?.find(item => item.id === scope.room_id)?.name || scope.room_id;
+  const session = sessionRegistry.sessions?.find(item => item.id === scope.session_id)?.name || scope.session_id;
+  const accepted = await confirmConsoleAction("结束终端？", "正在运行的命令会停止，当前输出会清空。只想回到聊天时，请使用「收起」。",
+    [`聊天室　${room}`, `会话　${session}`], "结束终端", { destructive: true });
+  const current = () => epoch === terminalWindowState.epoch && handle === terminalWindowState.handle
+    && scopeKey === terminalWindowScopeKey(terminalWindowScope());
+  if (!accepted || !current() || terminalWindowState.closed || terminalWindowState.busy) return;
+  terminalWindowState.busy = true;
+  terminalWindowUpdateControls();
   terminalWindowStopPolling();
   try {
-    await requestJson(`/api/terminal/${encodeURIComponent(terminalWindowState.handle)}/close`, {
+    await requestJson(`/api/terminal/${encodeURIComponent(handle)}/close`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(scope),
     });
-    terminalWindowReset(terminalWindowScopeKey(scope));
+    if (!current()) return;
+    terminalWindowReset(scopeKey);
     terminalWindowStatus("终端已关闭");
-  } catch (error) { terminalWindowStatus(error.message || "关闭失败"); }
+  } catch (error) {
+    if (!current()) return;
+    terminalWindowState.busy = false;
+    terminalWindowUpdateControls();
+    terminalWindowStatus(error.message || "结束终端失败");
+    if (!terminalWindowState.closed) terminalWindowSchedulePoll(1500);
+  }
 }
 
 function terminalWindowClear() {
   const output = document.querySelector('[data-role="terminal-window-output"]');
   terminalWindowResetProjection();
   if (output) output.textContent = "";
+  terminalWindowUpdateControls();
 }
 
 function activateChatHistorySync() {
@@ -11455,7 +12153,7 @@ function activateChatHistorySync() {
 
 function reconcileChatHistory(response) {
   const list = chatMessageList();
-  if (!list) return;
+  if (!list || !Array.isArray(response?.messages) || response.room?.id !== activeChatRoomId) return;
   const anchor = captureChatMessageScrollAnchor();
   const visible = (response.messages || []).filter(shouldRenderCompletedMessage);
   const ids = new Set(visible.map(message => message.id));
@@ -11470,7 +12168,9 @@ function reconcileChatHistory(response) {
     const signature = JSON.stringify(message);
     let article = list.querySelector(`[data-message-id="${CSS.escape(message.id)}"]`);
     if (!article || article.dataset.historySignature !== signature) {
+      const hidden = article?.classList.contains("is-screen-hidden");
       article = upsertMessage(message);
+      if (hidden) article?.classList.add("is-screen-hidden");
     }
     if (!article) continue;
     article.dataset.historySignature = signature;
@@ -11480,6 +12180,7 @@ function reconcileChatHistory(response) {
     else list.insertBefore(article, cursor);
   }
   if (!visible.length) renderChatMessageEmptyState(list);
+  updateChatViewButton();
   // fusion-* 消息到达时顺带刷新任务面板（节流 5s，避免每条消息一次请求）。
   if (visible.some((message) => String(message.kind || "").startsWith("fusion-"))
       && Date.now() - (refreshFusionTasks._lastAt || 0) > 5000) {
@@ -11523,6 +12224,7 @@ async function loadChatRoomMessages(roomId, { before = null, appendOlder = false
 
   const previousScrollHeight = list.scrollHeight;
   if (!appendOlder) {
+    restoreChatView();
     list.replaceChildren();
   }
 
@@ -11541,6 +12243,7 @@ async function loadChatRoomMessages(roomId, { before = null, appendOlder = false
       createdAt: message.created_at,
       prepend: appendOlder,
       role: message.role,
+      sessionId: message.session_id,
     });
     if (article) {
       article.dataset.historyCommitted = "true";
@@ -11564,8 +12267,9 @@ async function loadChatRoomMessages(roomId, { before = null, appendOlder = false
 
   if (appendOlder) {
     list.scrollTop = list.scrollHeight - previousScrollHeight;
+  } else {
+    selectedMessageIds.clear();
   }
-  selectedMessageIds.clear();
   updateReferenceSelection();
   setText("chat.current", response.room.name);
   if (!appendOlder) {
@@ -11586,12 +12290,13 @@ function chatViewScope(channel, room = activeChatRoomId) {
   const generation = chatRoomSwitchSerial;
   const serial = (chatRequestSerials.get(channel) || 0) + 1;
   if (room === activeChatRoomId) chatRequestSerials.set(channel, serial);
+  const sameRoom = () => projectRequestScopeCurrent(project)
+    && workspace === activeWorkspaceKey && workspaceId === activeWorkspaceId
+    && room === activeChatRoomId && generation === chatRoomSwitchSerial
+    && serial === chatRequestSerials.get(channel);
   return {
-    workspaceId, session_id: session, chat_room_id: room,
-    current: () => projectRequestScopeCurrent(project)
-      && workspace === activeWorkspaceKey && workspaceId === activeWorkspaceId
-      && room === activeChatRoomId && session === activeSessionId
-      && generation === chatRoomSwitchSerial && serial === chatRequestSerials.get(channel),
+    workspaceId, session_id: session, chat_room_id: room, sameRoom,
+    current: () => sameRoom() && session === activeSessionId,
   };
 }
 
@@ -11601,7 +12306,6 @@ async function refreshChatCollaboration(roomId = activeChatRoomId) {
   if (!roomId) {
     chatRoster = { room_id: null, members: [] };
     chatHandoffs = [];
-    renderChatRoster([]);
     renderHandoffList([]);
     taskRenderHandoffSummary([]);
     return;
@@ -11618,13 +12322,11 @@ async function refreshChatCollaboration(roomId = activeChatRoomId) {
     if (!scope.current()) return;
     chatRoster = roster ?? { room_id: roomId, members: [] };
     chatHandoffs = handoffs?.handoffs ?? [];
-    renderChatRoster(chatRoster.members ?? []);
     renderHandoffList(chatHandoffs);
   } catch (error) {
     if (!scope.current()) return;
     chatRoster = { room_id: roomId, members: [] };
     chatHandoffs = [];
-    renderChatRoster([]);
     renderHandoffList([]);
     taskRenderHandoffSummary([]);
     const status = document.querySelector('[data-role="handoff-status"]');
@@ -11639,7 +12341,7 @@ function chatRightRailTabNodes() {
 }
 
 const CHAT_RIGHT_RAIL_HEADING_META = Object.freeze({
-  collaboration: Object.freeze({ kicker: "协作阵列", title: "Agent 与任务链" }),
+  collaboration: Object.freeze({ kicker: "协作阵列", title: "聊天室成员" }),
   tasks: Object.freeze({ kicker: "任务链", title: "当前任务" }),
   executions: Object.freeze({ kicker: "执行卷轴", title: "子 Agent 与定时执行" }),
   status: Object.freeze({ kicker: "状态总览", title: "Agent 状态" }),
@@ -11668,23 +12370,32 @@ function renderChatRightRailHeading() {
 }
 
 function updateWorkbenchToolDock(activeTarget = "chat") {
-  document.querySelectorAll('[data-window-target]').forEach((tab) => {
-    const active = tab.dataset.windowTarget === activeTarget;
+  let pinned = false;
+  document.querySelectorAll('[data-window-target], [data-pinned-target]').forEach((tab) => {
+    const active = (tab.dataset.windowTarget || tab.dataset.pinnedTarget) === activeTarget;
+    if (active && tab.dataset.pinnedTarget) pinned = true;
     tab.classList.toggle("is-active", active);
     tab.setAttribute("aria-pressed", String(active));
   });
   const more = document.querySelector('[data-role="window-dock-more"]');
   const moreActive = Boolean(more?.querySelector(`.window-tab[data-window-target="${activeTarget}"]`));
-  more?.querySelector("summary")?.classList.toggle("is-active", moreActive);
+  more?.querySelector("summary")?.classList.toggle("is-active", moreActive && !pinned);
 }
 
 function refreshQuickWorkbenchWindow(windowId) {
-  if (windowId === "skills" || windowId === "plugin-market") {
-    void refreshQuickCatalogWindow(windowId);
+  if (windowId === "usage") {
+    void window.CoolzhuChatExperience?.refreshUsage();
+  } else if (windowId === "skills" || windowId === "plugin-market") {
+    if (windowId === "plugin-market") setCatalogView("local");
+    else void refreshQuickCatalogWindow(windowId);
   } else if (windowId === "app-update") {
     void refreshAppUpdateStatus();
+  } else if (windowId === "local-model") {
+    void renderLocalModelsSwitch();
   } else if (windowId === "terminal") {
     void terminalWindowRestore();
+  } else if (windowId === "browser") {
+    browserWindowUpdateNavigationControls();
   }
 }
 
@@ -11721,6 +12432,11 @@ function setChatToolHostMeta(windowId) {
 }
 
 function focusChatToolWindow() {
+  const field = document.querySelector('[data-role="chat-tool-host-content"] [data-tool-focus]:enabled');
+  if (field) {
+    field.focus({ preventScroll: true });
+    return;
+  }
   const target = document.querySelector(
     '[data-role="chat-tool-host-content"] button:not([disabled]), '
       + '[data-role="chat-tool-host-content"] input:not([type="hidden"]):not([disabled]), '
@@ -11791,7 +12507,6 @@ function queueChatToolWindowRequest(windowId) {
 }
 
 function openChatToolWindow(windowId, options = {}) {
-  if (windowId === "usage") void window.CoolzhuChatExperience?.refreshInsights();
   if (windowId === "history") void window.CoolzhuChatExperience?.search();
   if (windowId === "trace") void refreshAttributionAndRecovery();
   if (!CHAT_TOOL_WINDOW_IDS.has(windowId)) {
@@ -11828,6 +12543,7 @@ function openChatToolWindow(windowId, options = {}) {
   const preservedReturnTab = chatToolWindowId ? chatToolReturnTab : null;
   if (chatToolWindowId) {
     closeChatToolWindow({
+      switching: true,
       focusChat: false,
       restoreTab: false,
       restoreLayout: false,
@@ -11891,7 +12607,20 @@ function openChatToolWindow(windowId, options = {}) {
 }
 
 function closeChatToolWindow(options = {}) {
-  window.CoolzhuWorkspacePanels?.beforeClose(chatToolWindowId, {disposeBrowser:options.disposeBrowser === true});
+  if (chatToolWindowId === "browser") {
+    cancelBrowserProbe();
+    if (activeBrowserHostName === "iframePreview") {
+      // 预览卸载后保留地址草稿，不自动请求网页，也不继续展示上次的加载结果。
+      browserWindowSetStatus(browserWindowElements().input?.value.trim()
+        ? "已保留地址，按 Enter 重新打开。" : "输入网址或关键词，按 Enter 打开。");
+    }
+  }
+  if (chatToolWindowId === "plugin-market") {
+    window.dispatchEvent(new Event("dsh-market-close-panel"));
+  }
+  window.CoolzhuWorkspacePanels?.beforeClose(chatToolWindowId, {
+    switching: options.switching === true, disposeBrowser: options.disposeBrowser === true,
+  });
   const node = chatToolWindowId ? chatToolWindowNode(chatToolWindowId) : null;
   const returnTab = chatToolReturnTab;
   if (node) {
@@ -11962,6 +12691,7 @@ function setChatRightRailTab(tab = chatRightRailTab, options = {}) {
   });
   renderChatRightRailHeading();
   renderChatRightRailStatus();
+  applyChatLayoutState({ preserveScroll: true });
   if (options.focus) {
     tabs.find((button) => button.dataset.rightTab === selected)?.focus({ preventScroll: true });
   }
@@ -11975,33 +12705,31 @@ function initializeChatRightRailTabs() {
   }
   tablist.dataset.bound = "1";
   window.CoolzhuExecutionPanel?.mount(document.querySelector("#chat-right-panel-executions"), {
-    getScope: () => projectRequestScope(),
-    getAvatar: (spec) => avatarUrl(avatarForSession({
-      id: spec.session_id, avatar: sessionById(spec.session_id)?.avatar,
-      provider: spec.provider, model: spec.model,
-    })),
+    getScope: projectRequestScope,
+    getAvatar: executionAvatar,
   });
   tabs.forEach((button) => {
     button.addEventListener("click", () => setChatRightRailTab(button.dataset.rightTab, { fromUser: true }));
     button.addEventListener("keydown", (event) => {
-      const currentIndex = tabs.indexOf(event.currentTarget);
+      const visibleTabs = tabs.filter(tab => tab.getClientRects().length);
+      const currentIndex = visibleTabs.indexOf(event.currentTarget);
       if (currentIndex < 0) {
         return;
       }
       let nextIndex = currentIndex;
       if (event.key === "ArrowRight") {
-        nextIndex = (currentIndex + 1) % tabs.length;
+        nextIndex = (currentIndex + 1) % visibleTabs.length;
       } else if (event.key === "ArrowLeft") {
-        nextIndex = (currentIndex - 1 + tabs.length) % tabs.length;
+        nextIndex = (currentIndex - 1 + visibleTabs.length) % visibleTabs.length;
       } else if (event.key === "Home") {
         nextIndex = 0;
       } else if (event.key === "End") {
-        nextIndex = tabs.length - 1;
+        nextIndex = visibleTabs.length - 1;
       } else {
         return;
       }
       event.preventDefault();
-      setChatRightRailTab(tabs[nextIndex].dataset.rightTab, { focus: true, fromUser: true });
+      setChatRightRailTab(visibleTabs[nextIndex].dataset.rightTab, { focus: true, fromUser: true });
     });
   });
   setChatRightRailTab(chatRightRailTab);
@@ -12441,13 +13169,192 @@ function renderChatRightRailStatus() {
   }
 }
 
-function renderChatRoster(members = []) {
+// 转交名单会排除当前会话。聊天选人应与发送接口共用会话注册表，团队也只算一个目标。
+// 转交任务的 /roster 会排除当前会话。选人使用与发送菜单相同的会话和团队来源。
+function chatMemberEntries() {
+  const agents = (agentRegistry?.agents || []).filter(agent => agent.id && !agent.system);
+  return [...agents, ...fusionSendableTargets()];
+}
+
+function chatMemberName(member, members) {
+  const name = member.name || member.display_name || member.id;
+  if (!members.some(other => other.id !== member.id && other.name === name)) return name;
+  const full = member.display_name || name;
+  return members.some(other => other.id !== member.id && (other.display_name || other.name) === full)
+    ? `${full} · ${member.id}` : full;
+}
+
+function chatMemberAvatar(member) {
+  const path = avatarForSession(sessionById(member.id) || member);
+  const initial = () => {
+    const node = document.createElement("span");
+    node.className = "chat-member-initial";
+    node.setAttribute("aria-hidden", "true");
+    node.textContent = Array.from((member.name || member.display_name || member.id).trim())[0] || "?";
+    return node;
+  };
+  if (!member.fusion && (!path || path === CoolzhuBrandAvatars.fallback)) return initial();
+  const image = document.createElement("img");
+  image.alt = "";
+  image.addEventListener("error", () => image.replaceWith(initial()), { once: true });
+  image.src = member.fusion ? "./assets/icons-wuxia/branch.svg" : avatarUrl(path);
+  return image;
+}
+
+function focusAfterChatMemberPick() {
+  if (chatLayoutIsNarrow() && !chatToolWindowId && chatRightRailTab === "collaboration" && chatLayoutRailOpen("right")) {
+    toggleChatLayoutRail("right");
+  }
+  document.querySelector('[data-role="message-input"]')?.focus({ preventScroll: true });
+}
+
+function chooseChatMember(id) {
+  if (setAgentTargets([id])) focusAfterChatMemberPick();
+}
+
+function openChatMemberPicker() {
+  if (!activeChatRoomId || window.CoolzhuChatExperience?.changingEnvironment) return;
+  const scope = chatRecipientStorageKey();
+  const dialog = document.getElementById("chat-member-picker").content.firstElementChild.cloneNode(true);
+  const choices = dialog.querySelector(".chat-member-choices");
+  const status = dialog.querySelector('[role="status"]');
+  const confirm = dialog.querySelector('[value="confirm"]');
+  const selected = new Set(getSelectedAgentIds());
+  const members = chatMemberEntries();
+  // 对话框中的复选框只编辑待确认名单，取消或 Esc 不会改动实际收件人。
+  for (const member of members.filter(canSendToAgent)) {
+    const label = document.createElement("label");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.value = member.id;
+    box.checked = selected.has(member.id);
+    label.append(box, chatMemberAvatar(member), chatMemberName(member, members));
+    choices.append(label);
+  }
+  const draft = () => Array.from(choices.querySelectorAll("input:checked"), box => box.value);
+  const refresh = () => {
+    const count = draft().length;
+    confirm.disabled = !count;
+    status.textContent = !choices.childElementCount ? "暂无可发送的会话"
+      : count ? `已选 ${count} 个发送对象` : "请至少选择一个发送对象";
+  };
+  choices.addEventListener("change", refresh);
+  dialog.querySelector('[value="cancel"]').addEventListener("click", () => dialog.close());
+  confirm.addEventListener("click", () => {
+    if (scope !== chatRecipientStorageKey() || !setAgentTargets(draft())) {
+      status.textContent = "聊天室或会话已变化，请取消后重新选择。";
+      return;
+    }
+    dialog.close();
+    focusAfterChatMemberPick();
+  });
+  dialog.addEventListener("close", () => dialog.remove(), { once: true });
+  refresh();
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+// 老消息只有作者文本，不能用当前会话或前缀匹配来猜收件人。
+function chatMessageRecipient(members, sessionId, author) {
+  if (sessionId) return members.find(member => member.id === sessionId) || null;
+  const label = String(author || "").trim();
+  if (!label) return null;
+  const matches = members.filter(member => !member.fusion && (
+    label === member.display_name || label === member.name || label === member.id
+    || (label === "coolzhu-model" && member.display_name?.endsWith("(coolzhu-model)"))
+  ));
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function updateMessageRecipient(article, members, selected) {
+  const portrait = article.querySelector(".portrait");
+  if (!portrait) return;
+  let button = portrait.closest(".message-recipient");
+  const reply = article.dataset.messageRole === "assistant"
+    && article.classList.contains("bot") && !article.classList.contains("tool");
+  if (!reply) {
+    if (button) button.replaceWith(portrait);
+    return;
+  }
+  members ??= chatMemberEntries();
+  selected ??= new Set(getSelectedAgentIds());
+  const author = article.querySelector("strong")?.textContent || "";
+  const member = chatMessageRecipient(members, article.dataset.sessionId, author);
+  if (!button) {
+    button = document.createElement("button");
+    button.type = "button";
+    button.className = "message-recipient";
+    portrait.replaceWith(button);
+    button.append(portrait);
+    button.addEventListener("click", () => chooseChatMember(button.dataset.chatRecipient));
+  }
+  button.disabled = !canSendToAgent(member);
+  const label = member ? chatMemberName(member, members) : author;
+  button.title = button.disabled ? "无法确定可用会话，请在成员列表选择" : `发给 ${label}`;
+  button.setAttribute("aria-label", button.title);
+  button.setAttribute("aria-pressed", String(!button.disabled && selected.has(member?.id)));
+  if (member) {
+    button.dataset.chatRecipient = member.id;
+    const avatarPath = avatarForSession(sessionById(member.id) || member);
+    const url = member.fusion ? "./assets/icons-wuxia/branch.svg" : avatarUrl(avatarPath);
+    if (portrait.getAttribute("src") !== url) portrait.src = url;
+    article.classList.add("has-session-avatar");
+  } else {
+    delete button.dataset.chatRecipient;
+  }
+}
+
+function refreshMessageRecipients(members) {
+  const selected = new Set(getSelectedAgentIds());
+  chatMessageList()?.querySelectorAll('.message[data-message-role="assistant"]').forEach(article => {
+    updateMessageRecipient(article, members, selected);
+  });
+}
+
+function syncChatMemberSelection(selectedIds = getSelectedAgentIds()) {
+  const selected = new Set(selectedIds);
+  const members = chatMemberEntries();
+  const names = selectedIds.map(id => {
+    const member = members.find(item => item.id === id);
+    return member ? chatMemberName(member, members) : id;
+  });
+  const current = document.querySelector('[data-role="chat-recipient-current"]');
+  if (current) {
+    const warning = document.querySelector('[data-role="agent-target-warning"]')?.dataset.requiresConfirmation === "true";
+    const pending = activeChatAbortController || activeServerTurnId;
+    const label = `${pending ? "下一条" : ""}${names.length > 1 ? `群发 ${names.length} 人` : "发给"}`;
+    const summary = warning ? "请重新确认名单" : names.join("、") || "选择会话";
+    current.querySelector('[data-role="chat-recipient-label"]').textContent = label;
+    const recipients = current.querySelector('[data-role="chat-recipient-names"]');
+    recipients.textContent = !warning && names.length > 1 ? names[0] : summary;
+    recipients.title = summary;
+    current.classList.toggle("needs-confirmation", warning);
+    current.disabled = !activeChatRoomId;
+    current.title = current.disabled ? "请先新建或选择聊天室" : `${label} ${summary} · 点击选择发送对象`;
+    current.setAttribute("aria-label", current.title);
+    renderComposerDelivery();
+  }
+  document.querySelectorAll("[data-chat-recipient]").forEach(button => {
+    const checked = !button.disabled && selected.has(button.dataset.chatRecipient);
+    button.setAttribute("aria-pressed", String(checked));
+    const marker = button.querySelector(".chat-member-mark");
+    if (marker && !button.disabled) marker.textContent = checked ? "✓ 已选" : "";
+  });
+}
+
+function renderChatRoster() {
   const strip = document.querySelector('[data-role="chat-roster"]');
   if (!strip) {
     return;
   }
+  const members = chatMemberEntries();
+  const shortcuts = document.querySelector('[data-role="chat-member-shortcuts"]');
+  shortcuts?.replaceChildren();
+  const count = document.querySelector('[data-role="chat-members-count"]');
+  if (count) count.textContent = String(members.length);
   updateChatRightRailBadge("chat-right-roster-count", members.length);
   strip.replaceChildren();
+  refreshMessageRecipients(members);
   if (!members.length) {
     const empty = document.createElement("div");
     empty.className = "chat-roster-empty";
@@ -12458,9 +13365,9 @@ function renderChatRoster(members = []) {
     const copy = document.createElement("span");
     copy.className = "chat-roster-empty-copy";
     const title = document.createElement("strong");
-    title.textContent = "暂无可转交 Agent";
+    title.textContent = "暂无可发送的会话";
     const hint = document.createElement("small");
-    hint.textContent = "启动或连接 Agent 后可在此转交";
+    hint.textContent = "请先在模型设置中创建或启用会话。";
     copy.append(title, hint);
     empty.append(icon, copy);
     strip.append(empty);
@@ -12471,31 +13378,43 @@ function renderChatRoster(members = []) {
     const chip = document.createElement("button");
     chip.type = "button";
     chip.className = "chat-roster-chip chip-channel";
-    chip.dataset.sessionId = member.session_id;
-    chip.disabled = !member.available;
-    chip.title = `${member.display_name || member.name} / ${member.provider || "-"} / ${member.model || "-"}`;
-    const session = sessionById(member.session_id);
+    chip.dataset.sessionId = member.id;
+    chip.dataset.chatRecipient = member.id;
+    chip.disabled = !activeChatRoomId || !canSendToAgent(member);
+    const displayName = chatMemberName(member, members);
+    const detail = member.fusion ? "协作团队" : [member.provider, member.model].filter(Boolean).join(" · ");
+    const action = !activeChatRoomId ? "请先选择聊天室" : chip.disabled ? (member.enabled ? "暂不可选" : "未启用") : "选为发送对象";
+    chip.title = [displayName, detail, action].filter(Boolean).join(" · ");
+    chip.setAttribute("aria-label", `${displayName}，${action}`);
+    const session = sessionById(member.id) || member;
     const avatarPath = avatarForSession(session);
     if (avatarPath) {
       chip.style.setProperty("--channel-theme", avatarThemeForPath(avatarPath));
     }
-    const img = document.createElement("img");
-    img.src = avatarPath ? avatarUrl(avatarPath) : defaultIconUrlForSession(session || member);
-    img.alt = "";
-    chip.append(img);
+    chip.append(chatMemberAvatar(member));
     const label = document.createElement("span");
     label.className = "chat-roster-label";
     const name = document.createElement("b");
-    name.textContent = `${member.name}${member.available ? "" : " 离线"}`;
+    name.textContent = displayName;
     const model = document.createElement("small");
-    model.textContent = member.model || member.provider || "-";
+    model.textContent = detail || "会话";
     label.append(name, model);
-    chip.append(label);
-    chip.addEventListener("click", () => {
-      setSingleAgentTarget(member.session_id);
-    });
+    const marker = document.createElement("span");
+    marker.className = "chat-member-mark";
+    marker.setAttribute("aria-hidden", "true");
+    if (chip.disabled) marker.textContent = action;
+    chip.append(label, marker);
+    chip.addEventListener("click", () => chooseChatMember(member.id));
     strip.append(chip);
+    if (canSendToAgent(member) && shortcuts) {
+      const quick = chip.cloneNode(false);
+      quick.className = "chat-member-quick";
+      quick.append(chatMemberAvatar(member), name.cloneNode(true));
+      quick.addEventListener("click", () => chooseChatMember(member.id));
+      shortcuts.append(quick);
+    }
   });
+  syncChatMemberSelection();
   renderChatRightRailStatus();
 }
 
@@ -12567,16 +13486,33 @@ function toggleHandoffDrawer() {
   }
 }
 
+function handoffContext() {
+  const project = projectRequestScope();
+  const room = activeChatRoomId, session = activeSessionId, serial = chatRoomSwitchSerial;
+  const ids = Array.from(selectedMessageIds);
+  const current = () => room === activeChatRoomId && session === activeSessionId
+    && serial === chatRoomSwitchSerial && projectRequestScopeCurrent(project);
+  const sameSelection = () => ids.length === selectedMessageIds.size && ids.every(id => selectedMessageIds.has(id));
+  return { current, sameSelection };
+}
+
 async function manualHandoffSelectedMessages() {
   if (!activeChatRoomId || !activeSessionId) {
+    composerNotice("请先选择聊天室和会话，再转交任务。", true);
     return;
   }
-  if (!chatRoster.members?.length) {
+  const context = handoffContext();
+  if (chatRoster.room_id !== activeChatRoomId || !chatRoster.members?.length) {
     await refreshChatCollaboration(activeChatRoomId);
+  }
+  if (!context.current() || document.querySelector("dialog[open]")) return;
+  if (!context.sameSelection()) {
+    composerNotice("消息选择已变化，请重新确认要转交的内容。", true);
+    return;
   }
   const members = availableHandoffTargets();
   if (!members.length) {
-    addMessage({ author: "任务链", text: "没有可转交的目标 Agent", kind: "thought", icon: "error-log" });
+    composerNotice("没有可转交的目标 Agent，请在成员列表中检查会话状态。", true);
     return;
   }
   openManualHandoffModal(members);
@@ -12584,7 +13520,8 @@ async function manualHandoffSelectedMessages() {
 
 function availableHandoffTargets() {
   return (Array.isArray(chatRoster.members) ? chatRoster.members : [])
-    .filter((member) => member?.available && member.session_id);
+    .filter((member) => member?.available && member.session_id)
+    .filter(member => member.session_id !== activeSessionId);
 }
 
 function preferredHandoffTarget() {
@@ -12620,16 +13557,16 @@ function openManualHandoffModal(members) {
     const label = detail ? `${name} · ${detail}` : name;
     return `<option value="${escapeHtml(member.session_id)}">${escapeHtml(label)}</option>`;
   }).join("");
-  const modal = document.createElement("div");
-  modal.className = "task-chain-modal handoff-modal";
-  modal.innerHTML = `
-    <div class="task-chain-dialog handoff-dialog" role="dialog" aria-modal="true" aria-label="转交当前任务" aria-describedby="handoff-selected-count">
+  const template = document.createElement("template");
+  template.innerHTML = `
+    <dialog class="task-chain-modal handoff-modal" role="dialog" aria-modal="true" aria-label="转交当前任务" aria-describedby="handoff-selected-count">
+    <div class="task-chain-dialog handoff-dialog">
       <header>
         <div class="handoff-dialog-title">
           <img class="handoff-dialog-icon" src="./assets/icons-wuxia/send.svg" alt="" aria-hidden="true" />
           <div>
             <strong>转交任务</strong>
-            <span>选择协作 Agent 并说明接手意图</span>
+            <span>保留当前草稿和聊天发送对象</span>
           </div>
         </div>
         <button type="button" data-handoff-close aria-label="关闭转交表单" title="关闭转交表单"><img class="wuxia-icon-only" src="./assets/icons-wuxia/stop.svg" alt="" aria-hidden="true" /></button>
@@ -12641,20 +13578,32 @@ function openManualHandoffModal(members) {
         <label for="handoff-intent-input">任务意图
           <textarea id="handoff-intent-input" data-role="handoff-intent" rows="4" aria-label="任务意图">${escapeHtml(defaultIntent)}</textarea>
         </label>
-        <p class="handoff-selected-count" id="handoff-selected-count" data-role="handoff-selected-count">已选消息：${selectedCount} 条；${selectedCount ? "将附带选中消息" : "将附带最近一条助手消息"}。</p>
-        <p class="handoff-form-status" data-role="handoff-form-status" role="status" aria-live="polite"></p>
+        <p class="handoff-selected-count" id="handoff-selected-count" data-role="handoff-selected-count">已选消息：${selectedCount} 条 · ${selectedCount ? "转交时附带这些消息" : "转交时附带最近一条助手消息"}</p>
+        <p class="handoff-form-status" data-role="handoff-form-status" role="status" aria-live="polite" tabindex="-1"></p>
         <div class="handoff-form-actions">
           <button type="button" data-handoff-cancel>取消</button>
           <button type="submit" data-handoff-confirm><img src="./assets/icons-wuxia/send.svg" alt="" aria-hidden="true" />确认转交</button>
         </div>
       </form>
     </div>
+    </dialog>
   `;
+  const modal = template.content.firstElementChild;
+  modal.handoffContext = handoffContext();
   const targetSelect = modal.querySelector('[data-role="handoff-target"]');
   if (targetSelect) {
     targetSelect.value = String(defaultTarget?.session_id || available[0].session_id);
   }
-  const close = () => closeTaskChainModal(modal);
+  modal.addEventListener("input", () => {
+    if (!modal.handoffPending) modal.querySelector('[data-role="handoff-form-status"]').textContent = "";
+  });
+  const close = () => {
+    if (!modal.handoffPending) closeTaskChainModal(modal);
+  };
+  modal.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    close();
+  });
   modal.addEventListener("click", (event) => {
     const element = event.target instanceof Element ? event.target : null;
     if (event.target === modal || element?.closest("[data-handoff-close], [data-handoff-cancel]")) {
@@ -12666,11 +13615,14 @@ function openManualHandoffModal(members) {
     void submitManualHandoffFromModal(modal, available);
   });
   document.body.append(modal);
+  modal.showModal();
   window.requestAnimationFrame(() => targetSelect?.focus({ preventScroll: true }));
   return modal;
 }
 
 async function submitManualHandoffFromModal(modal, members) {
+  if (!modal?.isConnected || modal.handoffPending) return;
+  const context = modal.handoffContext;
   const targetSelect = modal?.querySelector('[data-role="handoff-target"]');
   const intentInput = modal?.querySelector('[data-role="handoff-intent"]');
   const status = modal?.querySelector('[data-role="handoff-form-status"]');
@@ -12678,8 +13630,13 @@ async function submitManualHandoffFromModal(modal, members) {
   const target = (Array.isArray(members) ? members : [])
     .find((member) => String(member.session_id) === String(targetSelect?.value || ""));
   const intent = intentInput?.value.trim() || "";
-  if (!target) {
-    if (status) status.textContent = "请选择可用的目标 Agent。";
+  if (!context.current() || !context.sameSelection()) {
+    status.textContent = "会话或已选消息有变化。请关闭后重新选择，没有执行转交。";
+    return;
+  }
+  if (!target || chatRoster.room_id !== activeChatRoomId
+      || !availableHandoffTargets().some(member => member.session_id === target.session_id)) {
+    if (status) status.textContent = "该目标已不可用，请重新选择接手会话。";
     targetSelect?.focus({ preventScroll: true });
     return;
   }
@@ -12697,6 +13654,11 @@ async function submitManualHandoffFromModal(modal, members) {
     attach_message_ids: Array.from(selectedMessageIds),
   };
   const button = actionButtons.get("chat-handoff-manual");
+  modal.handoffPending = true;
+  const controls = modal.querySelectorAll("select, textarea, [data-handoff-cancel], [data-handoff-close]");
+  controls.forEach(control => { control.disabled = true; });
+  status.textContent = "正在转交…";
+  status.focus({preventScroll:true});
   setBusy(button, true, "转交中");
   setBusy(confirmButton, true, "转交中");
   try {
@@ -12705,29 +13667,36 @@ async function submitManualHandoffFromModal(modal, members) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    if (response.inbound_message) {
-      upsertMessage(response.inbound_message);
-    } else if (response.handoff?.rejected_reason) {
-      addMessage({
-        author: "任务链",
-        text: `转交被拦截：${response.handoff.rejected_reason}`,
-        kind: "thought",
-        icon: "error-log",
-      });
+    if (!context.current() || !modal.isConnected) return;
+    if (response.handoff?.rejected_reason) {
+      status.textContent = `转交被拦截：${response.handoff.rejected_reason}`;
+      return;
     }
+    if (response.handoff?.status !== "delivered" || !response.inbound_message) {
+      status.textContent = "未收到送达回执，请先核对任务链记录。";
+      return;
+    }
+    if (response.inbound_message) upsertMessage(response.inbound_message);
     handoffDrawerOpen = true;
     setChatRightRailTab("tasks");
-    selectedMessageIds.clear();
-    document.querySelectorAll(".message.is-selected").forEach((node) => node.classList.remove("is-selected"));
-    updateReferenceSelection();
-    await refreshChatCollaboration(activeChatRoomId);
+    if (context.sameSelection()) {
+      selectedMessageIds.clear();
+      updateReferenceSelection();
+    }
+    closeTaskChainModal(modal);
+    if (selectedCount) document.querySelector('[data-role="message-input"]')?.focus({ preventScroll: true });
+    composerNotice(`已转交给 ${target.display_name || target.name || target.session_id}`);
   } catch (error) {
-    addMessage({ author: "任务链", text: `转交失败：${error.message}`, kind: "thought", icon: "error-log" });
+    if (context.current() && modal.isConnected) status.textContent = `转交失败：${error.message}`;
+    return;
   } finally {
+    modal.handoffPending = false;
+    controls.forEach(control => { control.disabled = false; });
     setBusy(button, false);
     setBusy(confirmButton, false);
-    closeTaskChainModal(modal);
+    if (modal.isConnected && context.current()) targetSelect?.focus({preventScroll:true});
   }
+  await refreshChatCollaboration(activeChatRoomId);
 }
 
 function agentLabel(agentId) {
@@ -12774,12 +13743,15 @@ function updateLoadOlderButton() {
 }
 
 function onComposerFilesSelected(event) {
+  const draft = filePickerDraft || activeComposerDraft;
+  filePickerDraft = null;
   const files = Array.from(event.target.files || []);
-  files.forEach((file) => {
-    pendingFileAttachments.push(attachmentFromFile(file, "local-file"));
-  });
   event.target.value = "";
-  renderComposerAttachments();
+  if (!draft || composerDrafts.get(draft.key) !== draft) return;
+  files.forEach(file => draft.attachments.push(attachmentFromFile(file, "local-file")));
+  draft.missing = Math.max(0, draft.missing - files.length);
+  rememberAttachmentCount(draft);
+  if (draft === activeComposerDraft) renderComposerAttachments();
 }
 
 function onComposerPaste(event) {
@@ -12792,9 +13764,11 @@ function onComposerPaste(event) {
     return;
   }
   event.preventDefault();
+  if (!activeComposerDraft) return;
   images.forEach((file, index) => {
     pendingFileAttachments.push(attachmentFromFile(file, "pasted-image", pastedImageName(file, index)));
   });
+  activeComposerDraft.missing = Math.max(0, activeComposerDraft.missing - images.length);
   renderComposerAttachments();
 }
 
@@ -12827,6 +13801,11 @@ function pastedImageName(file, index) {
 }
 
 function onComposerAttachmentClick(event) {
+  if (event.target.closest("[data-dismiss-missing]") && activeComposerDraft) {
+    activeComposerDraft.missing = 0;
+    renderComposerAttachments();
+    return;
+  }
   const removeButton = event.target.closest("[data-remove-attachment]");
   if (!removeButton) {
     return;
@@ -12849,6 +13828,19 @@ function renderComposerAttachments() {
     return;
   }
   host.replaceChildren();
+  if (!activeComposerDraft?.missing) clearComposerNotice("missing");
+  if (activeComposerDraft) rememberAttachmentCount(activeComposerDraft);
+  if (activeComposerDraft?.missing) {
+    const notice = document.createElement("span");
+    notice.className = "composer-missing-files";
+    notice.textContent = `${activeComposerDraft.missing} 个附件需重新选择`;
+    const dismiss = document.createElement("button");
+    dismiss.type = "button";
+    dismiss.dataset.dismissMissing = "true";
+    dismiss.textContent = "放弃这些附件";
+    notice.append(dismiss);
+    host.append(notice);
+  }
   pendingFileAttachments.forEach((attachment) => {
     const chip = document.createElement("span");
     chip.className = "composer-attachment-chip";
@@ -12876,66 +13868,107 @@ function renderComposerAttachments() {
     chip.append(icon, name, meta, remove);
     host.append(chip);
   });
-  host.hidden = pendingFileAttachments.length === 0;
+  host.hidden = !host.childElementCount;
+  renderComposerDelivery();
 }
 
-function clearComposerAttachments() {
-  pendingFileAttachments.forEach((attachment) => {
-    if (attachment.local_object_url) {
-      URL.revokeObjectURL(attachment.url);
-    }
-  });
-  pendingFileAttachments.length = 0;
-  renderComposerAttachments();
+function renderComposerDelivery() {
+  const node = document.querySelector('[data-role="composer-delivery"]');
+  if (!node) return;
+  const count = pendingFileAttachments.length;
+  const room = chatRoomRegistry.rooms.find(item => item.id === activeChatRoomId);
+  const recipients = document.querySelector('[data-role="chat-recipient-names"]');
+  const names = recipients?.title || recipients?.textContent || "请选择发送对象";
+  const pending = pendingComposerSubmission;
+  const outgoing = pending?.draft === activeComposerDraft
+    ? pending.attachments.filter(item => pendingFileAttachments.includes(item)).length : 0;
+  const destination = outgoing
+    ? `正在发给 ${pending.targetLabel} · ${outgoing} 个附件`
+      + (count > outgoing ? ` ｜ 下一条发给 ${names} · ${count - outgoing} 个附件` : "")
+    : `${names} · ${count} 个附件`;
+  node.hidden = !count;
+  node.textContent = count ? `${room?.name || activeChatRoomId || "未选择聊天室"} · ${destination}` : "";
+  node.title = node.textContent;
+}
+
+function rememberAttachmentCount(draft) {
+  // 刷新页面后只能提示重新选择，不持久化文件内容、文件名或对象 URL。
+  try {
+    const key = `${draft.key}.attachment-count`;
+    const count = draft.attachments.length + draft.missing;
+    if (count) sessionStorage.setItem(key, String(count));
+    else sessionStorage.removeItem(key);
+  } catch { /* 禁用存储时仍支持页面内切换 */ }
+}
+
+function releaseAttachments(draft, sent) {
+  const ids = new Set(sent.map(item => item.id));
+  for (let i = draft.attachments.length - 1; i >= 0; i--) {
+    const item = draft.attachments[i];
+    if (!ids.has(item.id)) continue;
+    if (item.local_object_url) URL.revokeObjectURL(item.url);
+    draft.attachments.splice(i, 1);
+  }
+  rememberAttachmentCount(draft);
 }
 
 function onComposerReferenceClick(event) {
-  const clear = event.target.closest("[data-reference-clear]");
-  if (!clear) {
+  const button = event.target.closest("button");
+  if (!button || !selectedMessageIds.size) return;
+  if (button.hasAttribute("data-reference-handoff")) {
+    void manualHandoffSelectedMessages();
     return;
   }
-  selectedMessageIds.clear();
-  document.querySelectorAll(".message.is-selected").forEach((node) => node.classList.remove("is-selected"));
-  updateReferenceSelection();
+  if (button.hasAttribute("data-reference-clear")) {
+    selectedMessageIds.clear();
+    updateReferenceSelection();
+  } else if (!button.hasAttribute("data-reference-reply")) {
+    return;
+  }
+  // 引用与发送分开。保留草稿、附件、插入点和当前收件人。
+  document.querySelector('[data-role="message-input"]')?.focus({ preventScroll: true });
 }
 
 function updateReferenceSelection() {
   setText("chat.selected", `${selectedMessageIds.size} 条已选历史`);
+  for (const article of document.querySelectorAll('.message.is-selected, .message:has([data-message-select][aria-pressed="true"])')) {
+    const selected = selectedMessageIds.has(article.dataset.messageId);
+    article.classList.toggle("is-selected", selected);
+    article.querySelector("[data-message-select]")?.setAttribute("aria-pressed", String(selected));
+  }
   renderComposerReferences();
 }
 
 function renderComposerReferences() {
   const host = document.querySelector('[data-role="composer-references"]');
-  if (!host) {
+  if (!host) return;
+  const count = selectedMessageIds.size;
+  host.hidden = !count;
+  if (!count) {
+    host.replaceChildren();
     return;
   }
-  host.innerHTML = "";
-  if (selectedMessageIds.size === 0) {
-    host.hidden = true;
-    return;
+  // 只更新文案，后台同步记录或加载上一页时保留按钮焦点。
+  if (!host.childElementCount) {
+    host.innerHTML = `
+      <span class="composer-reference-count" role="status"></span>
+      <span class="composer-reference-preview"></span>
+      <button type="button" data-reference-reply title="在输入框中回复，下一条消息将引用所选内容">引用回复</button>
+      <button type="button" data-reference-handoff aria-haspopup="dialog" title="选择接手任务的会话，确认后才会转交">转交</button>
+      <button type="button" data-reference-clear title="取消选择，保留草稿和附件">取消选择</button>`;
   }
-  const chip = document.createElement("span");
-  chip.className = "composer-reference-chip";
-  const selected = Array.from(selectedMessageIds)
-    .slice(0, 3)
-    .map((id) => {
-      const node = document.querySelector(`.message[data-message-id="${CSS.escape(id)}"]`);
-      const author = node?.querySelector("strong")?.textContent?.trim() || id;
-      const text = node?.querySelector('[data-role="message-content"]')?.textContent?.trim() || "";
-      return `${author}: ${text.slice(0, 48)}${text.length > 48 ? "..." : ""}`;
-    });
-  chip.textContent = `引用 ${selectedMessageIds.size} 条历史 ${selected.join(" | ")}`;
-  const clear = document.createElement("button");
-  clear.type = "button";
-  clear.className = "composer-reference-clear";
-  clear.dataset.referenceClear = "1";
-  setWuxiaIconOnly(clear, "stop", "清除引用");
-  host.append(chip, clear);
-  host.hidden = false;
-}
-
-function composerAttachmentsForPayload() {
-  return pendingFileAttachments.map(composerAttachmentForPayload);
+  const preview = Array.from(selectedMessageIds).slice(0, 3).map(id => {
+    const node = document.querySelector(`.message[data-message-id="${CSS.escape(id)}"]`);
+    const author = node?.querySelector("strong")?.textContent?.trim() || "消息";
+    const text = node?.querySelector('[data-role="message-content"]')?.textContent?.trim() || "附件";
+    return `${author}　${text.slice(0, 64)}${text.length > 64 ? "…" : ""}`;
+  });
+  const summary = host.querySelector(".composer-reference-count");
+  const details = host.querySelector(".composer-reference-preview");
+  const label = `已选 ${count} 条`;
+  if (summary.textContent !== label) summary.textContent = label;
+  details.textContent = preview.join("　·　");
+  details.title = summary.title = preview.join("\n") + (count > 3 ? `\n另有 ${count - 3} 条` : "");
 }
 
 function composerAttachmentForPayload(attachment) {
@@ -12943,13 +13976,15 @@ function composerAttachmentForPayload(attachment) {
   return { ...payload };
 }
 
-async function uploadComposerAttachments() {
+async function uploadComposerAttachments(submission, signal) {
   const uploaded = [];
-  for (const attachment of pendingFileAttachments) {
-    if (!attachment.file || !attachment.local_object_url) {
+  for (const attachment of submission.attachments) {
+    assertComposerSubmissionCurrent(submission, signal);
+    if (!attachment.local_object_url) {
       uploaded.push(composerAttachmentForPayload(attachment));
       continue;
     }
+    if (!attachment.file) throw new Error(`请重新选择「${attachment.name}」`);
     const formData = new FormData();
     formData.append("file", attachment.file, attachment.name);
     formData.append("name", attachment.name);
@@ -12957,14 +13992,15 @@ async function uploadComposerAttachments() {
     if (attachment.mime_type) {
       formData.append("mime_type", attachment.mime_type);
     }
-    if (activeChatRoomId) {
-      formData.append("room_id", activeChatRoomId);
-    }
+    formData.append("room_id", submission.roomId);
     formData.append("source", attachment.source || "local-file");
-    const result = await requestJson("/api/attachments/upload", {
-      method: "POST",
-      body: formData,
-    });
+    let result;
+    try {
+      result = await requestJson("/api/attachments/upload", { method: "POST", body: formData, signal });
+    } catch (error) {
+      if (signal.aborted) throw new DOMException("附件上传已停止", "AbortError");
+      throw new Error(`「${attachment.name}」上传失败。${error.message} 如文件已移动，请重新选择。`);
+    }
     if (!result.attachment?.url) {
       throw new Error("附件上传返回异常");
     }
@@ -12980,44 +14016,129 @@ function composerDraftKey(roomId = activeChatRoomId) {
 function composerDraftWorkspaceKey(workspace) {
   const raw = String(workspace || "default").trim() || "default";
   try {
-    return encodeURIComponent(raw).slice(0, 180) || "default";
+    return encodeURIComponent(raw) || "default";
   } catch {
     return "default";
   }
 }
 
-function saveComposerDraft() {
-  const input = document.querySelector('[data-role="message-input"]');
-  if (!input) {
-    return;
-  }
+function persistComposerText(draft) {
   try {
-    const key = composerDraftKey();
-    if (input.value.trim()) {
-      localStorage.setItem(key, input.value);
-    } else {
-      localStorage.removeItem(key);
-    }
+    if (draft.text) localStorage.setItem(draft.key, draft.text);
+    else localStorage.removeItem(draft.key);
   } catch (error) {
     console.warn("草稿保存失败:", error);
   }
 }
 
+function resizeComposerInput(input) {
+  input.style.height = "auto";
+  input.style.height = `${input.scrollHeight + 2}px`;
+}
+
+function saveComposerDraft() {
+  const input = document.querySelector('[data-role="message-input"]');
+  const draft = activeComposerDraft;
+  if (!input || !draft) return;
+  if (draft.text !== input.value) {
+    draft.text = input.value;
+    draft.version++;
+    persistComposerText(draft);
+  }
+  resizeComposerInput(input);
+}
+
+function syncComposerRoomControls() {
+  const ready = Boolean(activeChatRoomId && activeComposerDraft?.roomId === activeChatRoomId);
+  const blocked = !ready || Boolean(window.CoolzhuChatExperience?.changingEnvironment);
+  const hint = "请先新建或选择聊天室";
+  const send = actionButtons.get("send-message");
+  if (send) send.disabled = blocked || send.getAttribute("aria-busy") === "true";
+  const attach = actionButtons.get("composer-attach");
+  if (attach) {
+    attach.disabled = blocked;
+    attach.title = ready ? "选择附件" : hint;
+  }
+  const dictate = actionButtons.get("stt-dictate");
+  if (dictate && !isDictating && !dictationTarget && !sttSessionId) {
+    dictate.disabled = blocked || Boolean(dictate.dataset.unavailable);
+    dictate.title = !ready ? hint : dictate.dataset.unavailable || "开始听写，识别后插入光标处";
+  }
+  const overview = document.querySelector('[data-role="overview-agent-trigger"]');
+  if (overview) overview.disabled = blocked;
+  const more = document.querySelector('[data-role="chat-members-more"]');
+  if (more) more.disabled = blocked;
+}
+
+function parkComposerDraft() {
+  const input = document.querySelector('[data-role="message-input"]');
+  if (input) input.readOnly = true;
+  if (input && activeComposerDraft) {
+    saveComposerDraft();
+    activeComposerDraft.cursor = input.selectionEnd;
+    input.value = "";
+    resizeComposerInput(input);
+  }
+  activeComposerDraft = null;
+  pendingFileAttachments = [];
+  syncComposerRoomControls();
+  composerComposing = false;
+  selectedMessageIds.clear();
+  updateReferenceSelection();
+  closeSlashPopover();
+  composerNotice("");
+  restoreChatView();
+  renderComposerAttachments();
+}
+
+function readComposerDraft(roomId) {
+  const key = composerDraftKey(roomId);
+  const cached = composerDrafts.get(key);
+  if (cached) return cached;
+  let text = "", missing = 0;
+  try { text = localStorage.getItem(key) || ""; } catch { /* 页面内草稿仍可用 */ }
+  try { missing = Number(sessionStorage.getItem(`${key}.attachment-count`)) || 0; } catch {}
+  return { key, roomId, text, cursor: text.length, attachments: [], missing, version: 0 };
+}
+
 function restoreComposerDraft(roomId = activeChatRoomId) {
   const input = document.querySelector('[data-role="message-input"]');
-  if (!input) {
+  if (!input || roomId !== activeChatRoomId) return;
+  if (!roomId) {
+    if (activeComposerDraft) parkComposerDraft();
+    input.readOnly = true;
+    input.placeholder = "请先选择聊天室";
+    syncComposerRoomControls();
     return;
   }
-  try {
-    input.value = localStorage.getItem(composerDraftKey(roomId)) || "";
-  } catch (error) {
-    console.warn("草稿恢复失败:", error);
-  }
+  const key = composerDraftKey(roomId);
+  if (activeComposerDraft?.key === key) return;
+  if (activeComposerDraft) parkComposerDraft();
+  const draft = readComposerDraft(roomId);
+  composerDrafts.set(key, draft);
+  activeComposerDraft = draft;
+  pendingFileAttachments = draft.attachments;
+  input.readOnly = false;
+  input.placeholder = "输入消息，/ 查看命令";
+  input.value = draft.text;
+  input.setSelectionRange(draft.cursor, draft.cursor);
+  resizeComposerInput(input);
+  syncComposerRoomControls();
+  renderComposerAttachments();
 }
 
 function clearComposerDraft(roomId = activeChatRoomId) {
+  const key = composerDraftKey(roomId);
+  const draft = composerDrafts.get(key);
+  if (draft) {
+    if (draft === activeComposerDraft) parkComposerDraft();
+    draft.missing = 0;
+    releaseAttachments(draft, draft.attachments);
+    composerDrafts.delete(key);
+  }
   try {
-    localStorage.removeItem(composerDraftKey(roomId));
+    localStorage.removeItem(key);
+    sessionStorage.removeItem(`${key}.attachment-count`);
   } catch (error) {
     console.warn("草稿清理失败:", error);
   }
@@ -13045,7 +14166,22 @@ function formatFileSize(size) {
   return `${(size / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function resetRoomSearch() {
+  chatRoomSearchQuery = "";
+  const input = document.querySelector('[data-role="chat-room-search"]');
+  if (input) input.value = "";
+}
+
+async function enterChatRoom(action) {
+  const experience = window.CoolzhuChatExperience;
+  if (await experience.changeEnvironment(action)) {
+    experience.closePopup();
+    document.querySelector('[data-role="message-input"]')?.focus({preventScroll:true});
+  }
+}
+
 async function createChatRoom() {
+  const scope = projectRequestScope();
   const button = actionButtons.get("chat-room-new");
   setBusy(button, true, "新建中");
   try {
@@ -13054,10 +14190,15 @@ async function createChatRoom() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name: "" }),
     });
-    setActiveChatRoom(result.room.id);
-    await loadChatRooms();
+    if (!projectRequestScopeCurrent(scope) || !result?.room?.id) return false;
+    chatRoomSwitchSerial++;
+    resetRoomSearch();
+    chatRoomRegistry.rooms = [...chatRoomRegistry.rooms.filter(item => item.id !== result.room.id), result.room];
+    await showActiveChatRoom(result.room, "聊天室已新建");
+    return projectRequestScopeCurrent(scope) && activeChatRoomId === result.room.id;
   } catch (error) {
-    addMessage({ author: "聊天室", text: `新建聊天室失败：${error.message}`, kind: "thought", icon: "error-log" });
+    if (projectRequestScopeCurrent(scope)) window.CoolzhuChatExperience.report(`新建聊天室失败：${error.message}`);
+    return false;
   } finally {
     setBusy(button, false);
   }
@@ -13069,80 +14210,185 @@ function selectedChatRoom() {
     ?? null;
 }
 
-async function renameSelectedChatRoom() {
-  const room = selectedChatRoom();
-  if (!room) {
-    return;
-  }
-  const nextName = window.prompt("请输入新的聊天室名称", room.name);
-  if (nextName === null) {
-    return;
-  }
-  const name = nextName.trim();
-  if (!name || name === room.name) {
-    return;
-  }
+function initChatRoomManager() {
+  const dialog = document.querySelector('[data-role="chat-room-manager"]');
+  const list = document.querySelector('[data-role="chat-room-list"]');
+  if (!list || !dialog) return;
+  const input = dialog.querySelector('input[name="name"]');
+  const status = dialog.querySelector('[role="alert"]');
+  const cancel = dialog.querySelector('[data-role="room-manager-cancel"]');
+  const rename = actionButtons.get("chat-room-rename");
+  const remove = actionButtons.get("chat-room-delete");
+  let target = null;
+  let busy = false;
+  const report = message => {
+    status.textContent = message;
+    status.hidden = !message;
+  };
+  const updateControls = (validate = false) => {
+    const name = input.value.trim();
+    const tooLong = Array.from(name).length > 32;
+    if (validate) report(tooLong ? "名称不能超过 32 个字。" : "");
+    rename.disabled = busy || !name || tooLong || name === target?.name;
+    cancel.disabled = remove.disabled = input.disabled = busy;
+  };
+  list.addEventListener("click", event => {
+    const button = event.target.closest("[data-manage-room]");
+    if (!button || busy || dialog.open || window.CoolzhuChatExperience.changingEnvironment) return;
+    const room = chatRoomRegistry.rooms.find(item => item.id === button.dataset.manageRoom);
+    if (!room) return;
+    target = { id:room.id, name:room.name, scope:projectRequestScope() };
+    dialog.querySelector("h2").textContent = `管理「${room.name}」`;
+    dialog.querySelector("#room-manager-hint").textContent = room.id === activeChatRoomId
+      ? "当前正在使用这个聊天室。" : "管理其他聊天室时，当前聊天和草稿会保留。";
+    input.value = room.name;
+    report("");
+    updateControls();
+    dialog.showModal();
+    input.select();
+  });
+  const run = async deleting => {
+    if (busy || !target || !dialog.open || (!deleting && rename.disabled)) return;
+    const {id, name, scope} = target;
+    const active = id === activeChatRoomId;
+    const value = input.value.trim();
+    busy = true;
+    report("");
+    updateControls();
+    let done = false;
+    try {
+      await window.CoolzhuChatExperience.changeEnvironment(async () => {
+        if (!projectRequestScopeCurrent(scope) || !chatRoomRegistry.rooms.some(room => room.id === id && room.name === name)) {
+          report("聊天室已变化，请关闭后重新选择。");
+          return;
+        }
+        done = deleting ? await deleteSelectedChatRoom(id, report) : await renameSelectedChatRoom(id, value);
+      });
+    } catch (error) {
+      report(error.message);
+    } finally {
+      busy = false;
+      updateControls();
+    }
+    if (done) {
+      dialog.close();
+      if (deleting && active) {
+        window.CoolzhuChatExperience.closePopup();
+        const focus = activeChatRoomId ? '[data-role="message-input"]' : '[data-start="room"] .chat-start-actions button';
+        document.querySelector(focus)?.focus({preventScroll:true});
+      }
+    } else if (dialog.open) {
+      (deleting ? cancel : input).focus();
+    }
+  };
+  input.addEventListener("input", () => updateControls(true));
+  cancel.addEventListener("click", () => dialog.close());
+  dialog.addEventListener("cancel", event => { if (busy) event.preventDefault(); });
+  dialog.addEventListener("close", () => {
+    const origin = [...list.querySelectorAll("[data-manage-room]")].find(item => item.dataset.manageRoom === target?.id);
+    target = null;
+    if (list.closest(".environment-popover")) (origin || document.querySelector('[data-role="chat-room-search"]'))?.focus();
+  });
+  dialog.querySelector("form").addEventListener("submit", event => {
+    event.preventDefault();
+    void run(false);
+  });
+  remove.addEventListener("click", () => void run(true));
+}
+
+async function renameSelectedChatRoom(id, name) {
+  const room = chatRoomRegistry.rooms.find(item => item.id === id);
+  if (!room || !name || name === room.name || Array.from(name).length > 32) return false;
+  const scope = projectRequestScope();
   const button = actionButtons.get("chat-room-rename");
   setBusy(button, true, "重命名中");
   try {
-    const result = await requestJson(`/api/chat/rooms/${encodeURIComponent(room.id)}`, {
+    const result = await requestJson(`/api/chat/rooms/${encodeURIComponent(id)}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name }),
     });
-    setActiveChatRoom(result.room.id);
-    chatRoomRegistry.rooms = chatRoomRegistry.rooms.map((item) => (
-      item.id === result.room.id ? { ...item, ...result.room } : item
-    ));
-    chatRoomRegistry.active_room_id = activeChatRoomId;
+    if (!projectRequestScopeCurrent(scope) || result?.room?.id !== id) throw new Error("未能核对聊天室，请重新打开列表。");
+    chatRoomSwitchSerial++;
+    chatRoomRegistry.rooms = chatRoomRegistry.rooms.map(item => item.id === id ? { ...item, ...result.room } : item);
+    if (chatRoomSearchQuery && !result.room.name.toLocaleLowerCase().includes(chatRoomSearchQuery)
+        && !id.toLocaleLowerCase().includes(chatRoomSearchQuery)) resetRoomSearch();
     renderChatRoomList(chatRoomRegistry.rooms, activeChatRoomId);
-    updateChatRoomTrigger(result.room.name);
-    setText("chat.current", result.room.name);
-  } catch (error) {
-    addMessage({ author: "聊天室", text: `重命名聊天室失败：${error.message}`, kind: "thought", icon: "error-log" });
+    renderTaskScheduleRoomOptions();
+    if (id === activeChatRoomId) {
+      updateChatRoomTrigger(result.room.name);
+      setText("chat.current", result.room.name);
+      renderComposerDelivery();
+    }
+    return true;
   } finally {
     setBusy(button, false);
   }
 }
 
-async function deleteSelectedChatRoom() {
-  const room = selectedChatRoom();
+function reviewedRoomDetails(impact, roomId) {
+  const counts = ["affected_messages", "affected_todos", "affected_beads", "affected_attachments"];
+  if (impact?.room_id !== roomId || !impact.room_name || !impact.clear_revision
+      || counts.some(key => !Number.isSafeInteger(impact[key]) || impact[key] < 0)) {
+    throw new Error("无法核对完整删除范围，请刷新后重试。");
+  }
+  return [
+    `${impact.affected_messages} 条消息 · ${impact.affected_todos} 项本聊待办`,
+    `${impact.affected_beads} 条衍生记忆`,
+    `最多清理 ${impact.affected_attachments} 个不再被引用的附件`,
+  ];
+}
+
+async function deleteSelectedChatRoom(roomId = activeChatRoomId, report = message => window.CoolzhuChatExperience.report(message)) {
+  const room = chatRoomRegistry.rooms.find(item => item.id === roomId);
   if (!room) {
     return;
   }
   const button = actionButtons.get("chat-room-delete");
+  const scope = projectRequestScope();
+  const origin = activeChatRoomId;
+  const draft = activeComposerDraft;
+  if ((room.id === origin && draft?.roomId !== room.id) || activeChatAbortController) return;
+  const current = () => projectRequestScopeCurrent(scope) && activeChatRoomId === origin && draft === activeComposerDraft;
   setBusy(button, true, "检查中");
   try {
     const impact = await requestJson(`/api/chat/rooms/${encodeURIComponent(room.id)}/impact`);
-    const affectedAttachments = impact.affected_attachments ?? 0;
-    const ok = window.confirm(
-      `确认删除聊天室「${impact.room_name}」？\n\n将删除 ${impact.affected_messages} 条消息、${impact.affected_beads} 条衍生记忆，并清理 ${affectedAttachments} 个无引用附件。`
+    if (!current()) return;
+    const details = reviewedRoomDetails(impact, room.id);
+    if (impact.room_name !== room.name) throw new Error("聊天室名称已变化，请刷新后重新核对。");
+    const target = readComposerDraft(room.id);
+    const {version, text} = target;
+    const files = target.attachments.length + target.missing;
+    if (text || files) details.push(`本机未发送的内容也将丢失 · ${text ? "有文字草稿" : "无文字草稿"} · ${files} 个待发附件`);
+    const ok = await confirmConsoleAction(
+      `删除整个聊天室「${impact.room_name}」？`,
+      "将删除聊天室及下列内容，删除后无法恢复。只想隐藏旧消息时，请取消并选择「清屏」。",
+      details, "永久删除聊天室", { destructive: true },
     );
-    if (!ok) {
-      return;
+    if (!ok || !current()) return;
+    const latest = readComposerDraft(room.id);
+    if (activeChatAbortController || version !== latest.version || latest.text !== text || files !== latest.attachments.length + latest.missing) {
+      throw new Error("当前草稿或运行状态已变化，请重新核对。");
     }
     setBusy(button, true, "删除中");
-    const result = await requestJson(`/api/chat/rooms/${encodeURIComponent(room.id)}`, { method: "DELETE" });
-    chatRoomRegistry = result.rooms ?? { rooms: [], active_room_id: null, max_rooms: 8 };
-    setActiveChatRoom(chatRoomRegistry.active_room_id ?? chatRoomRegistry.rooms[0]?.id ?? null);
-    clearStaleApprovalForActiveScope();
-    renderChatRoomList(chatRoomRegistry.rooms, activeChatRoomId);
-    const active = selectedChatRoom();
-    if (active) {
-      updateChatRoomTrigger(active.name);
-      await loadChatRoomMessages(active.id);
-      restoreComposerDraft(active.id);
-    } else {
-      updateChatRoomTrigger("暂无聊天室");
-      clearChatMessagesUi("暂无聊天室");
+    const result = await requestJson(`/api/chat/rooms/${encodeURIComponent(room.id)}?revision=${encodeURIComponent(impact.clear_revision)}`, { method: "DELETE" });
+    if (!current()) return;
+    if (!Array.isArray(result?.rooms?.rooms) || result.rooms.rooms.some(item => item.id === room.id)) {
+      throw new Error("未能核对删除结果，请刷新聊天室列表。");
     }
-    await refreshPendingApprovals();
-    // 删除完成后回到聊天界面，让用户立即看到回落后的激活房间。
-    window.CoolzhuChatExperience?.closePopup?.();
+    chatRoomSwitchSerial++;
+    clearComposerDraft(room.id);
+    chatRoomRegistry = result.rooms;
+    if (room.id !== origin && chatRoomRegistry.rooms.some(item => item.id === origin)) {
+      renderChatRoomList(chatRoomRegistry.rooms, origin);
+      renderTaskScheduleRoomOptions();
+      return true;
+    }
+    const active = chatRoomRegistry.rooms.find(item => item.id === chatRoomRegistry.active_room_id) ?? chatRoomRegistry.rooms[0];
+    await showActiveChatRoom(active, `已删除「${room.name}」`);
+    return true;
   } catch (error) {
-    addMessage({ author: "聊天室", text: `删除聊天室失败：${error.message}`, kind: "thought", icon: "error-log" });
-    // 失败只写聊天消息时弹窗会挡住提示；用 alert 保证用户看到原因。
-    window.alert(`删除聊天室失败：${error.message}`);
+    if (projectRequestScopeCurrent(scope)) report(`删除聊天室失败：${error.message}`);
   } finally {
     setBusy(button, false);
   }
@@ -13252,7 +14498,6 @@ const PROVIDER_DISPLAY_LABELS = Object.freeze({
   bytedance: "火山方舟",
   baidu: "百度千帆",
   deepseek: "DeepSeek",
-  devin: "Devin（配置预览）",
   custom: "自定义 / OpenAI-compatible",
 });
 
@@ -13265,8 +14510,6 @@ function canonicalProviderId(provider) {
   const compact = raw.toLowerCase().replace(/[\s_.()\-]/g, "");
   const compactMap = {
     deepseek: "deepseek",
-    devin: "devin",
-    devinacp: "devin",
     zhipuai: "zhipuai",
     zhipu: "zhipuai",
     zai: "zhipuai",
@@ -13420,7 +14663,6 @@ function renderProviderOptions(preferredProvider) {
       }
     });
   }
-  if (!providers.includes("devin")) providers.push("devin");
   if (!providers.length || !providers.includes(current)) providers.unshift(current);
   select.replaceChildren();
   providers.forEach((providerId) => {
@@ -13485,7 +14727,6 @@ function sessionProviderValue() {
 
 function sessionModelValueFromForm() {
   const provider = sessionProviderValue();
-  if (provider === "devin") return document.querySelector('[data-role="session-custom-model"]')?.value?.trim() || "";
   if (isCustomProvider(provider)) {
     const customModel = document.querySelector('[data-role="session-custom-model"]')?.value?.trim();
     return customModel || CUSTOM_PROVIDER_MODEL_FALLBACK;
@@ -13494,19 +14735,12 @@ function sessionModelValueFromForm() {
 }
 
 function updateCustomProviderFields() {
-  const devin = sessionProviderValue() === "devin";
   const custom = isCustomProvider(sessionProviderValue());
   document.querySelectorAll(".custom-provider-field").forEach((field) => {
-    field.hidden = !(custom || (devin && field.querySelector('[data-role="session-custom-model"]')));
+    field.hidden = !custom;
   });
-  const secret = document.querySelector('[data-role="session-api-secret"]');
-  if (secret) { secret.disabled = devin; secret.closest("label").hidden = devin; }
-  for (const role of ["session-context-window", "session-max-output"]) {
-    const input = document.querySelector(`[data-role="${role}"]`);
-    if (input) { input.disabled = devin; if (devin) { input.value = ""; input.placeholder = "待连接确认"; delete input.dataset.sessionId; } }
-  }
   const modelSelectField = document.querySelector('[data-role="session-model-select-field"]');
-  if (modelSelectField) modelSelectField.hidden = custom || devin;
+  if (modelSelectField) modelSelectField.hidden = custom;
   const customModel = document.querySelector('[data-role="session-custom-model"]');
   const modelSelect = document.querySelector('[data-role="session-model"]');
   if (custom && customModel && !customModel.value.trim()) {
@@ -13576,13 +14810,6 @@ function renderModelTypeSelect() {
   const model = sessionModelValueFromForm();
   const select = document.querySelector('[data-role="session-model-type"]');
   if (!select) return;
-  select.disabled = sessionProviderValue() === "devin";
-  if (select.disabled) {
-    const option = document.createElement("option");
-    option.value = "text"; option.textContent = "对话 / 代码（其他能力待确认）";
-    select.replaceChildren(option); select.value = "text";
-    return;
-  }
   const capability = modelCapabilityFor(sessionProviderValue(), model);
   const type = String(capability?.model_type || MODEL_TYPE_MAP[model] || mediaModelTypeFallback(model) || "text").toLowerCase();
   const current = select.value || (type === "vision" ? "vision" : type);
@@ -13622,7 +14849,6 @@ function renderSessionReasoningHint(resolution = null) {
   const hint = document.querySelector('[data-role="session-reasoning-hint"]');
   if (!hint) return;
   const selected = document.querySelector('[data-role="session-reasoning-effort"]')?.value || "auto";
-  if (sessionProviderValue() === "devin") { hint.textContent = "Devin 使用 CLI 登录与所选模型计费；聊天室支持宿主工具、图片及文本文件，思考档位随精确模型变体选择。"; return; }
   const detail = reasoningOptionDetailsForForm().find((item) => item.value === selected);
   const configured = reasoningLabel(resolution?.requested || detail?.value || selected);
   const expected = reasoningLabel(resolution?.effective || detail?.effective || detail?.value || selected);
@@ -13639,14 +14865,6 @@ function renderSessionReasoningHint(resolution = null) {
 function updateReasoningEffortOptions(preferredRequested = null, resolution = null) {
   const select = document.querySelector('[data-role="session-reasoning-effort"]');
   if (!select) return;
-  select.disabled = sessionProviderValue() === "devin";
-  if (select.disabled) {
-    const option = document.createElement("option");
-    option.value = "auto"; option.textContent = "供应商默认（待连接确认）";
-    select.replaceChildren(option); select.value = "auto";
-    renderSessionReasoningHint();
-    return;
-  }
   const details = reasoningOptionDetailsForForm();
   const current = String(preferredRequested || select.value || "auto").trim().toLowerCase();
   const visibleDetails = details.filter((item) => item.selectable !== false || item.value === current);
@@ -13674,9 +14892,9 @@ function sessionPayloadFromForm() {
     name: document.querySelector('[data-role="session-name"]')?.value ?? "",
     provider,
     model: sessionModelValueFromForm(),
-    model_type: provider === "devin" ? "text" : document.querySelector('[data-role="session-model-type"]')?.value ?? "text",
+    model_type: document.querySelector('[data-role="session-model-type"]')?.value ?? "text",
     avatar: currentAvatarPathFromForm(),
-    reasoning_effort: provider === "devin" ? "auto" : document.querySelector('[data-role="session-reasoning-effort"]')?.value ?? "auto",
+    reasoning_effort: document.querySelector('[data-role="session-reasoning-effort"]')?.value ?? "auto",
   };
   payload.base_url = customProvider
     ? (document.querySelector('[data-role="session-base-url"]')?.value?.trim() ?? "")
@@ -13684,7 +14902,7 @@ function sessionPayloadFromForm() {
   payload.endpoint = customProvider
     ? (document.querySelector('[data-role="session-endpoint"]')?.value?.trim() ?? "")
     : "";
-  if (provider !== "devin" && (apiInput?.dataset.saved !== "1" || apiSecret)) payload.api_key_ref = apiSecret;
+  if (apiInput?.dataset.saved !== "1" || apiSecret) payload.api_key_ref = apiSecret;
   return payload;
 }
 
@@ -13740,7 +14958,7 @@ function setSessionForm(session) {
   renderProviderOptions(providerId);
   if (provider) provider.value = providerId;
   if (model) model.value = session.model;
-  if (customModel) customModel.value = isCustomProvider(providerId) || providerId === "devin" ? session.model : "";
+  if (customModel) customModel.value = isCustomProvider(providerId) ? session.model : "";
   if (baseUrl) baseUrl.value = session.base_url || "";
   if (endpoint) endpoint.value = session.endpoint || "";
   document.querySelectorAll(".chat-right-agent-avatar").forEach((portrait) => {
@@ -13777,12 +14995,6 @@ function loadSessionModelLimit(sessionId) {
   if (!ctxEl || !outEl || !sessionId) {
     return;
   }
-  if (sessionProviderValue() === "devin") {
-    ctxEl.value = ""; outEl.value = "";
-    ctxEl.placeholder = "待连接确认"; outEl.placeholder = "待连接确认";
-    delete ctxEl.dataset.sessionId; delete outEl.dataset.sessionId;
-    return;
-  }
   ctxEl.dataset.sessionId = sessionId;
   outEl.dataset.sessionId = sessionId;
   ctxEl.value = "";
@@ -13813,7 +15025,6 @@ function loadSessionModelLimit(sessionId) {
 }
 
 async function persistSessionModelLimit(sessionId) {
-  if (sessionProviderValue() === "devin") return;
   const ctx = Number.parseInt(document.querySelector('[data-role="session-context-window"]')?.value, 10) || 0;
   const out = Number.parseInt(document.querySelector('[data-role="session-max-output"]')?.value, 10) || 0;
   return requestJson(`/api/sessions/${encodeURIComponent(sessionId)}/model-limit`, {
@@ -13884,7 +15095,7 @@ function goalConsultCandidateSessions() {
 }
 
 function goalConsultEligibleSession(session) {
-  if (!session?.id) {
+  if (!session?.id || session.backend_kind === "retired") {
     return false;
   }
   const activeVisionId = activeOverviewVisionAgent?.id || activeOverviewVisionAgent || "";
@@ -13997,23 +15208,35 @@ async function submitGoalRoleAssignments(assignments) {
 
 async function applyGoalRoleAssignments() {
   const button = actionButtons.get("goal-role-assign");
+  const scope = projectRequestScope();
+  const report = (message, error = false) => {
+    if (!projectRequestScopeCurrent(scope)) return;
+    setGoalRoleStatus(message);
+    showPanelFeedback("goal-role-feedback", message, error);
+  };
   const assignments = collectGoalRoleAssignments();
   if (!assignments.length) {
-    setGoalRoleStatus("请至少选择一个目标角色会话。");
+    report("请至少选择一个目标角色会话。", true);
     return;
   }
   setBusy(button, true, "分配中");
   try {
     await submitGoalRoleAssignments(assignments);
-    setGoalRoleStatus(`已应用 ${assignments.length} 项目标角色分配。`);
+    report(`已应用 ${assignments.length} 项目标角色分配。`);
   } catch (error) {
-    setGoalRoleStatus(`目标角色分配失败：${error.message}`);
+    report(`目标角色分配失败 · ${error.message}`, true);
   } finally {
     setBusy(button, false);
   }
 }
 
 async function confirmGoalRolesAndPlan(goal, button) {
+  const scope = projectRequestScope();
+  const report = (message, error = false) => {
+    if (!projectRequestScopeCurrent(scope)) return;
+    setGoalRoleStatus(message);
+    goalActionFeedback(goal?.id, message, error);
+  };
   if (!goal?.id) {
     setGoalRoleStatus("缺少目标标识。");
     return;
@@ -14026,8 +15249,9 @@ async function confirmGoalRolesAndPlan(goal, button) {
     } else {
       await loadGoalRoles();
     }
+    if (!projectRequestScopeCurrent(scope)) return;
     if (!goalRolesReady()) {
-      setGoalRoleStatus("目标角色配置不完整，请先分配所需角色。");
+      report("请在上方「角色分配」补齐所需角色。", true);
       return;
     }
     const hasPhases = Boolean(goal.phases?.length);
@@ -14041,9 +15265,9 @@ async function confirmGoalRolesAndPlan(goal, button) {
     await refreshGoals();
     await loadGoalRoles();
     refreshOpenGoalTaskChain(goal.id);
-    setGoalRoleStatus(hasPhases ? "目标角色已确认。" : "目标角色已确认，并已生成串行计划。");
+    report(hasPhases ? "目标角色已确认。" : "目标角色已确认，并已生成串行计划。");
   } catch (error) {
-    setGoalRoleStatus(`角色确认失败：${error.message}`);
+    report(`角色确认失败 · ${error.message}`, true);
   } finally {
     setBusy(button, false);
   }
@@ -14192,23 +15416,9 @@ async function saveSelectedSession() {
   setWorkbenchMotionState("settings", WORKBENCH_MOTION_STATES.settings, true);
   try {
     const session = sessionPayloadFromForm();
-    const previous = sessionRegistry.sessions?.find(item => item.id === sessionId);
-    if (session.provider === "devin" || previous?.backend_kind === "devin_acp") {
-      const snapshot = await requestJson(`/api/sessions/${encodeURIComponent(sessionId)}/model-settings`);
-      const devin = session.provider === "devin";
-      const parameters = { ...snapshot.parameters, backend_kind: devin ? "devin_acp" : "llm_http",
-        protocol: devin ? "devin_acp" : null, base_url: session.base_url || null, endpoint: session.endpoint || null,
-        temperature: null, top_p: null, reasoning_mode: "auto", thinking_budget: null,
-        context_window: 0, max_output_tokens: 0, supports_multimodal: null };
-      await requestJson(`/api/sessions/${encodeURIComponent(sessionId)}/model-settings`, {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({session, parameters, expected_revision: snapshot.configuration_revision}),
-      });
-    } else {
-      await requestJson(`/api/sessions/${encodeURIComponent(sessionId)}`, {
-        method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(session),
-      });
-    }
+    await requestJson(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(session),
+    });
     await persistSessionModelLimit(sessionId);
     await saveGoalRoleConfig(sessionId);
     await loadSessions();
@@ -14380,7 +15590,6 @@ async function loadToolsCatalog() {
     renderToolInventoryCatalogStatus(toolCatalog);
     renderToolScenarioMatrix(toolCatalog);
     renderToolStatusStrip(toolCatalog);
-    renderLocalModelsSwitch();
   } catch (error) {
     host.replaceChildren();
     const empty = document.createElement("div");
@@ -14390,12 +15599,87 @@ async function loadToolsCatalog() {
   }
 }
 
+function openModelSettings() {
+  scrollModelSettingsToTop();
+  if (!openChatToolWindow("settings", { focus:false })) return null;
+  return document.querySelector('[data-role="unified-model-settings"]');
+}
+
+function scrollModelSettingsToTop() {
+  const layout = document.querySelector('[data-role="unified-model-settings"]')?.closest(".settings-layout");
+  if (layout) layout.scrollTop = 0;
+}
+
+function setCatalogView(view) {
+  const community = view === "community";
+  const local = document.querySelector('[data-role="plugin-market-local"]');
+  const remote = document.querySelector('[data-role="dsh-market-root"]');
+  if (!local || !remote) return;
+  local.hidden = community;
+  remote.hidden = !community;
+  document.querySelectorAll("[data-catalog-view]").forEach(button =>
+    button.setAttribute("aria-pressed", String(button.dataset.catalogView === view)));
+  local.closest(".quick-catalog-panel").scrollTop = 0;
+  if (community) {
+    window.dispatchEvent(new Event("dsh-market-refresh"));
+  } else {
+    window.dispatchEvent(new Event("dsh-market-close-panel"));
+    void refreshQuickCatalogWindow("plugin-market");
+  }
+}
+
+function initCatalogNavigation() {
+  document.querySelector('[data-settings-view="model"]')?.addEventListener("click", scrollModelSettingsToTop);
+  document.querySelector("[data-settings-wechat]")?.addEventListener("click", () => window.CoolzhuWorkspacePanels.navigate("clawbot"));
+  document.querySelectorAll("[data-catalog-view]").forEach(button => {
+    button.addEventListener("click", () => setCatalogView(button.dataset.catalogView));
+  });
+  document.querySelectorAll(".catalog-workbench-window").forEach(panel => {
+    const kind = panel.dataset.windowId;
+    const select = panel.querySelector("[data-catalog-session]");
+    select.addEventListener("change", () => {
+      select.dataset.explicit = "true";
+      void refreshQuickCatalogWindow(kind);
+    });
+    const refresh = kind === "skills" ? "skills-catalog-refresh" : "plugin-market-refresh";
+    actionButtons.get(refresh)?.addEventListener("click", () => void refreshQuickCatalogWindow(kind));
+    panel.querySelector("[data-catalog-settings]")?.addEventListener("click", () => {
+      const sessionId = select.value;
+      if (!openModelSettings()) return;
+      void window.CoolzhuChatExperience?.focusSessionTools(sessionId, kind);
+    });
+    const install = panel.querySelector(".catalog-install");
+    if (install) {
+      install.addEventListener("keydown", event => {
+        if (event.key !== "Escape" || !install.open || event.isComposing) return;
+        event.preventDefault();
+        install.open = false;
+        install.querySelector("summary").focus();
+      });
+      document.addEventListener("pointerdown", event => {
+        if (install.open && !install.contains(event.target)) install.open = false;
+      });
+    }
+  });
+  window.addEventListener("coolzhu-workspace-changed", () => {
+    document.querySelectorAll(".catalog-workbench-window").forEach(panel => {
+      quickCatalogRequestSerial[panel.dataset.windowId]++;
+      panel.querySelector(".quick-catalog-list").replaceChildren();
+      panel.querySelector("[data-catalog-session]").replaceChildren();
+      panel.querySelector("[data-catalog-filter]").value = "all";
+      panel.querySelector('input[type="search"]').value = "";
+    });
+    document.querySelectorAll("dialog[data-role='quick-catalog-detail'], dialog.skill-create-dialog").forEach(dialog => dialog.close());
+  });
+}
+
 function showQuickCatalogDetail(title, content) {
-  document.querySelector('[data-role="quick-catalog-detail"]')?.remove();
-  const overlay = document.createElement("div");
-  overlay.className = "tool-detail-modal";
+  document.querySelector('[data-role="quick-catalog-detail"]')?.close();
+  const overlay = document.createElement("dialog");
+  overlay.className = "catalog-detail-dialog";
   overlay.dataset.role = "quick-catalog-detail";
-  overlay.addEventListener("click", event => { if (event.target === overlay) overlay.remove(); });
+  overlay.setAttribute("aria-label", title);
+  overlay.addEventListener("close", () => overlay.remove(), {once:true});
   const card = document.createElement("div");
   card.className = "tool-detail-card";
   const header = document.createElement("header");
@@ -14404,30 +15688,53 @@ function showQuickCatalogDetail(title, content) {
   const close = document.createElement("button");
   close.type = "button";
   setWuxiaIconOnly(close, "stop", "关闭内容详情");
-  close.addEventListener("click", () => overlay.remove());
+  close.addEventListener("click", () => overlay.close());
   header.append(heading, close);
   const body = document.createElement("pre");
   body.textContent = content;
+  body.tabIndex = 0;
   card.append(header, body);
   overlay.append(card);
   document.body.append(overlay);
+  overlay.showModal();
+  return overlay;
 }
 
-function showSkillPage(title, id, response, workspaceId, workspaceKey) {
-  showQuickCatalogDetail(title, `${response.path}\n${response.permission_note}\n\n${response.content}`);
-  if (response.next_offset != null) {
-    const next = document.createElement("button"); next.textContent = "下一段";
-    next.onclick = async () => {
-      setBusy(next, true, "读取中");
-      try {
-        const result = await requestJson(`/api/extension-market/skills/${encodeURIComponent(id)}?offset=${response.next_offset}`);
-        if (result.workspace_id === workspaceId && workspaceKey === activeWorkspaceKey) showSkillPage(title, id, result, workspaceId, workspaceKey);
-      } catch (error) { next.textContent = `重试：${error.message}`; } finally { setBusy(next, false); }
-    };
-    document.querySelector('[data-role="quick-catalog-detail"] .tool-detail-card')?.append(next);
-  }
+function showSkillPage(title, id, response, workspaceId, workspaceKey, trigger) {
+  const overlay = showQuickCatalogDetail(title, `${response.path}\n${response.permission_note}\n\n${response.content}`);
+  // 请求期间触发键暂时禁用，原生弹窗无法自动记住它。
+  overlay.addEventListener("close", () => {
+    if (chatToolWindowId === "skills" && trigger?.isConnected && workspaceKey === activeWorkspaceKey) {
+      trigger.focus({preventScroll:true});
+    }
+  }, {once:true});
+  if (response.next_offset == null) return;
+  const scope = projectRequestScope();
+  const next = document.createElement("button");
+  next.type = "button";
+  next.textContent = "加载下一段";
+  let offset = response.next_offset;
+  next.onclick = async () => {
+    if (next.disabled || !overlay.open) return;
+    setBusy(next, true, "读取中");
+    try {
+      const result = await requestJson(`/api/extension-market/skills/${encodeURIComponent(id)}?offset=${offset}`);
+      if (!overlay.open || result.workspace_id !== workspaceId || workspaceKey !== activeWorkspaceKey || !projectRequestScopeCurrent(scope)) return;
+      const content = overlay.querySelector("pre");
+      content.append(result.content);
+      offset = result.next_offset;
+      if (offset == null) {
+        content.focus({ preventScroll:true });
+        next.remove();
+      }
+    } catch (error) {
+      next.dataset.label = `重试加载 · ${error.message}`;
+    } finally { setBusy(next, false); }
+  };
+  overlay.querySelector(".tool-detail-card").append(next);
 }
-function showSkillCreator(workspaceId, workspaceKey) {
+function showSkillCreator(workspaceId, workspaceKey, sessionId) {
+  const scope = projectRequestScope();
   const dialog = document.createElement("dialog"); dialog.className = "skill-create-dialog";
   dialog.innerHTML = `<form><h2>创建 SKILL</h2><label>名称<input name="name" required pattern="[a-z0-9][a-z0-9-]{0,63}" placeholder="my-workflow"></label><label>描述<input name="description" required maxlength="1024" placeholder="说明用途及何时调用"></label><label>触发场景<textarea name="trigger" maxlength="4096" placeholder="例如：需要检查交付文件时"></textarea></label><label>正文<textarea name="body" rows="9" maxlength="65536">## 操作步骤
 1. 理解当前需求及授权范围。
@@ -14442,179 +15749,338 @@ function showSkillCreator(workspaceId, workspaceKey) {
   dialog.querySelector("form").onsubmit = async event => {
     event.preventDefault(); const submit = dialog.querySelector('[type="submit"]'); setBusy(submit,true,"创建中");
     try {
-      if (workspaceKey !== activeWorkspaceKey) throw new Error("工程已切换，请重新打开向导");
+      if (workspaceKey !== activeWorkspaceKey || !projectRequestScopeCurrent(scope)) throw new Error("工程已切换，请重新打开向导");
       const values = Object.fromEntries(new FormData(event.currentTarget));
-      await requestJson("/api/extension-market/skills/create",{method:"POST",body:JSON.stringify({...values,expected_workspace:workspaceId,session_id:activeSessionId || ""})});
-      dialog.close(); await refreshQuickCatalogWindow("skills");
+      await requestJson("/api/extension-market/skills/create",{method:"POST",body:JSON.stringify({...values,expected_workspace:workspaceId,session_id:sessionId})});
+      if (!projectRequestScopeCurrent(scope)) return;
+      dialog.close(); await refreshQuickCatalogWindow("skills", {notice:"技能已创建，默认停用。"});
     } catch(error) { dialog.querySelector('[role="status"]').textContent=error.message; } finally {setBusy(submit,false);}
   };
 }
 
-async function quickCatalogMutation(kind, path, payload, button) {
-  const status = document.querySelector(`[data-role="${kind === "skills" ? "skills-catalog" : "plugin-market"}-status"]`);
-  const workspaceKey = activeWorkspaceKey;
+// 目录里的会话只决定技能的保存位置和可用状态，不改聊天收件人。
+function catalogSession(select, scope) {
+  const agents = chatMemberEntries().filter(member => !member.fusion && canSendToAgent(member));
+  const key = JSON.stringify([scope.workspace, scope.generation, activeChatRoomId]);
+  const explicit = select.dataset.scope === key && select.dataset.explicit === "true";
+  const selected = getSelectedAgentIds();
+  const preferred = explicit ? select.value : selected.length === 1 ? selected[0] : activeSessionId;
+  select.dataset.scope = key;
+  if (!explicit) delete select.dataset.explicit;
+  select.replaceChildren(new Option(agents.length ? "请选择会话" : "暂无可用会话", ""),
+    ...agents.map(agent => new Option(chatMemberName(agent, agents), agent.id)));
+  select.value = agents.some(agent => agent.id === preferred) ? preferred : "";
+  select.title = select.selectedOptions[0]?.textContent || "请选择会话";
+  select.disabled = !agents.length;
+  return select.value;
+}
+
+function catalogEntryState(item, kind, access) {
+  const skill = kind === "skills";
+  const connector = !skill && ["opencode-zen@native", "huggingface-inference@native"].includes(item.id);
+  const installed = skill || Boolean(item.installed) || item.kind === "builtin";
+  const enabled = installed && Boolean(skill ? item.selected : item.enabled);
+  let reason = "";
+  if (connector) reason = "模型连接器，需配置模型会话";
+  else if (!installed) reason = "尚未安装";
+  else if (!enabled) reason = skill ? "此会话未启用" : "工程未启用";
+  else if (access?.reason) reason = access.reason;
+  else if (!access) reason = "可用状态未核实";
+  else if (skill && !access.skill) reason = "请在工具设置中允许读取技能";
+  else if (!skill && !Number.isInteger(access.plugins?.[item.id])) {
+    if (access.restricted?.includes(item.id)) reason = "当前聊天室权限不足";
+    else if (!item.loaded_in_chat) reason = "未加载聊天工具";
+    else reason = "未列入此会话的工具清单";
+  } else if (!skill && access.plugins[item.id] < 1) reason = "无可调用工具";
+  return { connector, installed, enabled, ready: !reason, reason };
+}
+
+function catalogEntries(catalog, kind, access) {
+  const plugins = catalog.plugins || [];
+  const installed = new Set(plugins.filter(item => item.installed || item.kind === "builtin").map(item => item.name));
+  const items = kind === "skills" ? catalog.skills || [] : [
+    ...plugins,
+    ...(catalog.candidates || []).filter(item => !installed.has(item.name)).map(item => ({
+      ...item, kind:"external", installable:true, manageable:false, installed:false, enabled:false,
+    })),
+  ];
+  return items.map(item => ({
+    item, ...catalogEntryState(item, kind, access),
+    search: [item.name, item.id, item.description, item.source, item.version].filter(Boolean).join(" ").toLowerCase(),
+  })).sort((a,b) => Number(b.installed) - Number(a.installed) || Number(b.ready) - Number(a.ready)
+    || Number(b.enabled) - Number(a.enabled) || String(a.item.name).localeCompare(String(b.item.name), "zh-CN"));
+}
+
+function catalogMatches(entry, filter, term) {
+  if (term && !entry.search.includes(term.trim().toLowerCase())) return false;
+  if (filter === "blocked") return !entry.ready;
+  return filter === "all" || entry[filter] === true;
+}
+
+async function quickCatalogMutation(context, path, payload, button) {
+  const { panel, current, status, kind, workspaceId } = context;
+  if (!current() || button.disabled || panel.dataset.updating === "true") return;
+  const controls = panel.querySelectorAll(".catalog-toolbar, .quick-catalog-list");
+  panel.dataset.updating = "true";
+  controls.forEach(node => { node.inert = true; });
+  status.textContent = "正在处理，完成后将刷新本地目录…";
   setBusy(button, true, "处理中");
+  let notice;
   try {
-    const result = await requestJson(path, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload)});
-    if (workspaceKey !== activeWorkspaceKey) return;
-    await refreshQuickCatalogWindow(kind);
-    if (status && workspaceKey === activeWorkspaceKey && result?.pending_call_id) {
-      status.textContent = "已进入现有权限审批，尚未启用；请在权限面板核对并确认。来源或上下文变化后旧审批会被拒绝。";
-    } else if (status && workspaceKey === activeWorkspaceKey && result?.outcome && result.outcome.status !== "ok") {
-      status.textContent = result.outcome.summary_text || "操作未完成，请刷新后核对状态。";
-    }
+    const result = await requestJson(`/api/extension-market/${path}`, {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({...payload, expected_workspace:workspaceId}),
+    });
+    if (!current()) return;
+    notice = result?.pending_call_id ? "等待权限审批，尚未启用。请核对来源和适用会话。"
+      : result?.outcome && result.outcome.status !== "ok" ? result.outcome.summary_text || "操作未完成，请刷新后核对状态。"
+      : "操作完成。";
   } catch (error) {
-    if (status && workspaceKey === activeWorkspaceKey) status.textContent = `操作失败：${error.message}`;
+    if (current()) status.textContent = `操作失败：${error.message}`;
   } finally {
+    delete panel.dataset.updating;
+    controls.forEach(node => { node.inert = false; });
     setBusy(button, false);
+  }
+  if (!current()) return;
+  if (notice) await refreshQuickCatalogWindow(kind, {notice, focusId:payload.id || payload.selected_id});
+  else if (chatToolWindowId === kind && button.isConnected && !button.closest("details:not([open])")) {
+    button.focus({preventScroll:true});
   }
 }
 
-function renderQuickCatalogItem(item, kind, workspaceId, workspaceKey) {
+function renderQuickCatalogItem(entry, context) {
+  const {item, installed, enabled, ready, reason, connector} = entry;
+  const {kind, workspaceId, workspaceKey, sessionId, room, current, status} = context;
   const card = document.createElement("article");
   card.className = "quick-catalog-item";
+  card.dataset.catalogId = item.id;
   const title = document.createElement("strong");
   title.textContent = item.name || item.id || "未命名条目";
   const source = document.createElement("small");
-  source.textContent = kind === "skills"
-    ? `${item.source} · ${item.selected ? "当前会话已启用" : "未启用"} · ${item.updated_at ? new Date(item.updated_at).toLocaleString() : "更新时间未知"}`
-    : `${item.source} · ${item.version || "版本未知"} · ${item.kind === "builtin" ? "内置" : item.installed ? "已安装" : "本地候选"} · ${item.loaded_in_chat ? "工具已接入" : "聊天未加载"}`;
+  const version = kind === "skills" ? item.updated_at && new Date(item.updated_at).toLocaleDateString() : item.version;
+  source.textContent = [item.source, version].filter(Boolean).join(" · ");
+  source.title = source.textContent;
   const summary = document.createElement("p");
   summary.textContent = item.description || "暂无说明。";
+  const badges = document.createElement("div");
+  badges.className = "catalog-badges";
+  const badge = (label, positive) => {
+    const tag = document.createElement("span");
+    tag.textContent = label;
+    if (positive) tag.className = "is-on";
+    badges.append(tag);
+  };
+  badge(item.kind === "builtin" ? "内置" : installed ? "已安装" : "本地候选", false);
+  if (installed && !connector) badge(enabled ? "已启用" : "未启用", enabled);
+  if (ready || enabled || connector) badge(ready ? "此会话可调用" : reason, ready);
   const actions = document.createElement("div");
   actions.className = "quick-catalog-actions";
-  card.append(title, source, summary, actions);
-  if (kind === "plugin-market" && ["opencode-zen@native", "huggingface-inference@native"].includes(item.id)) {
-    source.textContent = `${item.source} · 内置模型连接器`;
-    const configure = document.createElement("button");
-    configure.type = "button";
-    setWuxiaIconOnly(configure, "settings", "配置模型会话");
-    configure.addEventListener("click", () => window.dispatchEvent(new CustomEvent("coolzhu-provider-configure", {detail:{id:item.id}})));
-    actions.append(configure);
-  }
-  if (kind === "skills") {
-    const detail = document.createElement("button");
-    detail.type = "button";
-    detail.textContent = "查看内容";
-    detail.addEventListener("click", async () => {
-      setBusy(detail, true, "读取中");
+  const action = (label, handler) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.title = `${label} · ${title.textContent}`;
+    button.addEventListener("click", () => { if (current()) void handler(button); });
+    actions.append(button);
+    return button;
+  };
+  card.append(title, badges, summary, source, actions);
+  if (connector) {
+    action("配置模型会话", () => window.dispatchEvent(new CustomEvent("coolzhu-provider-configure", {detail:{id:item.id}})));
+  } else if (kind === "skills") {
+    const select = action(enabled ? "停用技能" : "启用技能", button =>
+      quickCatalogMutation(context, "skills/select", {session_id:sessionId, selected_id:item.id, enabled:!enabled}, button));
+    select.disabled = !sessionId;
+    select.setAttribute("aria-pressed", String(enabled));
+    if (!sessionId) select.title = "请先选择要使用技能的会话";
+    action("查看内容", async button => {
+      setBusy(button, true, "读取中");
       try {
-        const response = await requestJson(`/api/extension-market/skills/${encodeURIComponent(item.id)}?session_id=${encodeURIComponent(activeSessionId || "")}`);
-        if (response.workspace_id !== workspaceId || workspaceKey !== activeWorkspaceKey) throw new Error("工程目录已切换，请刷新");
-        showSkillPage(item.name, item.id, response, workspaceId, workspaceKey);
+        const response = await requestJson(`/api/extension-market/skills/${encodeURIComponent(item.id)}?session_id=${encodeURIComponent(sessionId)}`);
+        if (!current() || chatToolWindowId !== kind || !button.isConnected) return;
+        if (response.workspace_id !== workspaceId) throw new Error("工程目录已切换，请刷新");
+        showSkillPage(title.textContent, item.id, response, workspaceId, workspaceKey, button);
       } catch (error) {
-        if (workspaceKey === activeWorkspaceKey) document.querySelector('[data-role="skills-catalog-status"]').textContent = `内容读取失败：${error.message}`;
-      } finally { setBusy(detail, false); }
+        if (current()) status.textContent = `内容读取失败：${error.message}`;
+      } finally { setBusy(button, false); }
     });
-    actions.append(detail);
-    const select = document.createElement("button");
-    select.type = "button";
-    select.textContent = item.selected ? "停用 SKILL" : "启用 SKILL";
-    select.disabled = !activeSessionId;
-    select.setAttribute("aria-pressed", String(item.selected));
-    select.addEventListener("click", () => quickCatalogMutation("skills", "/api/extension-market/skills/select",
-      {expected_workspace:workspaceId, session_id:activeSessionId, selected_id:item.id, enabled:!item.selected}, select));
-    actions.append(select);
   } else if (item.installable) {
-    const install = document.createElement("button");
-    install.type = "button";
-    setWuxiaIconOnly(install, "package-crate", "安装本地插件候选");
-    install.addEventListener("click", () => quickCatalogMutation("plugin-market", "/api/extension-market/plugins/install",
-      {expected_workspace:workspaceId,id:item.id}, install));
-    actions.append(install);
+    action("安装插件", async button => {
+      if (!await confirmConsoleAction("安装本地插件", "请先核对本地来源。", [title.textContent, source.textContent], "确认安装")) return;
+      await quickCatalogMutation(context, "plugins/install", {id:item.id}, button);
+    });
   } else if (item.manageable) {
-    const toggle = document.createElement("button");
-    toggle.type = "button";
-    setWuxiaIconOnly(toggle, item.enabled ? "stop" : "check", item.enabled ? "停用插件" : "启用插件");
-    toggle.setAttribute("aria-pressed", String(item.enabled));
-    toggle.addEventListener("click", () => {
-      if (item.dsh && !item.enabled) {
-        if (!window.confirm(`启用 ${item.name} 会运行其第三方代码来读取实际工具定义；后续调用仍需现有权限审批。确认启用当前已安装来源？`)) return;
-        quickCatalogMutation("plugin-market", "/api/extension-market/dsh/enable",
-          {expected_workspace:workspaceId,id:item.id,expected_source_sha256:item.dsh_source_sha256,
-            session_id:activeSessionId,chat_room_id:activeChatRoomId,config:{}}, toggle);
+    const toggle = action(enabled ? "停用插件" : "启用插件", async button => {
+      if (item.dsh && !enabled) {
+        if (!await confirmConsoleAction("启用社区插件", "启用会运行第三方代码，读取工具定义。后续调用仍需权限审批。",
+          [title.textContent, source.textContent, `会话　${context.sessionName}`], "确认启用")) return;
+        await quickCatalogMutation(context, "dsh/enable", {id:item.id, expected_source_sha256:item.dsh_source_sha256,
+          session_id:sessionId, chat_room_id:room, config:{}}, button);
       } else {
-        quickCatalogMutation("plugin-market", "/api/extension-market/plugins/action",
-          {expected_workspace:workspaceId,id:item.id,action:item.enabled ? "disable" : "enable"}, toggle);
+        await quickCatalogMutation(context, "plugins/action", {id:item.id, action:enabled ? "disable" : "enable"}, button);
       }
     });
-    const update = document.createElement("button");
-    update.type = "button";
-    setWuxiaIconOnly(update, "refresh", "更新插件");
-    update.addEventListener("click", () => quickCatalogMutation("plugin-market", "/api/extension-market/plugins/action",
-      {expected_workspace:workspaceId,id:item.id,action:"update"}, update));
-    const remove = document.createElement("button");
-    remove.type = "button";
-    setWuxiaIconOnly(remove, "delete", "卸载插件");
-    remove.addEventListener("click", () => quickCatalogMutation("plugin-market", "/api/extension-market/plugins/action",
-      {expected_workspace:workspaceId,id:item.id,action:"uninstall"}, remove));
-    actions.append(toggle);
-    if (item.kind === "external") { if (!item.dsh) actions.append(update); actions.append(remove); }
+    toggle.setAttribute("aria-pressed", String(enabled));
+    if (item.dsh && !enabled && (!sessionId || !room)) {
+      toggle.disabled = true;
+      toggle.title = "请选择聊天室和可用会话";
+    }
+    if (item.kind === "external") {
+      if (!item.dsh) action("更新", async button => {
+        if (!await confirmConsoleAction("更新插件", "将更新当前工程中的插件。", [title.textContent, source.textContent], "确认更新")) return;
+        await quickCatalogMutation(context, "plugins/action", {id:item.id,action:"update"}, button);
+      });
+      const remove = action("卸载", async button => {
+        if (!await confirmConsoleAction("卸载插件", "卸载后，本工程的会话将无法继续使用此插件。", [title.textContent, source.textContent],
+          "确认卸载", {destructive:true})) return;
+        await quickCatalogMutation(context, "plugins/action", {id:item.id, action:"uninstall"}, button);
+      });
+      remove.className = "catalog-remove";
+    }
   }
+  if (!actions.childElementCount) actions.remove();
   return card;
 }
 
-async function refreshQuickCatalogWindow(kind) {
-  if (kind !== "skills" && kind !== "plugin-market") return;
-  if (kind === "plugin-market") window.dispatchEvent(new Event("dsh-market-refresh"));
-  const serial = ++quickCatalogRequestSerial[kind];
-  const workspaceKey = activeWorkspaceKey;
-  const isSkill = kind === "skills";
-  const prefix = isSkill ? "skills-catalog" : "plugin-market";
-  const list = document.querySelector(`[data-role="${prefix}-list"]`);
-  const status = document.querySelector(`[data-role="${prefix}-status"]`);
-  const button = actionButtons.get(isSkill ? "skills-catalog-refresh" : "plugin-market-refresh");
-  const directory = document.querySelector('[data-role="plugin-market-directory-state"]');
-  if (!list || !status) return;
-  list.replaceChildren();
-  status.textContent = "正在读取本地目录…";
-  if (!isSkill && directory) directory.textContent = "读取中";
-  setBusy(button, true, "读取中");
-  try {
-    const catalog = await requestJson(isSkill ? `/api/extension-market/skills?session_id=${encodeURIComponent(activeSessionId || "")}` : "/api/extension-market/plugins");
-    if (serial !== quickCatalogRequestSerial[kind] || workspaceKey !== activeWorkspaceKey) return;
-    const workspaceId = catalog.workspace_id;
-    const items = isSkill ? (catalog.skills || []) : [...(catalog.plugins || []), ...(catalog.candidates || []).filter(candidate =>
-      !(catalog.plugins || []).some(plugin => plugin.name === candidate.name && plugin.installed)).map(candidate => ({...candidate,installed:false,enabled:false,loaded_in_chat:false,kind:"external",installable:true,manageable:false}))];
-    if (!isSkill && directory) directory.textContent = items.length ? "目录可读" : "暂无本地条目";
-    const installed = (catalog.plugins || []).filter(item => item.installed).length;
-    const installedState = document.querySelector('[data-role="plugin-market-installed-state"]');
-    if (!isSkill && installedState) installedState.textContent = `${installed} 个已安装`;
-    status.textContent = isSkill
-      ? (items.length ? `发现 ${items.length} 个 SKILL。按模型会话启用；还需在“模型与会话”中开启工具调用，正文才能按需加载。` : "当前工程暂无可用 SKILL。")
-      : (catalog.runtime_error ? `插件运行时未加载：${catalog.runtime_error}`
-        : items.length ? `当前工程发现 ${items.length} 个插件；安装、启用和聊天执行权限分别生效。` : "当前工程暂无插件候选或已安装项。");
-    const filter = document.querySelector('[data-role="skills-search"]');
-    const paint = () => {
-      const term = isSkill ? String(filter?.value || "").trim().toLowerCase() : "";
-      list.replaceChildren(...items.filter(item => !term || `${item.name} ${item.description} ${item.source}`.toLowerCase().includes(term)).map(item => renderQuickCatalogItem(item, kind, workspaceId, workspaceKey)));
-    };
-    paint();
-    if (isSkill) {
-      if (filter) filter.oninput = paint;
-      const create = document.querySelector('[data-action="skills-create"]');
-      const install = document.querySelector('[data-action="skills-install-bundle"]');
-      const local = document.querySelector('[data-action="skills-install-local"]');
-      if (create) create.onclick = () => showSkillCreator(workspaceId, workspaceKey);
-      if (install) install.onclick = () => {
-        if (window.confirm(`安装 Superpowers ${catalog.bundle?.version || ""}（MIT）？\n来源：${catalog.bundle?.source}\n版本：${catalog.bundle?.commit}\n使用随包资源，不联网、不覆盖同名技能；安装后默认停用。`))
-          quickCatalogMutation("skills", "/api/extension-market/skills/install", {expected_workspace:workspaceId,session_id:activeSessionId || "",package:"superpowers"}, install);
+function installLocalSkill(context) {
+  const dialog = document.createElement("dialog");
+  dialog.className = "skill-create-dialog";
+  dialog.setAttribute("aria-label", "从本地安装技能");
+  dialog.innerHTML = `<form>
+    <h2>从本地安装技能</h2>
+    <label>技能目录<input name="path" required autocomplete="off" placeholder="包含 SKILL.md 的目录绝对路径"></label>
+    <p>请核对来源。本次只复制文件，安装后默认停用。</p>
+    <div><button type="button" data-close>取消</button><button type="submit">确认安装</button></div>
+  </form>`;
+  const form = dialog.querySelector("form");
+  const input = form.elements.path;
+  dialog.querySelector("[data-close]").onclick = () => dialog.close();
+  form.onsubmit = event => {
+    event.preventDefault();
+    const path = input.value.trim();
+    if (!path) { input.value = ""; input.reportValidity(); return; }
+    dialog.close();
+    void quickCatalogMutation(context, "skills/install", {session_id:context.sessionId, package:"local", path}, context.local);
+  };
+  dialog.onclose = () => dialog.remove();
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+function bindSkillActions(context, catalog) {
+  const { panel, current, workspaceId, workspaceKey, sessionId } = context;
+  const create = panel.querySelector('[data-action="skills-create"]');
+  const bundle = panel.querySelector('[data-action="skills-install-bundle"]');
+  const local = panel.querySelector('[data-action="skills-install-local"]');
+  const menu = panel.querySelector(".catalog-install");
+  create.onclick = () => { if (current()) showSkillCreator(workspaceId, workspaceKey, sessionId); };
+  bundle.onclick = async () => {
+    menu.open = false;
+    menu.querySelector("summary").focus();
+    if (!current() || !await confirmConsoleAction("安装 Superpowers", "使用随包资源，离线安装，不覆盖同名技能。安装后默认停用。",
+      [`Superpowers ${catalog.bundle?.version || ""}（MIT）`, catalog.bundle?.source || "", catalog.bundle?.commit || ""], "确认安装")) return;
+    await quickCatalogMutation(context, "skills/install", {session_id:sessionId, package:"superpowers"}, bundle);
+  };
+  local.onclick = () => {
+    menu.open = false;
+    menu.querySelector("summary").focus();
+    if (current()) installLocalSkill({...context, local});
+  };
+}
+
+function paintCatalog(context, entries, notice = "", focusId = "") {
+  const { list, filter, search, status, kind } = context;
+  const visible = entries.filter(entry => catalogMatches(entry, filter.value, search.value));
+  const term = search.value.trim();
+  const total = entries.length;
+  const count = visible.length === total ? `共 ${total} 项` : `显示 ${visible.length} / ${total} 项`;
+  const installed = kind === "skills" ? "" : `已安装 ${entries.filter(entry => entry.installed).length} 项`;
+  status.textContent = [notice, count, installed, `已启用 ${entries.filter(entry => entry.enabled).length} 项`].filter(Boolean).join(" · ");
+  list.replaceChildren(...visible.map(entry => renderQuickCatalogItem(entry, context)));
+  if (!visible.length) {
+    const empty = document.createElement("div");
+    empty.className = "catalog-empty";
+    empty.textContent = total ? "没有符合条件的条目。" : kind === "skills" ? "本工程还没有技能，可创建或从本地安装。" : "暂无本地插件，可前往社区目录浏览。";
+    if (term || filter.value !== "all") {
+      const reset = document.createElement("button");
+      reset.type = "button";
+      reset.textContent = "清除筛选";
+      reset.onclick = () => {
+        search.value = "";
+        filter.value = "all";
+        paintCatalog(context, entries);
+        search.focus();
       };
-      if (local) local.onclick = () => {
-        const path = window.prompt("输入含 SKILL.md 的本地目录绝对路径。仅复制文件，安装后默认停用；请先核对来源。", "");
-        if (path?.trim()) quickCatalogMutation("skills", "/api/extension-market/skills/install", {expected_workspace:workspaceId,session_id:activeSessionId || "",package:"local",path:path.trim()}, local);
-      };
+      empty.append(reset);
     }
-  } catch (error) {
-    if (serial !== quickCatalogRequestSerial[kind] || workspaceKey !== activeWorkspaceKey) return;
-    if (!isSkill && directory) directory.textContent = "目录不可用";
-    status.textContent = `目录不可用：${error.message}`;
-  } finally {
-    if (serial === quickCatalogRequestSerial[kind] || workspaceKey !== activeWorkspaceKey) setBusy(button, false);
+    list.append(empty);
+  }
+  if (focusId && chatToolWindowId === kind && !list.closest("[hidden]")) {
+    const card = Array.from(list.children).find(node => node.dataset.catalogId === focusId);
+    const target = card?.querySelector("button:not(:disabled)") || search;
+    target.focus({preventScroll:true});
+    target.scrollIntoView({block:"nearest"});
   }
 }
 
-// 「计划配置」入口：切换到任务窗口并展开模块自检列的「调度诊断」折叠卡。
+async function refreshQuickCatalogWindow(kind, { notice = "", focusId = "" } = {}) {
+  if (kind !== "skills" && kind !== "plugin-market") return;
+  const isSkill = kind === "skills";
+  const prefix = isSkill ? "skills-catalog" : "plugin-market";
+  const panel = document.querySelector(`[data-window-id="${kind}"]`);
+  const list = panel?.querySelector(`[data-role="${prefix}-list"]`);
+  const status = panel?.querySelector(`[data-role="${prefix}-status"]`);
+  if (!list || !status) return;
+  const scope = projectRequestScope();
+  const workspaceKey = activeWorkspaceKey;
+  const serial = ++quickCatalogRequestSerial[kind];
+  const room = activeChatRoomId;
+  const select = panel.querySelector("[data-catalog-session]");
+  const sessionId = catalogSession(select, scope);
+  const current = () => serial === quickCatalogRequestSerial[kind] && projectRequestScopeCurrent(scope)
+    && workspaceKey === activeWorkspaceKey && room === activeChatRoomId && select.value === sessionId;
+  const button = actionButtons.get(`${prefix}-refresh`);
+  const search = panel.querySelector('input[type="search"]');
+  const filter = panel.querySelector("[data-catalog-filter]");
+  const actions = panel.querySelectorAll('[data-action^="skills-"]');
+  const setActions = disabled => actions.forEach(node => {
+    if (node !== button) node.disabled = disabled;
+  });
+  setActions(true);
+  list.replaceChildren();
+  search.oninput = filter.onchange = null;
+  status.textContent = "正在读取本地目录…";
+  setBusy(button, true, "读取中");
+  try {
+    const query = new URLSearchParams({session_id:sessionId, room_id:room || ""});
+    // 核验失败时仍可搜索、阅读和管理本地条目，不将未知状态显示为可调用。
+    const [catalog, check] = await Promise.all([
+      requestJson(isSkill ? `/api/extension-market/skills?session_id=${encodeURIComponent(sessionId)}` : "/api/extension-market/plugins"),
+      sessionId && room ? requestJson(`/api/extension-market/access?${query}`).catch(() => null) : null,
+    ]);
+    if (!current()) return;
+    const workspaceId = catalog.workspace_id;
+    const verified = check && check.workspace_id === workspaceId && check.session_id === sessionId && check.room_id === room;
+    const access = !sessionId ? {reason:"请先选择会话"} : !room ? {reason:"请先选择聊天室"}
+      : verified ? check.access : null;
+    const entries = catalogEntries(catalog, kind, access);
+    const context = {panel, list, filter, search, status, current, kind, workspaceKey, workspaceId, sessionId, room,
+      sessionName:select.selectedOptions[0]?.textContent || sessionId};
+    const warning = catalog.runtime_error ? `运行时未加载 · ${catalog.runtime_error}`
+      : access?.reason || (!access ? "可用状态未核实，请刷新重试" : "");
+    const paint = () => { if (current()) paintCatalog(context, entries, warning); };
+    filter.onchange = search.oninput = paint;
+    if (isSkill) bindSkillActions(context, catalog);
+    setActions(false);
+    paintCatalog(context, entries, [notice, warning].filter(Boolean).join(" · "), focusId);
+  } catch (error) {
+    if (!current()) return;
+    status.textContent = `目录读取失败，请刷新重试。${error.message}`;
+  } finally {
+    if (serial === quickCatalogRequestSerial[kind]) setBusy(button, false);
+  }
+}
 function openDispatchDiagnostics() {
   openChatToolWindow("tasks");
   const card = document.querySelector('[data-role="dispatch-diagnostic"]');
@@ -14659,7 +16125,6 @@ function onToolInventoryManage(event) {
   });
 
   const titles = {
-    "local-model": "本地模型服务管理",
     "catalog-cli": "CLI 工具管理",
     "catalog-mcp": "MCP 工具管理",
     "catalog-skill": "Skill / 插件管理",
@@ -15163,44 +16628,136 @@ async function runComputerUseProfile() {
   }
 }
 
-async function sendMessage({ replaceActive = false } = {}) {
-  if (window.CoolzhuChatExperience?.changingEnvironment) return;
+function clearComposerNotice(kind) {
+  if (document.querySelector('[data-role="composer-notice"]')?.dataset.kind === kind) composerNotice("");
+}
+
+function composerNotice(message, error = false, kind = "") {
+  const notice = document.querySelector('[data-role="composer-notice"]');
+  if (!notice) return;
+  clearTimeout(composerNoticeTimer);
+  notice.hidden = !message;
+  notice.dataset.kind = kind;
+  notice.textContent = message;
+  notice.classList.toggle("is-error", error);
+  if (message) composerNoticeTimer = setTimeout(() => { notice.hidden = true; }, error ? 8000 : 4000);
+}
+
+function onComposerKeydown(event) {
+  if (event.isComposing || composerComposing || event.keyCode === 229 || event.defaultPrevented) return;
+  if (event.key === "Enter") {
+    if (event.shiftKey) { closeSlashPopover(); return; }
+    event.preventDefault();
+    if (!event.repeat) submitComposer();
+    return;
+  }
+  slashHandleKeydown(event.target, event);
+}
+
+function submitComposer() {
+  if (composerComposing || window.CoolzhuChatExperience?.changingEnvironment) return;
   if (activeChatAbortController || activeServerTurnId) {
-    const terminal = await interruptActiveChatTurn({
-      reason: replaceActive ? "replace" : "user",
-      waitForDone: true,
-    });
-    if (!replaceActive) {
-      return;
-    }
-    if (!terminal?.status || !["interrupted", "completed", "failed"].includes(terminal.status)) {
-      return;
-    }
+    composerNotice("正在回复，草稿已保留。请等待回复完成或点击「停止回复」。", false, "busy");
+    return;
   }
   const input = document.querySelector('[data-role="message-input"]');
-  const text = input?.value.trim() ?? "";
-  if (!text && selectedMessageIds.size === 0 && pendingFileAttachments.length === 0) {
+  if (!input) return;
+  const parsed = slashParse(input.value);
+  if (parsed && parsed.mode !== "unknown") {
+    if (!slashState.open || slashState.value !== input.value) renderSlashPopover(input);
+    chooseSlashItem(input, parsed);
+    return;
+  }
+  closeSlashPopover();
+  void sendMessage();
+}
+
+function reportConsoleActivity() {
+  const invoke = tauriInvoke();
+  const busy = Boolean(activeChatAbortController || activeServerTurnId || desktopTasksRunning);
+  if (!invoke || reportedConsoleBusy === busy) return;
+  reportedConsoleBusy = busy;
+  invoke("report_console_activity", { busy }).catch(() => { reportedConsoleBusy = null; });
+}
+
+async function stopComposerReply() {
+  const stop = actionButtons.get("stop-reply");
+  if (!activeChatAbortController || !stop || stop.disabled) return;
+  const controller = activeChatAbortController;
+  stop.disabled = true;
+  stop.querySelector('[data-role="stop-reply-label"]').textContent = "正在停止…";
+  try {
+    await interruptActiveChatTurn({ reason: "user", waitForDone: true });
+  } finally {
+    if (activeChatAbortController === controller) setSendButtonRunning(true);
+  }
+}
+
+function assertComposerSubmissionCurrent(submission, signal) {
+  if (signal.aborted || activeChatInterruptPending || !projectRequestScopeCurrent(submission.scope)
+      || activeChatRoomId !== submission.roomId || activeComposerDraft !== submission.draft) {
+    throw new DOMException("发送已取消", "AbortError");
+  }
+  if (submission.attachments.some(item => !submission.draft.attachments.includes(item))) {
+    throw new Error("附件列表已更改，请核对后重新发送");
+  }
+}
+
+async function sendMessage({ replaceActive = false, transcript = null } = {}) {
+  if (window.CoolzhuChatExperience?.changingEnvironment || document.querySelector(".chat-member-picker[open]")) return;
+  const draft = activeComposerDraft;
+  if (!draft || !activeChatRoomId || draft.key !== composerDraftKey()) {
+    composerNotice("请先打开聊天室，等待加载完成。");
+    return;
+  }
+  const input = document.querySelector('[data-role="message-input"]');
+  const realtime = transcript !== null;
+  const text = String(transcript ?? input?.value ?? "").trim();
+  if (!realtime && draft.missing) {
+    composerNotice("请重新选择缺失的附件，或点击「放弃这些附件」后再发送。", true, "missing");
+    return;
+  }
+  if (!text && (realtime || (!selectedMessageIds.size && !draft.attachments.length))) {
     input?.focus();
     return;
   }
-  const sendTargetIds = [...getSelectedAgentIds()];
-  const targetError = agentTargetSelectionError(sendTargetIds);
+  // 在第一个 await 之前确定投递内容。实时语音不消费手工输入的文字、引用或文件。
+  const recipients = document.querySelector('[data-role="chat-recipient-names"]');
+  const submission = {
+    draft, realtime, version: draft.version, scope: projectRequestScope(), roomId: activeChatRoomId,
+    sessionId: activeSessionId, targetIds: [...getSelectedAgentIds()],
+    targetLabel: recipients?.title || recipients?.textContent || "已选对象",
+    references: realtime ? [] : Array.from(selectedMessageIds),
+    attachments: realtime ? [] : [...draft.attachments],
+    nativePanel: chatToolWindowId === "browser" && chatRightRailTab === "tools"
+      && chatLayoutRailOpen("right") && activeBrowserHostName === "nativePanel",
+  };
+  if (activeChatAbortController || activeServerTurnId) {
+    if (!replaceActive) { composerNotice("正在回复，草稿已保留。"); return; }
+    const terminal = await interruptActiveChatTurn({
+      reason: "replace",
+      waitForDone: true,
+    });
+    if (!terminal?.status || !["interrupted", "completed", "failed"].includes(terminal.status)
+        || activeChatAbortController || draft !== activeComposerDraft || !projectRequestScopeCurrent(submission.scope)) {
+      return;
+    }
+  }
+  const targetError = agentTargetSelectionError(submission.targetIds);
   if (targetError) {
     addMessage({ author: "发送对象", text: targetError, kind: "thought", icon: "warn-log" });
     if (!document.querySelector('.environment-popover[aria-label="选择发送对象"]')) focusChatAgentTargets();
     return;
   }
+  composerNotice("");
   const scope = chatViewScope("send");
   if (!scope.workspaceId) {
     addMessage({ author: "消息分发", text: "工程信息尚未就绪，请刷新后再试。", kind: "thought", icon: "warn-log" });
     return;
   }
-  const references = Array.from(selectedMessageIds);
-  const nativePanel = chatToolWindowId === "browser" && chatRightRailTab === "tools"
-    && chatLayoutRailOpen("right") && activeBrowserHostName === "nativePanel";
-
   const abortController = new AbortController();
   activeChatAbortController = abortController;
+  pendingComposerSubmission = submission;
   activeServerTurnId = null;
   activeChatTurnScope = null;
   activeChatStreamPromise = null;
@@ -15215,21 +16772,22 @@ async function sendMessage({ replaceActive = false } = {}) {
   let payload = null;
   let terminal;
   try {
-    const pendingAttachments = await uploadComposerAttachments();
-    if (!scope.current() || abortController.signal.aborted) return;
+    const pendingAttachments = await uploadComposerAttachments(submission, abortController.signal);
+    assertComposerSubmissionCurrent(submission, abortController.signal);
+    if (!scope.sameRoom()) return;
     payload = {
       client_message_id: window.CoolzhuChatDelivery.newId(),
       expected_workspace_id: scope.workspaceId,
-      session_id: scope.session_id,
-      chat_room_id: scope.chat_room_id,
-      target_agent_ids: sendTargetIds,
-      // 仅表示发送时可见的面板，实际宿主身份及权限仍由服务端核验。
-      native_browser_panel: nativePanel,
+      session_id: submission.sessionId,
+      chat_room_id: submission.roomId,
+      target_agent_ids: submission.targetIds,
+      // 冻结当前可见页面的后端选择，实际宿主身份及权限仍由服务端核验。
+      native_browser_panel: submission.nativePanel,
       text,
-      selected_message_ids: references,
+      selected_message_ids: submission.references,
       attachments: [...attachmentsFromText(text), ...pendingAttachments],
     };
-    resetComposerSelection(input);
+    submission.payload = payload;
     activeChatTurnScope = scope;
     // 通道只在提交前选择一次。响应丢失、解析失败、渲染异常都不能再次提交。
     activeChatStreamPromise = typeof ReadableStream === "undefined"
@@ -15239,6 +16797,10 @@ async function sendMessage({ replaceActive = false } = {}) {
   } catch (error) {
     if (!scope.current()) return;
     if (error?.name === "AbortError") {
+      if (!payload) {
+        composerNotice("已停止发送，草稿和附件已保留。");
+        return;
+      }
       const reason = activeChatLocalAbortReason === "server-interrupt-request-failed"
         ? "服务端中断请求失败，仅停止浏览器本地接收；服务端 turn 可能仍在运行"
         : activeChatLocalAbortReason === "local-before-turn"
@@ -15263,12 +16825,7 @@ async function sendMessage({ replaceActive = false } = {}) {
       return;
     }
     if (!payload) {
-      addMessage({
-        author: "附件上传",
-        text: `上传失败：${error.message}`,
-        kind: "thought",
-        icon: "error-log",
-      });
+      composerNotice(error.message, true);
       return;
     }
     await reportChatDeliveryFailure(scope, payload, error);
@@ -15276,6 +16833,8 @@ async function sendMessage({ replaceActive = false } = {}) {
   } finally {
     if (scope.current()) clearChatStreamingMarkers();
     if (activeChatAbortController === abortController) {
+      if (pendingComposerSubmission === submission) pendingComposerSubmission = null;
+      clearComposerNotice("busy");
       activeChatTurnReadyResolve?.(activeServerTurnId);
       activeChatTurnReadyResolve = null;
       activeChatAbortController = null;
@@ -15299,6 +16858,7 @@ async function reportChatDeliveryFailure(scope, payload, error) {
   if (!error.rejected) {
     const receipt = await requestJson(window.CoolzhuChatDelivery.receiptUrl(payload)).catch(() => null);
     if (!scope.current()) return;
+    if (receipt?.run_id) acceptComposerSubmission(payload);
     message = receipt?.run_id
       ? "服务端已接收本轮消息，运行编号 " + receipt.run_id + "。请刷新查看进度。"
       : "无法确认服务端是否已接收本轮消息，请先刷新核对。未自动重发。";
@@ -15333,6 +16893,11 @@ async function interruptActiveChatTurn({ reason = "user", waitForDone = true } =
   const run = async () => {
     activeChatInterruptPending = true;
     let turnId = activeServerTurnId;
+    if (!turnId && !activeChatStreamPromise) {
+      activeChatLocalAbortReason = "local-before-turn";
+      controller.abort();
+      return { status: "local_only", outcome: "upload_cancelled" };
+    }
     if (!turnId && readyPromise) {
       let timer = null;
       const timeout = new Promise((resolve) => {
@@ -15400,9 +16965,21 @@ function triggerComposerSignalWave() {
   window.setTimeout(() => composer.classList.remove("signal-wave"), 460);
 }
 
+// 服务端接纳后再清空本次内容。上传或提交被拒绝时保留草稿。
+function acceptComposerSubmission(payload) {
+  const submission = pendingComposerSubmission;
+  if (!submission || submission.payload !== payload) return;
+  submission.accepted = true;
+  pendingComposerSubmission = null;
+  if (submission.realtime) return;
+  const input = document.querySelector('[data-role="message-input"]');
+  resetComposerSelection(input, submission);
+}
+
 async function streamChat(payload, { signal } = {}) {
   const scope = activeChatTurnScope;
   return window.CoolzhuChatDelivery.stream(payload, signal, event => {
+    if (event.event === "started" || event.event === "done") acceptComposerSubmission(payload);
     // 即使已切房，仍要唤醒等待 turn_id 的中断操作。
     if (event.event === "started" || scope.current()) handleChatStreamEvent(event);
   });
@@ -15569,9 +17146,8 @@ async function waitForRealtimeStreamingTtsOutcome(messageId) {
 }
 
 async function maybeAutoSpeakRealtimeReply(message) {
-  // 门控：实时语音模式 或 语音输入触发的本轮回复，都自动朗读。
-  const wantAuto = audioRealtimeAutoTtsEnabled || voiceInputAwaitingTts;
-  if (!wantAuto || (!audioRealtimeRunning && !audioRealtimeAwaitingReplyTts && !voiceInputAwaitingTts)) {
+  // 只在用户主动开启的实时语音模式中自动朗读。
+  if (!audioRealtimeAutoTtsEnabled || (!audioRealtimeRunning && !audioRealtimeAwaitingReplyTts)) {
     return;
   }
   if (!isSpeakableAssistantReplyForTts(message)) {
@@ -15582,14 +17158,12 @@ async function maybeAutoSpeakRealtimeReply(message) {
     const streamingOutcome = await waitForRealtimeStreamingTtsOutcome(messageId);
     if (streamingOutcome === "played") {
       audioRealtimeSpokenMessageIds.add(messageId);
-      voiceInputAwaitingTts = false;
       audioRealtimeAwaitingReplyTts = false;
       audioRealtimeResumeAfterTts = false;
       audioRealtimeAutoTtsEnabled = realtimeSessionRunning || audioRealtimeRunning;
       return;
     }
     if (streamingOutcome === "cancelled") {
-      voiceInputAwaitingTts = false;
       audioRealtimeAwaitingReplyTts = false;
       audioRealtimeResumeAfterTts = false;
       return;
@@ -15602,11 +17176,9 @@ async function maybeAutoSpeakRealtimeReply(message) {
   if (!text) {
     return;
   }
-  const wasVoiceInput = voiceInputAwaitingTts;
-  voiceInputAwaitingTts = false; // 本轮回复已认领朗读，避免后续消息重复
   try {
     await ttsSpeakText(text, {
-      source: wasVoiceInput ? "voice-input-auto" : "realtime-auto",
+      source: "realtime-auto",
       voice: selectedTtsVoice,
       segmented: true,
       // 增量流式播放失败时必须回落到可确认播放完成的普通 TTS。
@@ -15654,9 +17226,10 @@ async function sendMessageFallback(payload, scope) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
+  acceptComposerSubmission(payload);
   if (scope.current()) {
     for (const message of result.messages || []) {
-      if (shouldRenderCompletedMessage(message)) upsertMessage(message, { sessionId: scope.session_id });
+      if (shouldRenderCompletedMessage(message)) upsertMessage(message, { sessionId: message.session_id || scope.session_id });
       else window.CoolzhuChatExperience?.intercept(message);
     }
     window.CoolzhuChatExperience?.streamEvent("done", result);
@@ -15664,14 +17237,19 @@ async function sendMessageFallback(payload, scope) {
   return result;
 }
 
-function resetComposerSelection(input) {
-  if (input) {
+function resetComposerSelection(input, submission) {
+  if (submission.draft !== activeComposerDraft) return;
+  if (input && submission.version === activeComposerDraft.version) {
     input.value = "";
+    saveComposerDraft();
+    closeSlashPopover();
   }
-  clearComposerDraft();
-  clearComposerAttachments();
-  selectedMessageIds.clear();
-  document.querySelectorAll(".message.is-selected").forEach((node) => node.classList.remove("is-selected"));
+  releaseAttachments(activeComposerDraft, submission.attachments);
+  renderComposerAttachments();
+  for (const id of submission.references) selectedMessageIds.delete(id);
+  document.querySelectorAll(".message.is-selected").forEach(node => {
+    if (!selectedMessageIds.has(node.dataset.messageId)) node.classList.remove("is-selected");
+  });
   updateReferenceSelection();
 }
 
@@ -15710,7 +17288,10 @@ function renderAgentOptions(agents, activeIds) {
     label.append(` ${agent.name}`);
     container.append(label);
   });
+  renderChatRoster();
   updateAgentTriggerText();
+  const empty = document.querySelector('[data-role="chat-message-empty-state"][data-start]');
+  if (empty) renderChatMessageEmptyState(empty.parentElement);
 }
 
 function chatRecipientStorageKey(roomId = activeChatRoomId) {
@@ -15783,24 +17364,28 @@ function restoreAgentTargets(agents, fallbackIds = [], roomId = activeChatRoomId
   if (savedIds === null && roomId && selectedIds.length) persistAgentTargets(roomId);
 }
 
-function setSingleAgentTarget(agentId) {
+function setAgentTargets(ids) {
+  if (!activeChatRoomId || !ids.length || window.CoolzhuChatExperience?.changingEnvironment) return false;
+  const available = new Set(sendableTargets().map(target => target.id));
   const checkboxes = Array.from(document.querySelectorAll('[data-role="agent-targets"] input[type="checkbox"]'));
-  if (!checkboxes.some((checkbox) => checkbox.value === agentId && !checkbox.disabled)) return false;
+  if (ids.some(id => !available.has(id) || !checkboxes.some(box => box.value === id && !box.disabled))) return false;
   checkboxes.forEach((checkbox) => {
-    checkbox.checked = checkbox.value === agentId;
+    checkbox.checked = ids.includes(checkbox.value);
   });
   setAgentTargetWarning("");
   updateAgentTriggerText();
   persistAgentTargets(activeChatRoomId);
+  window.CoolzhuChatExperience?.recipientTargetsChanged(getSelectedAgentIds());
   return true;
 }
 
-// ── / 斜杠命令：/session 选会话并入发送对象、/clear 清屏、/delete 序号删消息 ──
+// 临时清屏只改变当前视图。清空和删除始终单独核对，不通过补全键执行。
 
 const SLASH_COMMANDS = [
   { name: "session", usage: "/session [会话名]", desc: "列出会话对象，选中并入发送名单" },
-  { name: "clear", usage: "/clear", desc: "清空当前聊天室全部消息" },
-  { name: "delete", usage: "/delete 序号", desc: "删除指定序号消息（#17 → /delete 17）" },
+  { name: "hide", usage: "/hide", desc: "清屏或恢复显示，不删除记录" },
+  { name: "delete", usage: "/delete 序号", desc: "预览并删除一条消息" },
+  { name: "clear", usage: "/clear", desc: "核对并清空全部消息与待办" },
 ];
 
 function sessionCandidates() {
@@ -15842,46 +17427,60 @@ function slashParse(value) {
   if (!match[2] && SLASH_COMMANDS.some((command) => command.name.startsWith(cmd))) {
     return { mode: "commands", cmd, arg };
   }
-  if (!match[2]) return { mode: "unknown", cmd, arg };
   return { mode: "unknown", cmd, arg };
 }
 
-// 当前聊天室可删序号：扫 run-meta 的 #N 角标，附正文预览。
+// 使用服务端消息索引，不能把分页位置、临时诊断行或隐藏的消息当作序号。
 function messageSeqEntries() {
-  const articles = [...(chatMessageList()?.querySelectorAll(".message[data-message-id]") || [])];
-  // insights 未回填 run-meta 的窗口期，视图从首条起（无更早分页）时可用 DOM 位次兜底序号；
-  // 分页窗口期不给序号，防止 `/delete N` 命中错位消息。
-  const positional = !messagePaging?.hasMore;
-  return articles.map((article, index) => {
-    const match = article.querySelector(".message-run-meta")?.textContent.match(/#(\d+)/);
-    const seq = match ? Number(match[1]) : positional ? index + 1 : null;
-    const preview = (article.querySelector(".message-content")?.textContent || "")
-      .trim()
-      .slice(0, 36);
-    return { seq, id: article.dataset.messageId, preview };
-  });
+  if (messagePaging.roomId !== activeChatRoomId) return [];
+  const entries = [];
+  for (const article of chatMessageList()?.querySelectorAll(".message[data-message-id]") || []) {
+    const match = article.querySelector(".message-run-meta")?.textContent.match(/^#([1-9]\d*)\b/);
+    if (!match || article.classList.contains("is-screen-hidden")) continue;
+    const content = (article.querySelector(".message-content")?.textContent || "").trim();
+    const author = article.querySelector("strong")?.textContent?.trim() || "";
+    const preview = content || (article.querySelector(".message-attachments") ? "附件消息" : "无文字内容");
+    entries.push({seq:match[1], id:article.dataset.messageId, preview, author});
+  }
+  return entries;
 }
 
-const slashState = { open: false, mode: null, items: [], active: 0 };
+function exactMessageEntry(arg) {
+  const seq = String(arg).replace(/^#/, "");
+  if (!/^[1-9]\d*$/.test(seq)) return null;
+  const entries = messageSeqEntries().filter(entry => entry.seq === seq);
+  return entries.length === 1 ? entries[0] : null;
+}
+
+const slashState = { open:false, value:"", items:[], active:0 };
 
 function assistPopover() {
   return document.querySelector('[data-role="composer-assist-popover"]');
 }
 
-function assistItem(label, hint, onPick) {
+function completeSlash(input, value) {
+  composerNotice("");
+  input.value = value;
+  input.setSelectionRange(value.length, value.length);
+  saveComposerDraft();
+  input.focus();
+  renderSlashPopover(input);
+}
+
+function assistItem(label, hint, completion, onPick) {
   const option = document.createElement("button");
   option.type = "button";
+  option.tabIndex = -1;
   option.className = "assist-item";
+  option.dataset.completion = completion || "";
   option.setAttribute("role", "option");
   const strong = document.createElement("b");
   strong.textContent = label;
   option.append(strong);
   if (hint) option.append(document.createTextNode(` ${hint}`));
-  // pointerdown 早于 blur，避免先失焦把弹层关掉。
-  option.addEventListener("pointerdown", (event) => {
-    event.preventDefault();
-    onPick();
-  });
+  option.addEventListener("pointerdown", event => event.preventDefault());
+  if (onPick) option.addEventListener("click", onPick);
+  else option.setAttribute("aria-disabled", "true");
   return option;
 }
 
@@ -15889,108 +17488,111 @@ function renderSlashPopover(input) {
   const pop = assistPopover();
   if (!pop) return;
   const parsed = slashParse(input.value);
-  if (!parsed) {
+  if (!parsed || composerComposing || activeChatAbortController) {
     closeSlashPopover();
     return;
   }
   const items = [];
   if (parsed.mode === "commands") {
-    for (const command of SLASH_COMMANDS.filter((c) => c.name.startsWith(parsed.cmd))) {
-      items.push(
-        assistItem(command.usage, command.desc, () => {
-          input.value = command.name === "clear" ? "/clear" : `/${command.name} `;
-          input.setSelectionRange(input.value.length, input.value.length);
-          renderSlashPopover(input);
-          input.focus();
-        }),
-      );
+    for (const command of SLASH_COMMANDS.filter(c => c.name.startsWith(parsed.cmd))) {
+      const value = `/${command.name}${["session","delete"].includes(command.name) ? " " : ""}`;
+      items.push(assistItem(command.usage, command.desc, value, () => completeSlash(input, value)));
     }
   } else if (parsed.mode === "session") {
     for (const agent of sessionMatches(parsed.arg)) {
-      items.push(
-        assistItem(agent.name || agent.display_name || agent.id, agent.model || "", () =>
-          applySessionPick(agent, input),
-        ),
-      );
+      const name = agent.name || agent.display_name || agent.id;
+      items.push(assistItem(name, agent.model || "", `/session ${name}`, () => applySessionPick(agent, input)));
     }
-    if (!items.length) {
-      items.push(assistItem("（无可选会话）", parsed.arg ? `「${parsed.arg}」无命中` : "", () => {}));
-    }
+    if (!items.length) items.push(assistItem("无可选会话", "请检查会话名称"));
   } else if (parsed.mode === "delete") {
     const arg = parsed.arg.replace(/^#/, "");
-    const entries = messageSeqEntries().filter(
-      (entry) => !arg || (entry.seq != null && String(entry.seq).includes(arg)),
-    );
+    const entries = messageSeqEntries().filter(entry => entry.seq.startsWith(arg));
+    entries.sort((a, b) => Number(b.seq === arg) - Number(a.seq === arg));
     for (const entry of entries.slice(0, 10)) {
-      items.push(
-        assistItem(entry.seq != null ? `#${entry.seq}` : "未编号", entry.preview, () =>
-          void runSlashDelete(entry, input),
-        ),
-      );
+      const value = `/delete ${entry.seq}`;
+      items.push(assistItem(`#${entry.seq}`, entry.preview.slice(0, 42), value, () => {
+        completeSlash(input, value);
+        void runSlashDelete(entry, input);
+      }));
     }
-    if (!entries.length) {
-      items.push(assistItem("（无可删序号）", arg ? `「${arg}」无命中` : "当前没有可删消息", () => {}));
-    }
+    if (!items.length) items.push(assistItem("未找到对应序号", "请核对已显示的消息编号"));
   } else if (parsed.mode === "clear") {
-    items.push(
-      assistItem("/clear", "确认清空当前聊天室全部消息", () => void runSlashClear(input)),
-    );
+    items.push(assistItem("/clear", "核对后永久删除当前聊天室记录", "/clear", () => void runSlashClear(input)));
+  } else if (parsed.mode === "hide") {
+    items.push(assistItem("/hide", "暂时隐藏或恢复消息，保留全部记录", "/hide", () => {
+      if (parsed.arg) return composerNotice("清屏请直接输入 /hide");
+      consumeSlash(input);
+      toggleChatView();
+    }));
   } else {
-    items.push(assistItem(`/${parsed.cmd}`, "未识别命令 · Enter 按原文发送", () => {}));
+    items.push(assistItem(`/${parsed.cmd}`, "未识别命令 · Enter 按原文发送"));
   }
+  if (slashState.value !== input.value) slashState.active = 0;
   slashState.open = true;
-  slashState.mode = parsed.mode;
+  slashState.value = input.value;
   slashState.items = items;
   slashState.active = Math.min(slashState.active, Math.max(0, items.length - 1));
-  items.forEach((node, index) =>
-    node.classList.toggle("is-active", index === slashState.active && parsed.mode !== "unknown"),
-  );
   pop.replaceChildren(...items);
   pop.hidden = false;
   input.setAttribute("aria-expanded", "true");
+  highlightSlashItem(input);
+}
+
+function highlightSlashItem(input) {
+  slashState.items.forEach((node, index) => {
+    node.id = `composer-option-${index}`;
+    const selected = index === slashState.active && node.getAttribute("aria-disabled") !== "true";
+    node.classList.toggle("is-active", selected);
+    node.setAttribute("aria-selected", String(selected));
+    if (selected) input.setAttribute("aria-activedescendant", node.id);
+  });
 }
 
 function closeSlashPopover() {
   const pop = assistPopover();
-  slashState.open = false;
-  slashState.mode = null;
-  slashState.items = [];
+  Object.assign(slashState, { open:false, value:"", items:[], active:0 });
   if (pop) pop.hidden = true;
-  document.querySelector('[data-role="message-input"]')?.setAttribute("aria-expanded", "false");
+  const input = document.querySelector('[data-role="message-input"]');
+  input?.setAttribute("aria-expanded", "false");
+  input?.removeAttribute("aria-activedescendant");
+}
+
+function chooseSlashItem(input, parsed) {
+  if (parsed.mode === "delete") {
+    const entry = exactMessageEntry(parsed.arg);
+    if (entry) void runSlashDelete(entry, input);
+    else composerNotice("请输入完整、已显示的消息序号，例如 /delete 17。", true);
+    return;
+  }
+  if (parsed.mode === "clear") { void runSlashClear(input); return; }
+  slashState.items[slashState.active]?.click();
 }
 
 function slashHandleKeydown(input, event) {
-  if (!slashState.open) return false;
+  if (!slashState.open || !slashState.items.length) return;
   const count = slashState.items.length;
-  if (!count) return false;
   if (event.key === "ArrowDown" || event.key === "ArrowUp") {
     event.preventDefault();
     slashState.active = (slashState.active + (event.key === "ArrowDown" ? 1 : -1) + count) % count;
-    assistPopover()
-      ?.querySelectorAll(".assist-item")
-      .forEach((node, index) => node.classList.toggle("is-active", index === slashState.active));
-    return true;
-  }
-  if (event.key === "Enter" || event.key === "Tab") {
-    // 未识别命令不吃 Enter，让原文照常发送。
-    if (slashState.mode === "unknown") return false;
+    highlightSlashItem(input);
+    slashState.items[slashState.active]?.scrollIntoView({ block:"nearest" });
+  } else if (event.key === "Tab" && !event.shiftKey) {
+    const value = slashState.items[slashState.active]?.dataset.completion;
+    if (!value) return;
     event.preventDefault();
-    if (slashState.mode === "delete" && slashState.items.length) {
-      // Enter 优先精确序号，其次当前高亮项。
-      const arg = (slashParse(input.value)?.arg || "").replace(/^#/, "");
-      const exact = slashState.items.find((node) => node.querySelector("b")?.textContent === `#${arg}`);
-      (exact || slashState.items[slashState.active]).dispatchEvent(new Event("pointerdown", { bubbles: true }));
-    } else {
-      slashState.items[slashState.active].dispatchEvent(new Event("pointerdown", { bubbles: true }));
-    }
-    return true;
-  }
-  if (event.key === "Escape") {
+    if (value === input.value) closeSlashPopover();
+    else completeSlash(input, value);
+  } else if (event.key === "Escape") {
     event.preventDefault();
+    event.stopPropagation();
     closeSlashPopover();
-    return true;
   }
-  return false;
+}
+
+function consumeSlash(input) {
+  input.value = "";
+  closeSlashPopover();
+  saveComposerDraft();
 }
 
 function applySessionPick(agent, input) {
@@ -16012,58 +17614,122 @@ function applySessionPick(agent, input) {
   saveComposerDraft();
 }
 
-function slashStatusNote(text) {
-  const label = document.querySelector('[data-role="chat-activity-label"]');
-  if (label) label.textContent = text;
+function restoreChatView() {
+  chatMessageList()?.querySelectorAll(".is-screen-hidden").forEach(node => node.classList.remove("is-screen-hidden"));
+  updateChatViewButton();
 }
 
-async function runSlashClear(input) {
-  const room = activeChatRoomId;
-  input.value = "";
-  closeSlashPopover();
-  saveComposerDraft();
-  if (!room) {
-    slashStatusNote("当前没有打开的聊天室");
+function updateChatViewButton() {
+  const button = actionButtons.get("chat-view-toggle");
+  if (!button) return;
+  const count = chatMessageList()?.querySelectorAll(".message.is-screen-hidden").length || 0;
+  button.textContent = count ? `恢复 ${count} 条` : "清屏";
+  button.title = count ? "恢复暂时隐藏的记录" : "暂时隐藏已显示的消息，随时可以恢复";
+  button.setAttribute("aria-pressed", String(count > 0));
+}
+
+function toggleChatView() {
+  const list = chatMessageList();
+  const button = actionButtons.get("chat-view-toggle");
+  if (!list || !button) return;
+  if (button.getAttribute("aria-pressed") === "true") {
+    restoreChatView();
+    list.scrollTop = list.scrollHeight;
+    composerNotice("已恢复显示聊天记录。");
     return;
   }
+  if (activeChatAbortController) return composerNotice("请等当前回复结束后再清屏。");
+  const messages = list.querySelectorAll(".message");
+  if (!messages.length) return composerNotice("还没有可隐藏的消息。");
+  messages.forEach(node => node.classList.add("is-screen-hidden"));
+  selectedMessageIds.clear();
+  messages.forEach(node => node.classList.remove("is-selected"));
+  updateReferenceSelection();
+  updateChatViewButton();
+  composerNotice("已暂时隐藏旧消息，聊天记录和模型上下文保留。");
+}
+
+let slashReviewPending = false;
+
+async function reviewChatDeletion(input, entry = null) {
+  if (slashReviewPending || activeChatAbortController || window.CoolzhuChatExperience?.changingEnvironment) return;
+  const room = activeChatRoomId, draft = activeComposerDraft, scope = projectRequestScope();
+  const parsed = slashParse(input.value);
+  if (!room || !draft || !parsed) return;
+  if (!entry && (parsed.mode !== "clear" || parsed.arg)) {
+    composerNotice("清空记录请单独输入 /clear，临时清屏请使用 /hide。", true);
+    return;
+  }
+  const version = draft.version;
+  const current = () => room === activeChatRoomId && draft === activeComposerDraft
+    && version === draft.version && projectRequestScopeCurrent(scope) && !activeChatAbortController;
+  const sameEntry = () => {
+    const target = parsed.mode === "delete" && exactMessageEntry(parsed.arg);
+    return target && target.id === entry.id && target.preview === entry.preview && target.author === entry.author;
+  };
+  slashReviewPending = true;
+  closeSlashPopover();
   try {
-    const response = await requestJson(
-      `/api/chat/rooms/${encodeURIComponent(room)}/messages`,
-      { method: "DELETE" },
-    );
-    // 走正规全量重载：丢弃在途旧读、重渲染、重新激活 SSE，避免被历史同步复活旧消息。
+    const path = `/api/chat/rooms/${encodeURIComponent(room)}`;
+    let endpoint, title, description, details, action;
+    if (entry) {
+      if (!sameEntry()) return composerNotice("消息序号已变化，请重新核对。", true);
+      const name = chatRoomRegistry.rooms.find(item => item.id === room)?.name || room;
+      title = `删除「${name}」中的 #${entry.seq}？`;
+      description = "此操作无法撤销。关联的衍生记忆和不再被引用的附件也会清理。";
+      details = [`${entry.author || "消息"} · #${entry.seq}\n${entry.preview.slice(0, 500)}${entry.preview.length > 500 ? "…" : ""}`];
+      endpoint = `${path}/messages/${encodeURIComponent(entry.id)}`;
+      action = "删除这条消息";
+    } else {
+      const impact = await requestJson(`${path}/impact`);
+      if (!current()) return;
+      details = reviewedRoomDetails(impact, room);
+      if (!impact.affected_messages && !impact.affected_todos) {
+        return composerNotice("当前聊天室没有需要清空的消息或待办。");
+      }
+      title = `清空「${impact.room_name}」的全部记录？`;
+      description = "保留聊天室，删除下列内容后无法撤销。只想暂时隐藏旧消息时，请取消并选择「清屏」。";
+      endpoint = `${path}/messages?revision=${encodeURIComponent(impact.clear_revision)}`;
+      action = "永久清空记录";
+    }
+    if (!await confirmConsoleAction(title, description, details, action, { destructive: true })) return;
+    if (!current() || (entry && !sameEntry())) {
+      if (activeComposerDraft === draft) composerNotice("当前内容已变化，未执行删除。", true);
+      return;
+    }
+    const response = await requestJson(endpoint, { method: "DELETE" });
+    if (draft !== activeComposerDraft || !projectRequestScopeCurrent(scope)) return;
+    if (draft.version === version) consumeSlash(input);
     await loadChatRoomMessages(room);
-    await refreshActiveBeads();
-    // /clear 已连带清空房间任务清单：同房间 roomChanged 会短路，这里兜底刷新徽标。
+    if (draft !== activeComposerDraft || !projectRequestScopeCurrent(scope)) return;
     window.CoolzhuChatExperience?.todosRefresh?.();
-    const deleted = response?.report?.deleted_messages ?? 0;
-    slashStatusNote(`已清空 ${deleted} 条消息`);
+    composerNotice(entry ? `已删除 #${entry.seq}` : `已清空 ${response?.report?.deleted_messages ?? 0} 条消息和本聊待办`);
+    void refreshActiveBeads().catch(error => console.warn("记忆刷新失败", error));
   } catch (error) {
-    slashStatusNote(`清空失败：${error.message}`);
+    if (draft === activeComposerDraft && projectRequestScopeCurrent(scope)) composerNotice(error.message, true);
+  } finally {
+    slashReviewPending = false;
   }
 }
 
-async function runSlashDelete(entry, input) {
-  const room = activeChatRoomId;
-  input.value = "";
-  closeSlashPopover();
-  saveComposerDraft();
-  if (!room || !entry?.id) {
-    slashStatusNote("当前没有打开的聊天室");
-    return;
+function runSlashClear(input) {
+  return reviewChatDeletion(input);
+}
+
+function runSlashDelete(entry, input) {
+  return reviewChatDeletion(input, entry);
+}
+
+function updateRoomCreateButton() {
+  const button = actionButtons.get("chat-room-new");
+  const limit = chatRoomRegistry.max_rooms;
+  const full = Number.isInteger(limit) && limit > 0 && chatRoomRegistry.rooms.length >= limit;
+  if (button) {
+    button.disabled = full;
+    button.title = full ? `已达 ${limit} 个聊天室的上限` : "新建聊天室";
+    button.setAttribute("aria-label", button.title);
   }
-  try {
-    await requestJson(
-      `/api/chat/rooms/${encodeURIComponent(room)}/messages/${encodeURIComponent(entry.id)}`,
-      { method: "DELETE" },
-    );
-    // 与 deleteSelectedMessages 同一条重载路径：防 SSE 在途读复活，顺带刷新序号与衍生 beads。
-    await loadChatRoomMessages(room);
-    await refreshActiveBeads();
-    slashStatusNote(entry.seq != null ? `已删除 #${entry.seq}` : "已删除消息");
-  } catch (error) {
-    slashStatusNote(`删除失败：${error.message}`);
-  }
+  return full;
 }
 
 function renderChatRoomList(rooms, activeId) {
@@ -16079,28 +17745,30 @@ function renderChatRoomList(rooms, activeId) {
     })
     : availableRooms;
   list.replaceChildren();
+  const full = updateRoomCreateButton();
   const countNode = document.querySelector('[data-role="chat-room-count"]');
   if (countNode) {
-    countNode.textContent = `${availableRooms.length} 个会话`;
+    countNode.textContent = query ? `匹配 ${filteredRooms.length} / ${availableRooms.length}`
+      : full ? `${availableRooms.length} 个 · 已满` : `${availableRooms.length} 个`;
   }
   if (!filteredRooms.length) {
     const empty = document.createElement("div");
     empty.className = "chat-room-list-empty";
-    empty.setAttribute("role", "option");
-    empty.setAttribute("aria-disabled", "true");
+    empty.setAttribute("role", "listitem");
     empty.textContent = query ? "没有匹配的聊天室" : "暂无聊天室";
     list.append(empty);
     return;
   }
   filteredRooms.forEach((room) => {
+    const row = document.createElement("div");
+    row.className = "chat-room-row";
+    row.setAttribute("role", "listitem");
     const option = document.createElement("button");
     option.type = "button";
     option.className = "session-option chat-room-nav-item";
     option.dataset.roomId = room.id;
     option.title = room.name || room.id;
-    option.setAttribute("role", "option");
-    option.tabIndex = 0;
-    option.setAttribute("aria-selected", String(room.id === activeId));
+    if (room.id === activeId) option.setAttribute("aria-current", "true");
     option.classList.toggle("is-active", room.id === activeId);
     const icon = document.createElement("img");
     icon.src = "./assets/icons-wuxia/chat.svg";
@@ -16109,33 +17777,88 @@ function renderChatRoomList(rooms, activeId) {
     const label = document.createElement("span");
     label.textContent = room.name || room.id;
     option.append(icon, label);
-    list.append(option);
+    const draft = readComposerDraft(room.id);
+    if (room.id === activeId || draft.text || draft.attachments.length || draft.missing) {
+      const badge = document.createElement("small");
+      badge.textContent = room.id === activeId ? "当前" : "草稿";
+      option.append(badge);
+    }
+    const manage = document.createElement("button");
+    manage.type = "button";
+    manage.dataset.manageRoom = room.id;
+    manage.title = `管理「${room.name || room.id}」`;
+    manage.setAttribute("aria-label", manage.title);
+    manage.setAttribute("aria-haspopup", "dialog");
+    manage.textContent = "…";
+    row.append(option, manage);
+    list.append(row);
   });
 }
 
 let chatRoomActivationQueue = Promise.resolve();
-async function openSelectedChatRoom() {
-  closeTopChatPermissions(); document.querySelector(".chat-room-diagnostics-modal")?.remove();
-  const room=activeChatRoomId, scope=projectRequestScope(), serial=++chatRoomSwitchSerial;
-  if (!room) return;
-  const started=performance.now();
-  renderChatRoomList(chatRoomRegistry.rooms,room);
-  updateChatRoomTrigger(chatRoomRegistry.rooms.find(item=>item.id===room)?.name || "加载中…");
-  taskRenderFullAccessStatus({room_id:room,loading:true}); clearStaleApprovalForActiveScope();
-  restoreComposerDraft(room);
-  const current=()=>serial===chatRoomSwitchSerial && room===activeChatRoomId && projectRequestScopeCurrent(scope);
+async function openSelectedChatRoom(room) {
+  if (!room || activeChatAbortController || !chatRoomRegistry.rooms.some(item => item.id === room)) return false;
+  const scope = projectRequestScope(), serial = ++chatRoomSwitchSerial;
+  const current = () => serial === chatRoomSwitchSerial && projectRequestScopeCurrent(scope);
+  const started = performance.now();
+  closeTopChatPermissions();
+  document.querySelector(".chat-room-diagnostics-modal")?.remove();
+  // 服务器接纳前，原来的房间、记录、草稿和收件人必须仍然指向同一处。
   try {
-    const activation=chatRoomActivationQueue.catch(()=>{}).then(()=>current() ? requestJson(`/api/chat/rooms/${encodeURIComponent(room)}/activate`,{method:"POST"}) : null);
-    chatRoomActivationQueue=activation;
-    const result=await activation;
-    if(!current() || !result)return;
-    updateChatRoomTrigger(result.room.name);
-    restoreAgentTargets(sendableTargets(),agentRegistry.active_agent_ids,room);
-    await Promise.allSettled([loadChatRoomMessages(room),refreshFullAccessStatus(),refreshChatRoomDiagnosticsPreferences(),refreshPendingApprovals(),refreshFusionTasks(room)]);
-    if(current()) console.debug("[room-switch]",{room,ready_ms:Math.round(performance.now()-started)});
-  } catch(error) {
-    if(current()) { taskRenderFullAccessStatus({room_id:room,error:error.message}); addMessage({author:"聊天室",text:`加载失败：${error.message}。再次选择此聊天室可重试。`,kind:"thought",icon:"error-log"}); }
+    const activation = chatRoomActivationQueue.catch(() => {}).then(() =>
+      current() ? requestJson(`/api/chat/rooms/${encodeURIComponent(room)}/activate`, { method: "POST" }) : null);
+    chatRoomActivationQueue = activation;
+    const result = await activation;
+    if (!current()) return false;
+    if (result?.room?.id !== room) throw new Error("服务端未确认所选聊天室");
+    if (!await showActiveChatRoom(result.room, "聊天室已切换") || !current()) return false;
+    console.debug("[room-switch]", { room, ready_ms: Math.round(performance.now() - started) });
+    return true;
+  } catch (error) {
+    if (current()) window.CoolzhuChatExperience.report(`切换聊天室失败：${error.message}`);
+    return false;
   }
+}
+
+// 首次载入、新建、切换及删除后的接替房间共用同一条路径。服务器已确认的变更不因读取记录失败而撤销。
+async function showActiveChatRoom(active, outcome = "") {
+  const scope = projectRequestScope(), serial = chatRoomSwitchSerial;
+  const id = active?.id ?? null;
+  const changed = activeChatRoomId !== id;
+  activeChatRoomId = id;
+  chatRoomRegistry.active_room_id = id;
+  closeTopChatPermissions();
+  taskRenderFullAccessStatus(id ? { room_id: id, loading: true } : {});
+  clearStaleApprovalForActiveScope();
+  if (changed || !id) {
+    const handoff = document.querySelector(".handoff-modal");
+    if (handoff) closeTaskChainModal(handoff);
+    chatRoster = { room_id: id, members: [] };
+    chatHandoffs = [];
+    clearChatMessagesUi(id ? "正在载入聊天记录…" : null);
+  }
+  restoreComposerDraft(id);
+  restoreAgentTargets(id ? sendableTargets() : [], id ? agentRegistry.active_agent_ids : [], id);
+  renderChatRoomList(chatRoomRegistry.rooms, id);
+  renderTaskScheduleRoomOptions();
+  updateChatRoomTrigger(active?.name || "暂无聊天室");
+  if (changed && ["skills","plugin-market"].includes(chatToolWindowId)) void refreshQuickCatalogWindow(chatToolWindowId);
+  if (!id) {
+    window.CoolzhuChatExperience?.roomChanged?.(null);
+    window.CoolzhuChatExperience?.todosRefresh?.();
+  }
+  const [history] = await Promise.allSettled([
+    id ? loadChatRoomMessages(id) : null, refreshFullAccessStatus(), refreshChatRoomDiagnosticsPreferences(),
+    refreshPendingApprovals(), refreshFusionTasks(id),
+  ]);
+  if (!projectRequestScopeCurrent(scope) || serial !== chatRoomSwitchSerial || id !== activeChatRoomId) return false;
+  void terminalWindowRestore();
+  if (history.status === "rejected") {
+    renderChatMessageEmptyState(chatMessageList(), "记录加载失败", "当前聊天室和草稿都已保留。");
+    composerNotice(`${outcome ? outcome + "，" : ""}「${active.name}」的记录加载失败。${history.reason?.message || "请重试"}`, true);
+    return false;
+  }
+  return true;
 }
 
 function iconForMessage(message) {
@@ -16393,204 +18116,340 @@ async function showToolDetailModal(toolId) {
   document.body.append(overlay);
 }
 
-function localModeLabel(mode) {
-  return (
-    { chat: "本地文本推理", vision: "视觉(UI-DETR/ShowUI)", mixed: "混合", off: "全部关闭" }[mode] ||
-    mode ||
-    "未知"
-  );
-}
+// 本地服务面板独立于聊天会话和工具目录。只有后端确认的状态才会改变开关。
+let localModelsPanel = null;
 
-function appendLocalModelsMessage(host, message, isError = false) {
-  if (!host || !message) {
-    return;
-  }
-  host.querySelectorAll(".local-models-message.is-live").forEach((node) => node.remove());
-  const node = document.createElement("div");
-  node.className = `local-models-message is-live${isError ? " is-error" : ""}`;
-  node.textContent = message;
-  host.append(node);
-}
-
-async function pollLocalModelsMode(requestedMode, initialStatus = null) {
-  let status = initialStatus;
-  const deadline = Date.now() + 45_000;
-  while (Date.now() < deadline) {
-    const host = document.querySelector('[data-role="local-models"]');
-    status = await requestJson("/api/local-models/status");
-    // `off` **不是**"立即完成"：它是目标状态，不证明排空通过。必须等后端把它如实呈现为
-    // 当前模式（`shutdown_incomplete` 时后端根本不会关闭，因此这里也就等不到 off）。
-    if (status.active_mode === requestedMode) {
-      await renderLocalModelsSwitch(status);
-      return status;
-    }
-    appendLocalModelsMessage(
-      host,
-      `切换请求已发送，当前仍为 ${localModeLabel(status.active_mode)}，继续等待 ${localModeLabel(requestedMode)}…`,
-    );
-    await delay(2_000);
-  }
-  await renderLocalModelsSwitch(status);
-  appendLocalModelsMessage(
-    document.querySelector('[data-role="local-models"]'),
-    `切换请求已发送，但 ${localModeLabel(requestedMode)} 尚未就绪，请查看服务日志或稍后刷新。`,
-    true,
-  );
-  return status;
-}
-
-// 本地模型服务开关：chat / vision / off + 实时服务状态。
-async function renderLocalModelsSwitch(prefetchedStatus = null) {
+function renderLocalModelsSwitch() {
   const host = document.querySelector('[data-role="local-models"]');
-  if (!host) {
-    return;
+  if (!host) return;
+  if (!localModelsPanel) localModelsPanel = createLocalModelsPanel(host);
+  localModelsPanel.show("chat");
+  return localModelsPanel.refresh();
+}
+
+function localModelSummary(status) {
+  const services = status?.services || [];
+  const chat = services.find(item => item.role === "chat");
+  const vision = services.filter(item => ["showui","uidetr"].includes(item.role));
+  const active = item => Boolean(item?.running || item?.managed || item?.listening);
+  const external = item => active(item) && !item.managed;
+  const chatOn = active(chat);
+  const visionOn = vision.some(active);
+  const file = status?.model_path || "";
+  return {
+    chat, chatOn, visionOn, file,
+    externalChat: Boolean(external(chat)),
+    externalVision: vision.some(external),
+    vision, external, active,
+    canStart: Boolean(status?.model_path_exists && /\.gguf$/i.test(file)),
+    endpoint: chat?.port ? `http://127.0.0.1:${chat.port}/v1` : "",
+  };
+}
+
+function localModeReached(mode, status) {
+  const info = localModelSummary(status);
+  switch (mode) {
+    case "chat": return Boolean(info.chat?.running);
+    case "stop-chat": return !info.chatOn;
+    case "uidetr": case "showui": return info.vision.some(item => item.role === mode && item.running);
+    case "stop-uidetr": case "stop-showui": return info.vision.some(item => "stop-" + item.role === mode && !item.managed);
+    case "off": return status.active_mode === "off" && !info.chatOn && !info.visionOn;
+    default: return false;
   }
-  let status = prefetchedStatus;
-  try {
-    status = status || await requestJson("/api/local-models/status");
-  } catch (error) {
-    const inventoryStatus = bindings.get("tools.localModel");
-    if (inventoryStatus) {
-      inventoryStatus.textContent = "异常";
-      inventoryStatus.classList.remove("is-online");
-      inventoryStatus.classList.add("is-offline");
+}
+
+function createLocalModelsPanel(host) {
+  const field = name => host.querySelector(`[data-lm="${name}"]`);
+  const input = host.querySelector('[data-role="local-model-path"]');
+  const toggle = field("toggle");
+  const inventory = bindings.get("tools.localModel");
+  const pages = {chat:"coolzhu-model", vision:"视觉工具", memory:"记忆设置"};
+  const actions = {
+    chat: "启动文本服务", "stop-chat": "停止文本服务",
+    uidetr: "启动元素检测", "stop-uidetr": "停止元素检测",
+    showui: "启动界面定位", "stop-showui": "停止界面定位",
+  };
+  let scope = projectRequestScope();
+  let status = null;
+  let busy = "";
+  let serial = 0;
+  let saved = "";
+  const dirty = () => input.value.trim() !== saved;
+  const current = ticket => ticket === serial && projectRequestScopeCurrent(scope);
+
+  function show(page) {
+    if (!pages[page]) return;
+    field("name").textContent = pages[page];
+    host.querySelectorAll("[data-lm-page]").forEach(section => { section.hidden = section.dataset.lmPage !== page; });
+    host.querySelectorAll("[data-lm-tab]").forEach(button => {
+      button.setAttribute("aria-pressed", String(button.dataset.lmTab === page));
+    });
+    host.scrollTop = 0;
+  }
+  host.querySelectorAll("[data-lm-tab]").forEach(button => button.addEventListener("click", () => {
+    show(button.dataset.lmTab);
+    if (!busy) void run("refresh");
+  }));
+
+  function paintVision(info, locked) {
+    for (const role of ["showui","uidetr"]) {
+      const item = info.vision.find(service => service.role === role);
+      const external = info.external(item);
+      const other = info.vision.find(service => service.role !== role);
+      const blocked = info.externalChat || (!status?.concurrent_vision && info.external(other));
+      const state = field(role + "-state");
+      const button = field(role);
+      const stopping = busy === "stop-" + role;
+      const active = Boolean(item?.managed);
+      button.disabled = locked || !item || external || (!active && (blocked || Boolean(item.issue)));
+      button.setAttribute("aria-checked", String(active || Boolean(item?.running)));
+      field(role + "-label").textContent = stopping ? "停止中…" : busy === role ? "启动中…"
+        : external ? "外部管理" : active ? "停止服务" : "启动服务";
+      state.textContent = !item ? "状态未知" : item.running ? (external ? "外部运行" : "已就绪")
+        : external ? "端口占用" : active ? "未就绪" : item.issue ? "不可启动" : "未启动";
+      state.dataset.tone = item?.running ? "ready" : item?.issue || active ? "warn" : "";
+      field(role + "-info").textContent = item ? [item.model, item.issue && !active ? "" : item.port].filter(Boolean).join(" · ") : "";
+      field(role + "-hint").textContent = !item ? "请刷新状态。" : item.issue
+        || (external ? "此服务由外部程序管理。" : active && !item.running ? "进程已登记，等待模型就绪。"
+          : !active && blocked ? "请先在原程序中停止互斥的外部服务。"
+          : role === "showui" ? "根据截图和文字描述查找目标位置。" : "识别界面中的控件并返回边界。");
     }
-    host.replaceChildren();
-    const title = document.createElement("div");
-    title.className = "local-models-title";
-    title.textContent = "本地模型服务";
-    host.append(title);
-    appendLocalModelsMessage(host, `状态加载失败：${error.message}`, true);
-    return;
+    field("policy").textContent = !status ? "" : status.concurrent_vision
+      ? "允许两个视觉工具同时运行。启动前会确认是否停止本地聊天服务。"
+      : "当前仅允许一个本地模型运行。切换前会列出需停止的服务。";
   }
-  const inventoryStatus = bindings.get("tools.localModel");
-  if (inventoryStatus) {
-    const online = Boolean(status && status.active_mode && status.active_mode !== "off");
-    inventoryStatus.textContent = online ? "在线" : "未启用";
-    inventoryStatus.classList.toggle("is-online", online);
-    inventoryStatus.classList.toggle("is-offline", !online);
+
+  function paintMemory(data) {
+    const state = field("memory-state");
+    const labels = {disabled:"未启用", unverified:"未验证", available:"可用", degraded:"已降级"};
+    const hints = {
+      disabled: "当前工程未启用语义记忆。",
+      unverified: "本次运行还没有嵌入请求，首次使用语义记忆后可查看结果。",
+      available: "最近一次嵌入请求成功。",
+      degraded: `最近一次嵌入请求失败，已改用本地词袋向量（${data?.fallback}）。等待 60 秒后，下一次请求会自动重试。`,
+    };
+    state.textContent = labels[data?.state] || "状态未知";
+    state.dataset.tone = data?.state === "available" ? "ready" : data?.state === "degraded" ? "warn" : "";
+    field("memory-model").textContent = data?.model || "—";
+    field("memory-endpoint").textContent = data?.endpoint || "—";
+    field("memory-time").textContent = data?.last_request_ms ? new Date(data.last_request_ms).toLocaleString("zh-CN") : "—";
+    field("memory-hint").textContent = hints[data?.state] || "请刷新状态。";
   }
-  host.replaceChildren();
 
-  const title = document.createElement("div");
-  title.className = "local-models-title";
-  title.textContent = "本地模型服务（8GB 显存单活跃）";
-  if (status) {
-    const cur = document.createElement("b");
-    cur.textContent = `当前：${localModeLabel(status.active_mode)}`;
-    title.append(cur);
+  function notice(message = "", error = false, detail = "") {
+    field("response").hidden = !message;
+    field("notice").textContent = message;
+    field("response").classList.toggle("is-error", error);
+    field("report").hidden = !detail || detail === "ok" || detail === message;
+    field("report").open = false;
+    field("report-text").textContent = detail;
   }
-  host.append(title);
 
-  const pathRow = document.createElement("div");
-  pathRow.className = "local-model-path-row";
-  const pathInput = document.createElement("input");
-  pathInput.type = "text";
-  pathInput.className = "local-model-path-input";
-  pathInput.setAttribute("data-role", "local-model-path");
-  pathInput.placeholder = "选择 .gguf 本地模型文件";
-  pathInput.value = status?.model_path || "";
-  pathInput.title = pathInput.value;
-  pathInput.classList.toggle("is-missing", Boolean(pathInput.value) && !status?.model_path_exists);
+  function paint() {
+    const info = localModelSummary(status);
+    const { chat, chatOn, visionOn, externalChat, externalVision, canStart } = info;
+    const changed = dirty();
+    const path = input.value.trim();
+    const valid = /\.gguf$/i.test(path);
+    const locked = Boolean(busy) || !status;
+    const changing = busy === "chat" || busy === "stop-chat";
+    const label = !status ? (busy ? "检查中" : "状态未知")
+      : chat.running ? (externalChat ? "外部运行" : "运行中") : chatOn ? "未就绪" : "未启动";
+    field("state").textContent = label;
+    host.dataset.state = !status ? "unknown" : chat.running ? "running" : chatOn ? "pending" : "off";
+    host.setAttribute("aria-busy", String(Boolean(busy)));
+    if (inventory) {
+      inventory.textContent = label;
+      inventory.classList.toggle("is-online", Boolean(chat?.running));
+      inventory.classList.toggle("is-offline", !chat?.running);
+    }
+    field("state").dataset.tone = chat?.running ? "ready" : chatOn ? "warn" : "";
+    field("chat-info").textContent = "本地文本推理" + (chat?.port ? ` · ${chat.port}` : "");
+    toggle.setAttribute("aria-checked", String(chatOn));
+    toggle.disabled = locked || externalChat || (!chatOn && (!canStart || changed || externalVision));
+    field("toggle-label").textContent = changing ? (busy === "chat" ? "启动中…" : "停止中…")
+      : externalChat ? "外部管理" : chatOn ? "停止服务" : "启动服务";
+    field("guidance").textContent = !status ? (busy ? "正在读取本地服务状态…" : "请刷新状态后再操作。")
+      : externalChat ? "此服务由外部程序管理，请在原程序中停止。"
+      : chatOn ? (chat.running ? "收起面板不会停止服务。" : "已登记的实例尚未就绪，请刷新状态或停止后重试。")
+      : externalVision ? "外部视觉服务正在运行，请在原程序中停止后刷新。"
+      : changed ? "请先保存或撤销路径更改。"
+      : !canStart ? (saved ? "已保存的文件不可用，请重新选择 GGUF 文件。" : "先选择并保存 GGUF 文件，即可启动。")
+      : visionOn ? "启动前会请你确认是否停止视觉服务。" : "启动后可在模型会话中使用下方接口地址。";
 
-  const pickButton = document.createElement("button");
-  pickButton.type = "button";
-  pickButton.className = "mini-button";
-  pickButton.textContent = "选择文件";
-  pickButton.addEventListener("click", async () => {
-    pickButton.disabled = true;
+    input.disabled = locked;
+    input.title = input.value;
+    input.setAttribute("aria-invalid", String(changed && !valid));
+    // 路径框在窄栏会省略尾部，单独显示文件名以便核对模型版本。
+    const filename = path.split(/[\\/]/).pop();
+    field("file-name").textContent = filename;
+    field("file-name").hidden = !valid || filename === path;
+    field("refresh").disabled = Boolean(busy);
+    field("pick").disabled = locked;
+    field("pick").textContent = busy === "pick" ? "选择中…" : "选择文件";
+    field("save").disabled = locked || !changed || !valid;
+    field("save").textContent = busy === "save" ? "保存中…" : "保存路径";
+    field("undo").hidden = !changed;
+    field("undo").disabled = locked;
+    field("file-state").textContent = changed ? "未保存" : !status ? "" : !saved ? "未配置" : canStart ? "文件可用" : "文件不可用";
+    field("path-hint").textContent = changed && !valid ? "请输入以 .gguf 结尾的文件路径。"
+      : chatOn ? "保存仅更新当前工程的配置，下次启动时生效。" : "仅保存到当前工程，不会自动启动。";
+    field("endpoint").textContent = info.endpoint || "—";
+    field("copy").disabled = !info.endpoint || Boolean(busy);
+    paintVision(info, locked);
+    paintMemory(status?.memory);
+  }
+
+  function receive(next, replaceDraft = false) {
+    if (!Array.isArray(next?.services) || !next.services.some(item => item.role === "chat")) {
+      throw new Error("无法识别本地服务状态，请重新刷新。");
+    }
+    if (scope.workspace && next.workspace && scope.workspace !== next.workspace) {
+      throw new Error("工程已切换，请重新打开本地模型。");
+    }
+    const keep = !replaceDraft && dirty();
+    status = next;
+    saved = next.model_path || "";
+    if (!keep) input.value = saved;
+    paint();
+  }
+
+  // 只等待用户选定的服务，避免另一个未启用的视觉工具阻塞完成提示。
+  async function pollLocalModelsMode(mode, ticket, switched) {
+    const deadline = Date.now() + 45_000;
+    while (!localModeReached(mode, status) && Date.now() < deadline) {
+      notice(`正在等待${actions[mode]}完成…`, false, switched.message);
+      await delay(2_000);
+      if (!current(ticket)) return;
+      const next = await requestJson("/api/local-models/status");
+      if (!current(ticket)) return;
+      receive(next);
+    }
+    if (localModeReached(mode, status)) {
+      notice(`${actions[mode]}已完成。`, false, switched.message);
+    } else {
+      notice("尚未确认操作完成，请刷新状态或检查服务日志。", true, switched.message);
+    }
+  }
+
+  async function run(action) {
+    if (busy || !projectRequestScopeCurrent(scope) || (!status && action !== "refresh")) return;
+    const ticket = ++serial;
+    const expected_workspace = scope.workspace;
+    busy = action;
+    paint();
     try {
-      const updated = await requestJson("/api/local-models/pick-model-file", { method: "POST" });
-      await renderLocalModelsSwitch(updated);
-    } catch (error) {
-      appendLocalModelsMessage(host, `选择模型文件失败：${error.message}`, true);
-      pickButton.disabled = false;
-    }
-  });
-
-  const saveButton = document.createElement("button");
-  saveButton.type = "button";
-  saveButton.className = "mini-button is-primary-control";
-  saveButton.textContent = "保存路径";
-  saveButton.addEventListener("click", async () => {
-    const modelPath = host.querySelector('[data-role="local-model-path"]')?.value?.trim() || "";
-    saveButton.disabled = true;
-    try {
-      const updated = await requestJson("/api/local-models/model-path", {
-        method: "POST",
-        body: JSON.stringify({ model_path: modelPath }),
-      });
-      await renderLocalModelsSwitch(updated);
-    } catch (error) {
-      appendLocalModelsMessage(host, `保存模型路径失败：${error.message}`, true);
-      saveButton.disabled = false;
-    }
-  });
-  pathRow.append(pathInput, pickButton, saveButton);
-  host.append(pathRow);
-
-  const buttons = document.createElement("div");
-  buttons.className = "local-models-buttons";
-  [
-    ["chat", "本地文本推理"],
-    ["vision", "视觉 (UI-DETR/ShowUI)"],
-    ["off", "全部关闭"],
-  ].forEach(([mode, label]) => {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = `local-mode-btn${status && status.active_mode === mode ? " is-active" : ""}`;
-    button.textContent = label;
-    button.addEventListener("click", async () => {
-      buttons.querySelectorAll("button").forEach((node) => {
-        node.disabled = true;
-      });
-      button.textContent = "切换中…";
-      try {
-        const switched = await requestJson("/api/local-models/switch", {
-          method: "POST",
-          body: JSON.stringify({ mode }),
-        });
-        await renderLocalModelsSwitch(switched);
-        if (switched && switched.outcome === "shutdown_incomplete") {
-          // 排空未确认 ⇒ 后端**没有**执行关闭/切换：不得继续按目标状态等待或显示 off。
-          appendLocalModelsMessage(
-            document.querySelector('[data-role="local-models"]'),
-            `${switched.message || "关闭/切换未完成"}（ShutdownIncomplete：未执行关闭，当前仍为 ${localModeLabel(switched.active_mode)}）`,
-            true,
-          );
-          return;
-        }
-        await pollLocalModelsMode(mode, switched);
-      } catch (error) {
-        await renderLocalModelsSwitch();
-        appendLocalModelsMessage(
-          document.querySelector('[data-role="local-models"]'),
-          `切换失败：${error.message}`,
-          true,
-        );
+      if (action === "refresh") {
+        const next = await requestJson("/api/local-models/status");
+        if (!current(ticket)) return;
+        receive(next);
+        notice();
+        return;
       }
-    });
-    buttons.append(button);
-  });
-  host.append(buttons);
-
-  if (status) {
-    const list = document.createElement("div");
-    list.className = "local-models-status";
-    (status.services || []).forEach((service) => {
-      const chip = document.createElement("span");
-      chip.className = `local-svc${service.running ? " is-on" : ""}`;
-      chip.textContent = `${service.name} · ${service.running ? "运行" : "停"}`;
-      list.append(chip);
-    });
-    host.append(list);
-    if (status.message && status.message !== "ok") {
-      const msg = document.createElement("div");
-      msg.className = "local-models-message";
-      msg.textContent = status.message;
-      host.append(msg);
+      if (action === "pick" || action === "save") {
+        const pick = action === "pick";
+        const next = await requestJson(pick ? "/api/local-models/pick-model-file?preview=true" : "/api/local-models/model-path", {
+          method:"POST", ...(pick ? {} : {body:JSON.stringify({ model_path:input.value.trim(), expected_workspace })}),
+        });
+        if (!current(ticket)) return;
+        receive(next, !pick);
+        if (pick && next.picked_path) input.value = next.picked_path;
+        notice(pick ? (next.picked_path ? "已选择文件，保存路径后生效。" : "已取消选择，原路径保留。") : "模型路径已保存。");
+        return;
+      }
+      notice(`正在${actions[action]}…`);
+      const result = await requestJson("/api/local-models/switch", {
+        method:"POST", body:JSON.stringify({
+          mode:action, expected_workspace, expected_active_mode:status.active_mode,
+          expected_managed:status.services.filter(item => item.managed).map(item => item.name),
+          expected_concurrent_vision:status.concurrent_vision,
+          ...(action === "chat" ? { expected_model_path:saved } : {}),
+        }),
+      });
+      if (!current(ticket)) return;
+      receive(result);
+      if (result.outcome === "shutdown_incomplete") {
+        notice("关闭或切换未完成，服务状态保持不变。", true, result.message || "ShutdownIncomplete");
+        return;
+      }
+      if (result.outcome && result.outcome !== "applied") {
+        notice(result.message || "服务操作未执行，请刷新状态重试。", true);
+        return;
+      }
+      await pollLocalModelsMode(action, ticket, result);
+    } catch (error) {
+      if (!current(ticket)) return;
+      if (action === "refresh" || actions[action]) {
+        status = null;
+        notice(`${action === "refresh" ? "读取状态失败" : "无法确认服务状态"}：${error.message}`, true);
+      } else {
+        notice(`${action === "save" ? "保存路径失败" : "选择文件失败"}：${error.message}`, true);
+      }
+    } finally {
+      if (current(ticket)) {
+        busy = "";
+        paint();
+      }
     }
   }
+
+  async function change(mode) {
+    if (!status || busy) return;
+    const ticket = serial;
+    const stopping = mode.startsWith("stop-");
+    const affected = status.services.filter(item => {
+      if (!item.managed) return false;
+      if (stopping) return mode === "stop-" + item.role;
+      return item.role !== mode && (mode === "chat" || item.role === "chat" || !status.concurrent_vision);
+    }).map(item => item.name);
+    const swap = !stopping && affected.length > 0;
+    if (stopping && !affected.length) return;
+    if (swap || stopping) {
+      const message = swap ? "为释放显存，将先停止下列托管服务。新服务如果启动失败，原服务不会自动恢复。"
+        : "将停止下列托管服务，可能影响使用中的会话。嵌入服务和外部程序不受影响。";
+      if (!await confirmConsoleAction(`确认${actions[mode]}？`, message, affected,
+        swap ? "停止并切换" : "确认停止", { destructive:true })) return;
+    }
+    if (current(ticket)) await run(mode);
+  }
+
+  field("refresh").addEventListener("click", () => void run("refresh"));
+  field("pick").addEventListener("click", () => void run("pick"));
+  field("save").addEventListener("click", () => void run("save"));
+  field("undo").addEventListener("click", () => { input.value = saved; notice(); paint(); input.focus(); });
+  input.addEventListener("input", () => { notice(); paint(); });
+  toggle.addEventListener("click", () => void change(localModelSummary(status).chatOn ? "stop-chat" : "chat"));
+  for (const role of ["showui","uidetr"]) {
+    field(role).addEventListener("click", () => {
+      const item = localModelSummary(status).vision.find(service => service.role === role);
+      if (item && !field(role).disabled) void change(item.managed ? "stop-" + role : role);
+    });
+  }
+  field("records").addEventListener("click", () => window.CoolzhuWorkspacePanels.navigate("memory"));
+  field("settings").addEventListener("click", () => {
+    scrollModelSettingsToTop();
+    window.CoolzhuWorkspacePanels.navigate("settings");
+  });
+  field("copy").addEventListener("click", async () => {
+    const ticket = serial;
+    try {
+      await navigator.clipboard.writeText(field("endpoint").textContent);
+      if (current(ticket)) notice("接口地址已复制。");
+    } catch {
+      if (current(ticket)) notice("无法访问剪贴板，请手动复制下方地址。", true);
+    }
+  });
+  window.addEventListener("coolzhu-project-scope-changed", () => {
+    if (projectRequestScopeCurrent(scope)) return;
+    ++serial;
+    scope = projectRequestScope();
+    busy = saved = input.value = "";
+    status = null;
+    notice();
+    paint();
+    if (chatToolWindowId === "local-model") void run("refresh");
+  });
+  return { show, refresh: () => run("refresh") };
 }
 
 function renderToolsCatalog(catalog) {
@@ -17253,7 +19112,7 @@ function canSendToAgent(agent) {
 }
 
 function agentTargetSelectionError(targetIds = getSelectedAgentIds()) {
-  if (!targetIds.length) return "尚未选择发送对象，请先在顶栏选择。";
+  if (!targetIds.length) return "请先在输入框上方选择发送对象。";
   const selectableIds = new Set(sendableTargets().map((agent) => String(agent.id)));
   if (targetIds.some((id) => !selectableIds.has(id))) {
     return "发送名单包含已不可用的 Agent，请重新确认。";
@@ -17270,6 +19129,7 @@ function updateAgentTriggerText() {
     return;
   }
   const selectedIds = getSelectedAgentIds();
+  syncChatMemberSelection(selectedIds);
   const fusionTargets = fusionSendableTargets();
   const names = selectedIds.map((id) => {
     const agent = agentRegistry?.agents?.find((candidate) => candidate.id === id)
@@ -17279,11 +19139,12 @@ function updateAgentTriggerText() {
   const label = document.createElement("span");
   label.textContent = names.length ? names.join(", ") : "选择发送对象";
   trigger.replaceChildren(label, wuxiaIconElement("chevron", "agent-trigger-chevron"));
-  const targetDescription = names.length ? `将发送给：${names.join("、")}` : "尚未选择发送对象";
+  const targetDescription = !activeChatRoomId ? "请先新建或选择聊天室" : names.length ? `将发送给：${names.join("、")}` : "尚未选择发送对象";
   const sendButton = actionButtons.get("send-message");
   if (sendButton) {
-    sendButton.title = targetDescription;
-    sendButton.setAttribute("aria-label", `发送消息。${targetDescription}`);
+    const running = sendButton.getAttribute("aria-busy") === "true";
+    sendButton.title = running ? `正在回复，可继续编辑草稿。下一条${targetDescription}` : targetDescription;
+    sendButton.setAttribute("aria-label", `发送消息。${sendButton.title}`);
   }
   const overviewTrigger = document.querySelector('[data-role="overview-agent-trigger"]');
   if (overviewTrigger) {
@@ -17668,18 +19529,7 @@ async function goToLspPreviewLocation(path, line, character = 1) {
   const scope = projectRequestScope();
   const tab = selectedProjectPath !== path ? await openProjectFile(path) : activeIdeViewTab();
   if (!projectRequestScopeCurrent(scope) || !tab || activeIdeViewTab() !== tab || tab.path !== path) return;
-  const textarea = document.querySelector('[data-role="ide-edit-surface"]');
-  if (textarea && selectedProjectPath === path) {
-    const lines = textarea.value.split("\n");
-    const lineIndex = Math.min(Math.max(0, line - 1), lines.length - 1);
-    const offset = lines.slice(0, lineIndex).reduce((sum, value) => sum + value.length + 1, 0)
-      + Math.min(Math.max(0, character - 1), lines[lineIndex].length);
-    textarea.focus();
-    textarea.setSelectionRange(offset, offset);
-    captureLspPreviewPosition({ target: textarea });
-  } else {
-    jumpToIdeLine(line, { smooth: true });
-  }
+  jumpToIdeLine(line, { character });
 }
 
 async function closeLspPreview() {
@@ -17720,7 +19570,7 @@ function renderIdeEditor(content, opts = {}) {
   if (!preview) {
     return;
   }
-  preview.classList.remove("is-diff");
+  preview.classList.remove("is-diff", "is-editable");
   preview.classList.add("is-code");
 
   const text = content || "";
@@ -17840,7 +19690,7 @@ function updateIdeSaveButton() {
   const tab = activeIdeViewTab();
   const button = actionButtons.get("project-save");
   if (button) {
-    button.disabled = !(tab?.payload?.editable && tab.dirty);
+    button.disabled = !(tab?.payload?.editable && tab.dirty && !tab.saving);
     button.title = tab?.payload?.editable
       ? (tab.dirty ? "保存当前文件 (Ctrl+S)" : "当前文件已保存")
       : "当前内容只读";
@@ -17874,10 +19724,11 @@ function renderIdeEditableEditor(content, opts = {}) {
   textarea.addEventListener("input", () => {
     const tab = activeIdeViewTab();
     if (!tab || tab.path !== path || !tab.payload) return;
+    const wasDirty = Boolean(tab.dirty);
     tab.payload.content = textarea.value;
     tab.dirty = textarea.value !== tab.payload.savedContent;
     refreshGutter();
-    renderIdeTabbar();
+    if (wasDirty !== tab.dirty) renderIdeTabbar();
     updateIdeSaveButton();
     ideSetOperationStatus(tab.dirty ? `未保存：${path}` : `已保存：${path}`);
   });
@@ -17973,13 +19824,30 @@ async function refreshIdeOutline(path) {
 }
 
 // :n 跳转：目标行在已载段内直接高亮滚屏；超出则按 ±400 行请求行窗口重新渲染。
-function jumpToIdeLine(lineNo, { smooth = true } = {}) {
-  if (!lineNo || lineNo < 1) {
+function jumpToIdeLine(lineNo, { smooth = true, character = 1 } = {}) {
+  lineNo = Number(lineNo);
+  if (!Number.isInteger(lineNo) || lineNo < 1) {
     return false;
   }
   const editor = document.querySelector('.ide-editor[data-role="ide-editor"]');
   if (!editor) {
     return false;
+  }
+  // 图谱、符号大纲和语言服务共用跳转。编辑区直接按当前草稿定位，避免重载覆盖未保存内容。
+  const textarea = editor.querySelector('[data-role="ide-edit-surface"]');
+  if (textarea) {
+    const lines = textarea.value.split("\n");
+    const lineIndex = Math.min(lineNo - 1, lines.length - 1);
+    const offset = lines.slice(0, lineIndex).reduce((sum, value) => sum + value.length + 1, 0)
+      + Math.min(Math.max(0, character - 1), lines[lineIndex].length);
+    textarea.focus({ preventScroll: true });
+    textarea.setSelectionRange(offset, offset);
+    const style = getComputedStyle(textarea);
+    const center = parseFloat(style.paddingTop) + (lineIndex + 0.5) * parseFloat(style.lineHeight);
+    textarea.scrollTop = Math.max(0, center - textarea.clientHeight / 2);
+    if (character === 1) textarea.scrollLeft = 0;
+    captureLspPreviewPosition({ target: textarea });
+    return true;
   }
   const row = editor.querySelector(`.code-line[data-line="${lineNo}"]`);
   if (row) {
@@ -18051,7 +19919,7 @@ async function fetchIdeLineWindow(path, lineNo) {
 function updateProjectPreview(content, meta = "") {
   const preview = projectPreviewText();
   if (preview) {
-    preview.classList.remove("is-diff", "is-code");
+    preview.classList.remove("is-diff", "is-code", "is-editable");
     preview.textContent = content || "";
   }
   const metaNode = projectPreviewMeta();
@@ -18160,20 +20028,35 @@ function initIdeOmniSearch() {
   }
 }
 
+// 文件页和代码图谱请求同一份增量索引。切换工程后不复用旧工程的请求。
+let projectIndexJob = null;
+function requestProjectSymbolIndex() {
+  if (projectIndexJob && projectRequestScopeCurrent(projectIndexJob.scope)) return projectIndexJob.request;
+  const job = {scope:projectRequestScope()};
+  job.request = requestJson("/api/project/symbol-index", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ full: false }),
+  }).finally(() => {
+    if (projectIndexJob === job) projectIndexJob = null;
+  });
+  projectIndexJob = job;
+  return job.request;
+}
+
 async function buildProjectSymbolIndex(event) {
+  const scope = projectRequestScope();
   const button = event?.currentTarget || actionButtons.get("project-symbol-index");
   const status = document.querySelector('[data-role="project-symbol-index-status"]');
   setBusy(button, true, "索引中");
   if (status) {
+    status.hidden = false;
     status.textContent = "正在增量构建符号索引…";
     status.classList.remove("is-error");
   }
   try {
-    const response = await requestJson("/api/project/symbol-index", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ full: false }),
-    });
+    const response = await requestProjectSymbolIndex();
+    if (!projectRequestScopeCurrent(scope)) return;
     const summary = `增量索引完成：${response.file_count ?? 0} 个文件 · ${response.symbol_count ?? 0} 个符号 · ${response.elapsed_ms ?? 0}ms`;
     if (status) {
       status.textContent = summary;
@@ -18181,11 +20064,13 @@ async function buildProjectSymbolIndex(event) {
     const activeTab = ideState.tabs.find((tab) => tab.id === ideState.activeTabId);
     const outlinePath = activeTab?.kind === "view" ? activeTab.path : selectedProjectPath;
     await refreshIdeOutline(outlinePath || "");
+    if (!projectRequestScopeCurrent(scope)) return;
     const currentQuery = ideOmniState.input?.value?.trim() || "";
     if (currentQuery) {
       await runIdeOmniQuery(currentQuery);
     }
   } catch (error) {
+    if (!projectRequestScopeCurrent(scope)) return;
     if (status) {
       status.textContent = `符号索引失败：${error.message}`;
       status.classList.add("is-error");
@@ -18572,6 +20457,7 @@ function parseUnifiedDiffRows(diffText) {
   const rows = [];
   diffText.split("\n").forEach((line) => {
     if (
+      !line ||
       line.startsWith("diff ") ||
       line.startsWith("index ") ||
       line.startsWith("--- ") ||
@@ -18597,6 +20483,7 @@ function parseUnifiedDiffRows(diffText) {
 function renderProjectDiffView(rows, meta = "") {
   const preview = projectPreviewText();
   if (preview) {
+    preview.classList.remove("is-code", "is-editable");
     preview.classList.add("is-diff");
     const surface = document.createElement("div");
     surface.className = "diff-sxs";
@@ -18659,7 +20546,7 @@ function renderProjectDiffView(rows, meta = "") {
   }
 }
 
-async function loadProjectTree(path = "") {
+async function loadProjectTree(path = "", successMessage = "目录已刷新。") {
   const scope = projectRequestScope();
   const requestSerial = ++projectTreeRequestSerial;
   const isCurrent = () => projectRequestScopeCurrent(scope) && requestSerial === projectTreeRequestSerial;
@@ -18683,11 +20570,11 @@ async function loadProjectTree(path = "") {
         "error",
       );
     } else {
-      ideSetOperationStatus("目录已刷新。", "success");
+      ideSetOperationStatus(successMessage, "success");
     }
-    if (!selectedProjectPath) {
+    if (!selectedProjectPath && !ideState.activeTabId) {
       updateProjectPreview(
-        "从左侧目录树选择文件预览；快捷键：Ctrl+P 搜文件 · @ 搜符号 · :行号 跳转。",
+        "选择文件即可预览或编辑。Ctrl+P 搜文件 · @ 搜符号 · :行号 跳转",
         response.root?.name || "项目目录已加载。",
       );
     }
@@ -18695,7 +20582,8 @@ async function loadProjectTree(path = "") {
     if (!isCurrent()) return;
     projectTreeRoot = null;
     renderProjectApiTree([]);
-    updateProjectPreview(error.message, "项目目录树加载失败");
+    ideSetOperationStatus(`目录刷新失败：${error.message}`, "error");
+    if (!ideState.activeTabId) updateProjectPreview(error.message, "项目目录树加载失败");
   } finally {
     if (isCurrent()) {
       setWorkbenchMotionState("project", WORKBENCH_MOTION_STATES.project, false);
@@ -18937,10 +20825,17 @@ function onProjectTreeContextMenu(event) {
   const node = event.target.closest("[data-project-path]");
   if (!node) return;
   event.preventDefault();
+  if (node.dataset.projectParent) return;
   selectedProjectPath = node.dataset.projectPath || "";
   selectedProjectKind = node.dataset.projectKind || "file";
   syncProjectTreeSelection();
   ideSetOperationStatus(`已选择：${selectedProjectPath || "工作区根目录"}`);
+  const menu = document.getElementById(selectedProjectPath ? "project-entry-menu" : "project-create-menu");
+  if (!menu?.showPopover) return;
+  if (menu.matches(":popover-open")) menu.hidePopover();
+  menu.dataset.x = String(event.clientX);
+  menu.dataset.y = String(event.clientY);
+  menu.showPopover({ source: node });
 }
 
 async function onProjectTreeDblClick(event) {
@@ -18968,10 +20863,12 @@ async function openProjectFile(path = selectedProjectPath, { forceReload = false
   }
   const scope = projectRequestScope();
   const requestSerial = ++projectFileOpenSerial;
+  projectDiffRequestSerial += 1;
   projectLineWindowSerial += 1;
   const isCurrent = () => projectRequestScopeCurrent(scope)
     && requestSerial === projectFileOpenSerial && selectedProjectPath === path;
   const cached = findIdeTabByKind("view", path, "");
+  const draft = forceReload && cached?.dirty ? { payload: cached.payload, content: cached.payload.content } : null;
   if (!forceReload && cached?.dirty && cached.payload?.editable) {
     activateIdeTab(cached.id);
     ideSetOperationStatus(`保留未保存编辑：${path}`);
@@ -18987,6 +20884,10 @@ async function openProjectFile(path = selectedProjectPath, { forceReload = false
     if (!isCurrent()) return null;
     const metaText = `${meta.relative_path} · ${formatFileSize(meta.file_size)}${meta.binary ? " · 二进制" : ""}`;
     if (!meta.previewable) {
+      if (draft) {
+        ideSetOperationStatus("磁盘版本无法预览，已保留未保存的编辑。", "error");
+        return null;
+      }
       updateProjectPreview(meta.binary ? "此文件为二进制文件，无法作为文本预览。"
         : `此文件超过只读预览上限 ${formatFileSize(meta.max_preview_bytes)}。`, metaText);
       void updateLspPreviewForFile("");
@@ -18997,7 +20898,9 @@ async function openProjectFile(path = selectedProjectPath, { forceReload = false
       : 65536;
     const response = await requestJson(`/api/project/file?path=${encodeURIComponent(path)}&offset=0&limit=${readLimit}`);
     if (!isCurrent()) return null;
-    if (findIdeTabByKind("view", path, "")?.dirty) return null;
+    const current = findIdeTabByKind("view", path, "");
+    if (draft ? current !== cached || current.payload !== draft.payload || current.payload.content !== draft.content
+      : current?.dirty) return null;
     const suffix = !meta.editable && response.next_offset
       ? "\n\n[仅显示文件开头，可在上方输入 :行号 跳转查看对应内容。]"
       : "";
@@ -19033,6 +20936,10 @@ async function openProjectFile(path = selectedProjectPath, { forceReload = false
     return tab;
   } catch (error) {
     if (!isCurrent()) return null;
+    if (draft) {
+      ideSetOperationStatus(`重新加载失败，已保留编辑：${error.message}`, "error");
+      return null;
+    }
     selectedProjectPath = previousPath;
     selectedProjectKind = previousKind;
     syncProjectTreeSelection();
@@ -19042,8 +20949,8 @@ async function openProjectFile(path = selectedProjectPath, { forceReload = false
   }
 }
 
-async function saveActiveIdeFile() {
-  const tab = activeIdeViewTab();
+async function saveActiveIdeFile(tab = activeIdeViewTab(), { closing = false } = {}) {
+  if (tab?.saving) return false;
   if (!tab?.payload?.editable) {
     ideSetOperationStatus("当前内容不可编辑。", "error");
     return false;
@@ -19062,6 +20969,7 @@ async function saveActiveIdeFile() {
   const tabStillExists = () => originState.tabs.includes(tab)
     && tab.workspaceScope === scope.workspace && tab.payload === payload;
   const button = actionButtons.get("project-save");
+  tab.saving = true;
   setBusy(button, true, "保存中");
   try {
     const result = await requestJson("/api/project/file", {
@@ -19086,13 +20994,15 @@ async function saveActiveIdeFile() {
     }
     return isCurrent();
   } catch (error) {
+    if (closing) throw error;
     if (!isCurrent() || !tabStillExists() || activeIdeViewTab() !== tab) return false;
     if (error.status === 409 && error.body?.error === "工程目录已变化，请刷新工程文件后重试") {
       ideSetOperationStatus(error.body.error, "error");
     } else if (error.status === 409) {
       ideSetOperationStatus(`保存冲突：${tab.path} 已被外部修改。`, "error");
-      if (window.confirm("文件已被外部修改。是否放弃当前编辑并重新加载磁盘版本？")) {
-        tab.dirty = false;
+      const reload = await confirmConsoleAction("保存冲突", "文件已被外部修改。重新加载将放弃当前编辑。", [tab.path],
+        "放弃并重新加载", { destructive: true, cancelLabel: "保留编辑" });
+      if (reload && isCurrent() && tabStillExists() && activeIdeViewTab() === tab && payload.content === submittedContent) {
         await openProjectFile(tab.path, { forceReload: true });
       }
     } else {
@@ -19100,6 +21010,7 @@ async function saveActiveIdeFile() {
     }
     return false;
   } finally {
+    tab.saving = false;
     if (isCurrent()) {
       setBusy(button, false);
       updateIdeSaveButton();
@@ -19108,132 +21019,356 @@ async function saveActiveIdeFile() {
 }
 
 function currentProjectParentPath() {
-  if (selectedProjectKind === "dir") return selectedProjectPath || "";
-  if (selectedProjectPath) return projectParentPath(selectedProjectPath);
-  return projectTreeRoot?.relative_path || "";
+  if (!selectedProjectPath) return projectTreeRoot?.relative_path || "";
+  return selectedProjectKind === "dir" ? selectedProjectPath : projectParentPath(selectedProjectPath);
+}
+
+function projectEntryNameError(name) {
+  if (!name.trim()) return "请输入名称。";
+  if (name !== name.trim() || name.endsWith(".")) return "首尾不能有空格，结尾不能是句点。";
+  if (/[<>:"/\\|?*\x00-\x1f]/.test(name)) return '名称不能包含 < > : " / \\ | ? * 或控制字符。';
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name)) return "这是系统保留名称，请换一个名称。";
+  return "";
+}
+
+// 提交成功才关闭。冲突和网络错误留在原窗口，保留输入及待处理的草稿。
+function reviewProjectFile({
+  title, path, pathLabel, hint, accept, submit, name = "", parent = "", kind = "file",
+  renaming = false, destructive = false, allowDiscard = false, affected = [],
+}) {
+  const dialog = document.getElementById("project-file-review").content.firstElementChild.cloneNode(true);
+  const form = dialog.querySelector("form");
+  const [source, destination] = form.querySelectorAll(".project-file-path");
+  const field = form.querySelector(".project-file-name");
+  const input = field.querySelector("input");
+  const error = form.querySelector('[role="alert"]');
+  const cancel = form.querySelector('[value="cancel"]');
+  const discard = form.querySelector('[value="discard"]');
+  const confirm = form.querySelector('[value="accept"]');
+  const check = form.querySelector(".project-file-discard");
+  const checkbox = check.querySelector("input");
+  const dirtyCount = affected.filter(tab => tab.dirty).length;
+  const menuId = name && !renaming ? "project-create-menu" : "project-entry-menu";
+  const trigger = allowDiscard ? null : document.querySelector(`[popovertarget="${menuId}"]`);
+  dialog.classList.toggle("is-destructive", destructive);
+  form.querySelector("h2").textContent = title;
+  source.querySelector("span").textContent = pathLabel;
+  source.querySelector("bdi").textContent = path || "工作区根目录";
+  form.querySelector("#project-file-hint").textContent = hint;
+  discard.hidden = !allowDiscard;
+  if (name) {
+    field.hidden = destination.hidden = false;
+    field.querySelector("span").textContent = renaming ? "新名称" : (kind === "dir" ? "目录名" : "文件名");
+    input.value = name;
+  }
+  if (affected.length) {
+    const details = form.querySelector("details");
+    details.hidden = false;
+    details.open = Boolean(dirtyCount);
+    details.querySelector("summary").textContent = `将关闭 ${affected.length} 个标签`;
+    const list = details.querySelector("ul");
+    for (const tab of affected) {
+      const entry = document.createElement("li");
+      entry.textContent = tab.kind === "diff" ? `对比 · ${tab.path} ⇄ ${tab.right}`
+        : (tab.dirty ? `未保存 · ${tab.path}` : tab.path);
+      entry.classList.toggle("is-dirty", Boolean(tab.dirty));
+      list.append(entry);
+    }
+  }
+  if (dirtyCount) {
+    check.hidden = false;
+    check.querySelector("span").textContent = `同时放弃 ${dirtyCount} 个标签中未保存的更改`;
+  }
+
+  let busy = false;
+  const update = () => {
+    const problem = name ? projectEntryNameError(input.value) : "";
+    if (name) {
+      destination.querySelector("bdi").textContent = problem ? "—" : (parent ? parent + "/" : "") + input.value;
+      input.setAttribute("aria-invalid", String(Boolean(problem)));
+    }
+    error.textContent = problem;
+    confirm.disabled = busy || Boolean(problem) || (renaming && name === input.value) || (dirtyCount > 0 && !checkbox.checked);
+    confirm.textContent = busy ? "处理中…" : accept;
+    input.readOnly = checkbox.disabled = cancel.disabled = discard.disabled = busy;
+  };
+  input.addEventListener("input", update);
+  checkbox.addEventListener("change", update);
+  dialog.addEventListener("keydown", event => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") event.preventDefault();
+    if (event.key === "Enter" && (event.isComposing || event.repeat)) event.preventDefault();
+    event.stopPropagation();
+  });
+  update();
+  return new Promise(resolve => {
+    const finish = result => {
+      dialog.close();
+      dialog.remove();
+      if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+      resolve(result);
+    };
+    dialog.addEventListener("cancel", event => {
+      event.preventDefault();
+      if (!busy) finish(null);
+    });
+    cancel.addEventListener("click", () => finish(null));
+    const run = async dropping => {
+      if (busy || (!dropping && confirm.disabled)) return;
+      busy = true;
+      update();
+      try {
+        finish(await submit({ name: input.value, discard: dropping }));
+      } catch (reason) {
+        busy = false;
+        update();
+        error.textContent = reason.message || "操作失败，请重试。";
+        if (name) input.focus();
+        else cancel.focus();
+        error.scrollIntoView({ block: "nearest" });
+      }
+    };
+    discard.addEventListener("click", () => void run(true));
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      void run(false);
+    });
+    document.body.append(dialog);
+    dialog.showModal();
+    if (name) {
+      input.focus();
+      const dot = name.lastIndexOf(".");
+      input.setSelectionRange(0, kind === "file" && dot > 0 ? dot : name.length);
+    }
+  });
+}
+
+function projectPathIncludes(path, candidate) {
+  return candidate === path || Boolean(candidate?.startsWith(path + "/"));
+}
+
+function selectedProjectTarget() {
+  const scope = projectRequestScope();
+  const path = selectedProjectPath;
+  const kind = selectedProjectKind;
+  const root = projectTreeRoot?.relative_path || "";
+  const state = ideState;
+  const matches = item => item.workspaceScope === scope.workspace
+    && (projectPathIncludes(path, item.path) || projectPathIncludes(path, item.right));
+  const affected = path ? state.tabs.filter(matches) : [];
+  const entry = affected.find(item => item.kind === "view" && item.path === path);
+  const drafts = affected.map(tab => ({ tab, content: tab.payload?.content, dirty: tab.dirty }));
+  function check({ creating = false } = {}) {
+    if (!projectRequestScopeCurrent(scope) || ideState !== state || selectedProjectPath !== path
+      || selectedProjectKind !== kind || root !== (projectTreeRoot?.relative_path || "")) {
+      throw new Error("工程或选中项已变化，请取消后重新选择。");
+    }
+    if (!creating && path && (state.tabs.filter(matches).length !== affected.length
+      || drafts.some(({ tab, content, dirty }) => !state.tabs.includes(tab) || !matches(tab)
+        || tab.payload?.content !== content || tab.dirty !== dirty || tab.saving))) {
+      throw new Error("相关文件正在保存或已变化，请取消后重试。");
+    }
+  }
+  return { scope, path, kind, root, state, matches, affected, revision: entry?.payload?.revision || null, check };
 }
 
 async function createProjectEntry(kind) {
-  const scope = projectRequestScope();
-  const parentPath = currentProjectParentPath();
+  const { scope, root, check } = selectedProjectTarget();
+  const parent = currentProjectParentPath();
   const label = kind === "dir" ? "目录" : "文件";
-  const name = window.prompt(`在 ${parentPath || "工作区根目录"} 新建${label}：`, kind === "dir" ? "新建文件夹" : "新建文件.txt");
-  if (!name) return;
-  try {
-    const result = await requestJson("/api/project/entry", {
-      method: "POST",
-      body: JSON.stringify({ expected_workspace: scope.workspace, parent_path: parentPath, name, kind }),
-    });
-    if (!projectRequestScopeCurrent(scope)) return;
-    ideSetOperationStatus(`${result.message}：${result.path}`, "success");
-    await loadProjectTree(projectTreeRoot?.relative_path || "");
-    if (!projectRequestScopeCurrent(scope)) return;
-    selectedProjectPath = result.path;
-    selectedProjectKind = kind;
-    if (kind === "file") await openProjectFile(result.path);
-  } catch (error) {
-    if (projectRequestScopeCurrent(scope)) ideSetOperationStatus(`新建失败：${error.message}`, "error");
+  const result = await reviewProjectFile({
+    title: `新建${label}`, path: parent, pathLabel: "所在目录", kind, parent,
+    name: kind === "dir" ? "新建文件夹" : "新建文件.txt",
+    hint: "只需填写名称，路径相对于当前工程。", accept: `创建${label}`,
+    submit: ({ name }) => {
+      check({ creating: true });
+      return requestJson("/api/project/entry", {
+        method: "POST",
+        body: JSON.stringify({ expected_workspace: scope.workspace, parent_path: parent, name, kind }),
+      });
+    },
+  });
+  if (!result || !projectRequestScopeCurrent(scope)) return;
+  if (parent) expandedProjectPaths.add(parent);
+  selectedProjectPath = result.path;
+  selectedProjectKind = kind;
+  await loadProjectTree(root, `已创建：${result.path}`);
+  if (kind === "file" && projectRequestScopeCurrent(scope) && selectedProjectPath === result.path) {
+    await openProjectFile(result.path);
   }
 }
 
 async function renameSelectedProjectEntry() {
-  const scope = projectRequestScope();
-  const originState = ideState;
-  const path = selectedProjectPath;
+  const { scope, path, kind, root, state, affected, revision, check } = selectedProjectTarget();
   if (!path) {
     ideSetOperationStatus("请先选择要重命名的文件或目录。", "error");
     return;
   }
-  const tab = originState.tabs.find((item) => item.workspaceScope === scope.workspace && item.kind === "view" && item.path === path);
-  if (tab?.dirty) {
-    if (!window.confirm("当前文件有未保存修改。先保存再重命名？")) return;
-    setIdeActiveTab(tab.id);
-    if (!(await saveActiveIdeFile())) return;
+  const result = await reviewProjectFile({
+    title: kind === "dir" ? "重命名目录" : "重命名文件", path, pathLabel: "原路径",
+    kind, parent: projectParentPath(path), name: ideBaseName(path), renaming: true, accept: "重命名",
+    hint: affected.some(item => item.dirty) ? "保留未保存的编辑。改名后，按 Ctrl+S 保存到新路径。" : "只更改名称，所在目录不变。",
+    submit: ({ name }) => {
+      check();
+      return requestJson("/api/project/entry", {
+        method: "PATCH",
+        body: JSON.stringify({ expected_workspace: scope.workspace, path, new_name: name, revision }),
+      });
+    },
+  });
+  if (!result) return;
+  const renamed = value => projectPathIncludes(path, value) ? result.path + value.slice(path.length) : value;
+  for (const item of state.tabs) {
+    if (item.workspaceScope !== scope.workspace) continue;
+    const original = item.path;
+    const originalRight = item.right;
+    if (item.path === path) item.path = result.path;
+    else item.path = renamed(item.path);
+    item.right = renamed(item.right);
+    item.title = ideTabTitleOf(item);
+    if (item.kind === "diff" && item.payload && (item.path !== original || item.right !== originalRight)) {
+      const oldTitle = `对比：${original} ↔ ${originalRight}`;
+      const suffix = item.payload.meta?.startsWith(oldTitle) ? item.payload.meta.slice(oldTitle.length) : "";
+      item.payload.meta = `对比：${item.path} ↔ ${item.right}${suffix}`;
+    }
+    if (item.kind === "view" && item.payload && item.path !== original) {
+      item.payload.lang = syntaxLangForPath(item.path);
+      if (item.payload.meta?.startsWith(original + " · ")) {
+        item.payload.meta = item.path + item.payload.meta.slice(original.length);
+      }
+    }
   }
+  persistIdeTabsForScope(scope.workspace, state);
   if (!projectRequestScopeCurrent(scope)) return;
-  const newName = window.prompt("输入新名称：", ideBaseName(path));
-  if (!newName || newName === ideBaseName(path)) return;
-  try {
-    const result = await requestJson("/api/project/entry", {
-      method: "PATCH",
-      body: JSON.stringify({
-        expected_workspace: scope.workspace,
-        path,
-        new_name: newName,
-        revision: tab?.payload?.revision || null,
-      }),
-    });
-    const oldPrefix = `${path}/`;
-    originState.tabs.forEach((item) => {
-      if (item.workspaceScope !== scope.workspace) return;
-      if (item.path === path) item.path = result.path;
-      else if (item.path.startsWith(oldPrefix)) item.path = `${result.path}/${item.path.slice(oldPrefix.length)}`;
-      if (item.right === path) item.right = result.path;
-      else if (item.right?.startsWith(oldPrefix)) item.right = `${result.path}/${item.right.slice(oldPrefix.length)}`;
-      item.title = ideTabTitleOf(item);
-    });
-    persistIdeTabsForScope(scope.workspace, originState);
-    if (!projectRequestScopeCurrent(scope)) return;
-    selectedProjectPath = result.path;
-    renderIdeTabbar();
-    ideSetOperationStatus(`已重命名：${result.path}`, "success");
-    await loadProjectTree(projectTreeRoot?.relative_path || "");
-    if (!projectRequestScopeCurrent(scope)) return;
-    if (selectedProjectKind === "file") await openProjectFile(result.path, { forceReload: true });
-  } catch (error) {
-    if (projectRequestScopeCurrent(scope)) ideSetOperationStatus(`重命名失败：${error.message}`, "error");
+  for (const dir of [...expandedProjectPaths]) {
+    if (!projectPathIncludes(path, dir)) continue;
+    expandedProjectPaths.delete(dir);
+    expandedProjectPaths.add(renamed(dir));
   }
+  selectedProjectPath = result.path;
+  ideDiffLeft = renamed(ideDiffLeft);
+  ideDiffRight = renamed(ideDiffRight);
+  syncIdeDiffPathsUI();
+  renderIdeTabbar();
+  // 编辑器的输入监听器绑定原路径，目录改名后也需要重新绑定。
+  const active = affected.find(item => item.id === state.activeTabId);
+  if (active) {
+    renderIdeTabContent(active);
+    if (active.kind === "view") void updateLspPreviewForFile(active.path);
+  }
+  await loadProjectTree(renamed(root), `已重命名：${result.path}`);
 }
 
 async function deleteSelectedProjectEntry() {
-  const scope = projectRequestScope();
-  const originState = ideState;
-  const path = selectedProjectPath;
+  const { scope, path, kind, root, state, matches, affected, revision, check } = selectedProjectTarget();
   if (!path) {
     ideSetOperationStatus("请先选择要删除的文件或目录。", "error");
     return;
   }
-  const affected = originState.tabs.filter((item) => item.workspaceScope === scope.workspace
-    && (item.path === path || item.path.startsWith(`${path}/`)));
-  if (affected.some((item) => item.dirty)) {
-    if (!window.confirm("删除会丢弃相关标签中的未保存修改，仍要继续吗？")) return;
+  const recursive = kind === "dir";
+  const result = await reviewProjectFile({
+    title: recursive ? "删除目录？" : "删除文件？", path, pathLabel: "将要删除", affected, destructive: true,
+    hint: recursive ? "将永久删除此目录及其全部内容，无法撤销。" : "将永久删除此文件，无法撤销。",
+    accept: recursive ? "删除整个目录" : "删除文件",
+    submit: () => {
+      check();
+      return requestJson("/api/project/entry", {
+        method: "DELETE",
+        body: JSON.stringify({ expected_workspace: scope.workspace, path, revision, recursive, confirm: true }),
+      });
+    },
+  });
+  if (!result) return;
+  const activeRemoved = state.tabs.some(item => item.id === state.activeTabId && matches(item));
+  state.tabs = state.tabs.filter(item => !matches(item));
+  if (activeRemoved) state.activeTabId = state.tabs[0]?.id || null;
+  persistIdeTabsForScope(scope.workspace, state);
+  if (!projectRequestScopeCurrent(scope)) return;
+  for (const dir of expandedProjectPaths) {
+    if (projectPathIncludes(path, dir)) expandedProjectPaths.delete(dir);
   }
-  const recursive = selectedProjectKind === "dir";
-  if (!window.confirm(`确定删除${recursive ? "目录及其全部内容" : "文件"}“${path}”？此操作不可撤销。`)) return;
-  const currentTab = originState.tabs.find((item) => item.workspaceScope === scope.workspace && item.kind === "view" && item.path === path);
-  try {
-    await requestJson("/api/project/entry", {
-      method: "DELETE",
-      body: JSON.stringify({
-        expected_workspace: scope.workspace,
-        path,
-        revision: currentTab?.payload?.revision || null,
-        recursive,
-        confirm: true,
-      }),
-    });
-    originState.tabs = originState.tabs.filter(
-      (item) => item.workspaceScope !== scope.workspace
-        || !(item.path === path || item.path.startsWith(`${path}/`) || item.right === path || item.right?.startsWith(`${path}/`)),
-    );
-    originState.activeTabId = originState.tabs[0]?.id || null;
-    persistIdeTabsForScope(scope.workspace, originState);
-    if (!projectRequestScopeCurrent(scope)) return;
-    selectedProjectPath = "";
-    selectedProjectKind = "";
+  selectedProjectPath = "";
+  selectedProjectKind = "";
+  if (projectPathIncludes(path, ideDiffLeft)) ideDiffLeft = "";
+  if (projectPathIncludes(path, ideDiffRight)) ideDiffRight = "";
+  syncIdeDiffPathsUI();
+  if (activeRemoved && state.activeTabId) {
+    activateIdeTab(state.activeTabId);
+  } else {
     renderIdeTabbar();
-    if (ideState.activeTabId) activateIdeTab(ideState.activeTabId);
-    else updateProjectPreview("从左侧目录树选择文件进行查看或编辑。", "查看");
-    ideSetOperationStatus(`已删除：${path}`, "success");
-    await loadProjectTree(projectTreeRoot?.relative_path || "");
-  } catch (error) {
-    if (projectRequestScopeCurrent(scope)) ideSetOperationStatus(`删除失败：${error.message}`, "error");
+    if (!state.activeTabId) {
+      ideViewDiffMode = "view";
+      updateIdeModeToggleButton();
+      updateIdeSaveButton();
+      updateProjectPreview("从目录树选择文件进行查看或编辑。", "查看");
+      void updateLspPreviewForFile("");
+    }
   }
+  await loadProjectTree(projectPathIncludes(path, root) ? projectParentPath(path) : root, `已删除：${path}`);
 }
 
 // === IDE 工程窗口 · 阶段D：View/Diff 合并按钮状态机（plan §4.6 / 规格5） ===
 // view ⇄ diff 往复：进入 diff 以当前 view 文件为左、右默认同路径（self-diff 双栏同内容）；
 // 右侧换文件两路：ide-diff-right 输入回车 / 从目录树拖文件到右半 dropzone。
+function initProjectActionMenus() {
+  for (const trigger of document.querySelectorAll(".ide-toolbar [popovertarget]")) {
+    const menu = document.getElementById(trigger.getAttribute("popovertarget"));
+    if (!menu) continue;
+    const label = menu.querySelector('[data-role="project-entry-target"]');
+    const entries = Array.from(menu.querySelectorAll("button"));
+    const place = () => {
+      const anchor = trigger.getBoundingClientRect();
+      const left = menu.dataset?.x != null ? Number(menu.dataset.x) : label ? anchor.right - menu.offsetWidth : anchor.left;
+      menu.style.left = `${Math.max(8, Math.min(left, innerWidth - menu.offsetWidth - 8))}px`;
+      const top = menu.dataset?.y != null ? Number(menu.dataset.y)
+        : anchor.bottom + 5 + menu.offsetHeight > innerHeight ? anchor.top - menu.offsetHeight - 5 : anchor.bottom + 5;
+      menu.style.top = `${Math.max(8, Math.min(top, innerHeight - menu.offsetHeight - 8))}px`;
+    };
+    let target;
+    menu.addEventListener("beforetoggle", event => {
+      menu.toggleAttribute("data-open", event.newState === "open");
+      if (event.newState !== "open") {
+        if (menu.dataset) {
+          delete menu.dataset.x;
+          delete menu.dataset.y;
+        }
+        return;
+      }
+      target = { path: selectedProjectPath, kind: selectedProjectKind, scope: projectRequestScope() };
+      if (label) {
+        label.textContent = target.path || "请先在目录中选择文件或目录";
+        label.title = target.path;
+        entries.forEach(button => { button.disabled = !target.path; });
+      }
+    });
+    menu.addEventListener("toggle", event => {
+      if (event.newState === "open") {
+        place();
+        entries.find(button => !button.disabled)?.focus({preventScroll:true});
+      }
+    });
+    window.addEventListener("resize", () => { if (menu.matches(":popover-open")) place(); });
+    menu.addEventListener("click", event => {
+      if (!event.target.closest("button")) return;
+      menu.hidePopover();
+      if (!target || !projectRequestScopeCurrent(target.scope) || target.path !== selectedProjectPath || target.kind !== selectedProjectKind) {
+        event.stopPropagation();
+        ideSetOperationStatus("工程或选中项已变化，请重新选择。", "error");
+      }
+    }, true);
+    menu.addEventListener("keydown", event => {
+      if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const choices = entries.filter(item => !item.disabled);
+      const index = choices.indexOf(document.activeElement);
+      const delta = event.key === "ArrowDown" ? 1 : -1;
+      const next = event.key === "Home" ? 0 : event.key === "End" ? choices.length - 1
+        : (index + delta + choices.length) % choices.length;
+      choices[next]?.focus({preventScroll:true});
+    });
+  }
+}
+
 function toggleIdeViewDiffMode() {
   if (ideViewDiffMode === "view") {
     void enterIdeDiffMode();
@@ -19245,21 +21380,21 @@ function toggleIdeViewDiffMode() {
 function updateIdeModeToggleButton() {
   const button = actionButtons.get("project-mode-toggle");
   const paths = document.querySelector('[data-role="ide-diff-paths"]');
-  if (ideViewDiffMode === "diff") {
-    button?.classList.add("is-active");
-    setWuxiaIconOnly(button, "vision", "切换到文件查看");
-    if (paths) paths.hidden = false;
-  } else {
-    button?.classList.remove("is-active");
-    setWuxiaIconOnly(button, "diff", "切换到文件对比");
-    if (paths) paths.hidden = true;
+  const diff = ideViewDiffMode === "diff";
+  if (button) {
+    button.classList.toggle("is-active", diff);
+    button.setAttribute("aria-pressed", String(diff));
+    button.title = diff ? "结束对比，返回文件查看" : "切换到文件对比";
+    button.querySelector('[data-role="ide-mode-toggle-label"]').textContent = diff ? "查看" : "对比";
+    button.querySelector('[data-role="ide-mode-toggle-icon"]').src = `./assets/icons-wuxia/${diff ? "vision" : "diff"}.svg`;
   }
+  if (paths) paths.hidden = !diff;
 }
 
 async function enterIdeDiffMode() {
   const left = selectedProjectPath || ideDiffLeft || "";
-  if (!left) {
-    updateProjectPreview("先在目录树选择一个文件，再切换到对比。", "对比需要当前文件");
+  if (!left || selectedProjectKind === "dir") {
+    ideSetOperationStatus("请先在目录树选择要对比的文件。", "error");
     return;
   }
   projectFileOpenSerial += 1;
@@ -19325,7 +21460,7 @@ async function applyIdeDiffRight(path) {
 // === IDE 工程窗口 · 阶段E：多文件标签页 tab 管理（plan §4.7 / 规格6） ===
 // view tab 显示文件名，diff tab 显示 左名⇄右名（同文件 self-diff 显示 文件名⇄自身）；
 // 点击激活（按 tab.kind 切 mode 并渲染对应视图）、中键/关闭按钮关闭、关闭激活 tab 后激活右邻；
-// 上限 12 个 tab，超出关最旧未激活并提示一次；sessionStorage 持久（刷新存活、重启清空）。
+// 默认保留 12 个标签，优先关闭已保存的后台标签，所有标签都有草稿时保留草稿。
 
 function ideTabNewId() {
   return "ide-tab-" + Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-4);
@@ -19416,7 +21551,7 @@ function showIdeTabEvictNotice() {
   // 上限超出关最旧未激活 tab，提示一次。
   const notice = document.createElement("div");
   notice.className = "ide-tab-evict-toast";
-  notice.textContent = `标签已达上限 ${IDE_TAB_MAX}，已关闭最旧的未激活标签。`;
+  notice.textContent = `标签已达 ${IDE_TAB_MAX} 个，已关闭最早打开且没有待保存更改的后台标签。`;
   document.body.append(notice);
   window.setTimeout(() => notice.remove(), 2600);
 }
@@ -19425,7 +21560,9 @@ function evictOldestInactiveIdeTab() {
   if (ideState.tabs.length <= IDE_TAB_MAX) {
     return false;
   }
-  const idx = ideState.tabs.findIndex((tab) => tab.id !== ideState.activeTabId);
+  // 最后一个是刚加入、尚未激活的标签，也不能在这里移除。
+  const idx = ideState.tabs.findIndex((tab, index) => index < ideState.tabs.length - 1
+    && tab.id !== ideState.activeTabId && !tab.dirty && !tab.saving);
   if (idx < 0) {
     return false;
   }
@@ -19433,11 +21570,22 @@ function evictOldestInactiveIdeTab() {
   return true;
 }
 
+// 只滚动标签条。窄栏的「目录」键固定在左边，需要为它预留空间。
+function revealIdeTab(bar, tab = bar.querySelector(".ide-tab.is-active")) {
+  if (!tab || !bar.clientWidth) return;
+  const left = (bar.querySelector(".project-directory-toggle")?.offsetWidth || 0) + 4;
+  const offset = tab.getBoundingClientRect().left - bar.getBoundingClientRect().left;
+  const limit = bar.clientWidth - tab.offsetWidth - 4;
+  if (offset > limit) bar.scrollLeft += offset - limit;
+  else if (offset < left) bar.scrollLeft += offset - left;
+}
+
 function renderIdeTabbar() {
   const bar = document.querySelector('[data-role="ide-tabbar"]');
   if (!bar) {
     return;
   }
+  const focusInBar = bar.contains(document.activeElement);
   bar.replaceChildren();
   const layout = bar.closest(".project-layout");
   layout?.classList.toggle("has-open-file", ideState.tabs.length > 0);
@@ -19459,32 +21607,27 @@ function renderIdeTabbar() {
   });
   bar.append(directoryToggle);
   ideState.tabs.forEach((tab) => {
-    const el = document.createElement("button");
-    el.type = "button";
+    const el = document.createElement("div");
     el.className = "ide-tab" + (tab.id === ideState.activeTabId ? " is-active" : "");
     el.dataset.tabId = tab.id;
-    el.title =
-      tab.kind === "diff"
-        ? `对比：${tab.path} ⇄ ${tab.right || tab.path}`
-        : tab.path;
-    const label = document.createElement("span");
+    el.title = tab.kind === "diff" ? `对比：${tab.path} ⇄ ${tab.right || tab.path}` : tab.path;
+    const label = document.createElement("button");
+    label.type = "button";
     label.className = "ide-tab-label";
     label.textContent = tab.title;
+    label.setAttribute("aria-pressed", String(tab.id === ideState.activeTabId));
+    label.setAttribute("aria-label", el.title + (tab.dirty ? "，未保存" : ""));
     el.classList.toggle("is-dirty", Boolean(tab.dirty));
-    const close = document.createElement("span");
+    const close = document.createElement("button");
+    close.type = "button";
     close.className = "ide-tab-close";
+    // 图标库中的 stop.svg 是金色交叉线（×）。
     close.append(wuxiaIconElement("stop", "wuxia-icon-only"));
-    close.setAttribute("aria-label", "关闭标签");
-    close.title = "关闭标签";
+    close.title = `关闭 ${el.title}`;
+    close.setAttribute("aria-label", close.title);
     el.append(label, close);
-    el.addEventListener("click", (event) => {
-      if (event.target === close || close.contains(event.target)) {
-        event.stopPropagation();
-        closeIdeTab(tab.id);
-        return;
-      }
-      activateIdeTab(tab.id);
-    });
+    label.addEventListener("click", () => activateIdeTab(tab.id));
+    close.addEventListener("click", () => void closeIdeTab(tab.id));
     el.addEventListener("auxclick", (event) => {
       if (event.button === 1) {
         // 中键关闭
@@ -19499,6 +21642,9 @@ function renderIdeTabbar() {
     });
     bar.append(el);
   });
+  const active = bar.querySelector(".ide-tab.is-active");
+  if (focusInBar) active?.querySelector(".ide-tab-label")?.focus({ preventScroll: true });
+  revealIdeTab(bar, active);
 }
 
 function setIdeActiveTab(id, { skipRender = false } = {}) {
@@ -19631,30 +21777,51 @@ function activateIdeTab(id) {
   window.dispatchEvent(new CustomEvent("coolzhu-project-scope-changed"));
   setIdeActiveTab(id);
   // 按 tab.kind 切 mode 并同步关联状态，再渲染对应视图。
+  selectedProjectPath = tab.path;
+  selectedProjectKind = "file";
+  syncProjectTreeSelection();
   if (tab.kind === "diff") {
     ideDiffLeft = tab.path;
     ideDiffRight = tab.right || tab.path;
     syncIdeDiffPathsUI();
-    selectedProjectPath = tab.path;
-  } else {
-    selectedProjectPath = tab.path;
-    selectedProjectKind = "file";
-    syncProjectTreeSelection();
   }
   renderIdeTabContent(tab);
+  if (tab.payload) {
+    const mode = tab.kind === "diff" ? "对比" : tab.dirty ? "未保存" : tab.payload.editable ? "可编辑" : "只读";
+    ideSetOperationStatus(`${mode}：${tab.title}`);
+  }
   if (tab.payload && tab.kind === "view") void updateLspPreviewForFile(tab.path);
   else if (tab.kind === "diff") void updateLspPreviewForFile("");
 }
 
-function closeIdeTab(id) {
-  const idx = ideState.tabs.findIndex((tab) => tab.id === id);
-  if (idx < 0) {
+async function closeIdeTab(id) {
+  const tab = ideState.tabs.find((item) => item.id === id);
+  if (!tab) return;
+  if (tab.saving) {
+    ideSetOperationStatus("正在保存，请稍后再关闭。");
     return;
   }
-  if (ideState.tabs[idx].dirty && !window.confirm(`“${ideState.tabs[idx].title}”有未保存修改，确定关闭吗？`)) {
-    return;
+  if (tab.dirty) {
+    const scope = projectRequestScope();
+    const { path, payload } = tab;
+    const content = payload.content;
+    const unchanged = () => projectRequestScopeCurrent(scope) && ideState.tabs.includes(tab)
+      && tab.path === path && tab.payload === payload && payload.content === content && !tab.saving;
+    const confirmed = await reviewProjectFile({
+      title: "关闭前保存更改？", path, pathLabel: "文件", accept: "保存并关闭",
+      hint: "放弃更改会丢失上次保存后的编辑。", allowDiscard: true,
+      submit: async ({ discard }) => {
+        if (!unchanged()) throw new Error("文件状态已变化，请取消后重新关闭。");
+        if (!discard && (!await saveActiveIdeFile(tab, { closing: true }) || tab.dirty)) {
+          throw new Error("文件仍有未保存的更改，已保留标签。");
+        }
+        return true;
+      },
+    });
+    if (!confirmed || !unchanged()) return;
   }
-  const wasActive = ideState.tabs[idx].id === ideState.activeTabId;
+  const idx = ideState.tabs.indexOf(tab);
+  const wasActive = tab.id === ideState.activeTabId;
   ideState.tabs.splice(idx, 1);
   if (wasActive) {
     // 关闭激活 tab 后激活右邻（无右邻则左邻）。
@@ -19662,6 +21829,9 @@ function closeIdeTab(id) {
     if (next) {
       activateIdeTab(next.id);
     } else {
+      projectFileOpenSerial += 1;
+      projectLineWindowSerial += 1;
+      projectDiffRequestSerial += 1;
       ideState.activeTabId = null;
       ideViewDiffMode = "view";
       updateIdeModeToggleButton();
@@ -19672,6 +21842,8 @@ function closeIdeTab(id) {
         "查看",
       );
       updateIdeSaveButton();
+      ideSetOperationStatus(`已关闭：${tab.title}`);
+      void updateLspPreviewForFile("");
     }
   } else {
     persistIdeTabs();
@@ -19704,6 +21876,9 @@ function restoreIdeTabsOnInit() {
   if (!tab) {
     return;
   }
+  selectedProjectPath = tab.path;
+  selectedProjectKind = "file";
+  syncProjectTreeSelection();
   if (tab.kind === "diff") {
     ideViewDiffMode = "diff";
     ideDiffLeft = tab.path;
@@ -19712,9 +21887,6 @@ function restoreIdeTabsOnInit() {
     ideViewDiffMode = "view";
     ideDiffLeft = "";
     ideDiffRight = "";
-    selectedProjectPath = tab.path;
-    selectedProjectKind = "file";
-    syncProjectTreeSelection();
   }
   updateIdeModeToggleButton();
   syncIdeDiffPathsUI();
@@ -19741,17 +21913,18 @@ async function loadIdeDiffFiles(left, right) {
     }
     if (!rows.length) {
       // 同文件 / 内容一致：双栏完整显示文件内容（而非“无差异”占位）。
-      const [leftFile, rightFile] = await Promise.all([
-        requestJson(`/api/project/file?path=${encodeURIComponent(left)}&offset=0&limit=65536`),
-        requestJson(`/api/project/file?path=${encodeURIComponent(right)}&offset=0&limit=65536`),
-      ]);
+      const readFile = path => requestJson(`/api/project/file?path=${encodeURIComponent(path)}&offset=0&limit=65536`);
+      const leftRequest = readFile(left);
+      const [leftFile, rightFile] = await Promise.all([leftRequest, left === right ? leftRequest : readFile(right)]);
       if (!isCurrent()) return;
-      rows = diffAlignLines(
-        (leftFile.content || "").split("\n"),
-        (rightFile.content || "").split("\n"),
-      );
+      const leftLines = (leftFile.content || "").split("\n");
+      rows = leftFile.content === rightFile.content
+        ? leftLines.map(line => ({ type:"same", left:line, right:line }))
+        : diffAlignLines(leftLines, (rightFile.content || "").split("\n"));
       const identical = rows.every((row) => row.type === "same");
-      if (identical) {
+      if (leftFile.next_offset || rightFile.next_offset) {
+        metaText += identical ? " · 预览部分一致，内容已截断" : " · 仅预览文件开头";
+      } else if (identical) {
         metaText += " · 内容一致";
       }
     }
@@ -19767,6 +21940,13 @@ function persistIdeTabs() {
   persistIdeTabsForScope(projectWorkspaceScope, ideState);
 }
 
+function executionAvatar(spec) {
+  return avatarUrl(avatarForSession({
+    id: spec.session_id, avatar: sessionById(spec.session_id)?.avatar,
+    provider: spec.provider, model: spec.model,
+  }));
+}
+
 function initializeWorkbenchWindows() {
   window.CoolzhuNativeBrowserPanel?.init({
     scope: () => ({workspace:activeWorkspaceKey,workspace_path:projectWorkspaceScope,room:activeChatRoomId}),
@@ -19774,17 +21954,32 @@ function initializeWorkbenchWindows() {
     address: () => browserWindowElements().input,
     active: () => chatToolWindowId === "browser",
     status: browserWindowSetStatus,
-    url: (url, {preserveDraft = false} = {}) => { const {input,frame} = browserWindowElements(); if (input && !preserveDraft) input.value = url; if (frame) frame.dataset.currentUrl = url; window.CoolzhuWorkspacePanels?.browserLocation(url); },
+    url: (url, {preserveDraft = false} = {}) => {
+      const {input,frame} = browserWindowElements();
+      if (input && !preserveDraft) input.value = url;
+      if (frame) frame.dataset.currentUrl = url;
+      browserWindowUpdateNavigationControls();
+      window.CoolzhuWorkspacePanels?.browserLocation(url);
+    },
   });
   window.CoolzhuWorkspacePanels?.init({
     scope: () => ({ workspace: activeWorkspaceKey, workspaceId: activeWorkspaceId, room: activeChatRoomId, session: activeSessionId }),
     defaultWidth: CHAT_LAYOUT_DEFAULT_WIDTHS.right,
-    setWidth: width => setChatLayoutWidth("right", width, {persist:false,preserveScroll:true}),
+    setWidth: width => setChatLayoutWidth("right", width, {tool:true,persist:false,preserveScroll:true}),
     active: () => chatToolWindowId,
+    label: id => CHAT_TOOL_WINDOW_META[id]?.label,
     open: id => openChatToolWindow(id),
     close: options => closeChatToolWindow({ focusChat: true, restoreTab: false, restoreLayout: false, discardLayoutSnapshot: true, ...options }),
-    collapse: (preserveScroll = true) => { chatLayoutState.right = "closed"; chatLayoutState.narrowOpen = null; applyChatLayoutState({persist:true,preserveScroll}); },
+    collapse: (preserveScroll = true) => {
+      chatLayoutState.right = chatLayoutState.membersCollapsed ? "closed" : "auto";
+      chatLayoutState.narrowOpen = null;
+      setChatRightRailTab("collaboration");
+      applyChatLayoutState({persist:true,preserveScroll});
+    },
     refreshSchedules: () => refreshTaskSchedules(),
+    refreshGoals: () => refreshGoals(),
+    executionScope: projectRequestScope,
+    executionAvatar,
     refreshWechat: () => refreshClawbotWindow({silent:false}),
     resetBrowser: browserWindowResetContext,
     openBrowser: async url => { openChatToolWindow("browser"); const input = document.querySelector('[data-role="browser-window-input"]'); if (input) input.value = url; await browserWindowNavigate(); },
@@ -20062,21 +22257,36 @@ function pulseWorkbenchMotionState(windowId, state, durationMs = 900) {
   windowMotionTimers.set(windowId, timer);
 }
 
+const busyButtonLabels = new WeakMap();
+
 function setBusy(button, busy, label) {
   if (!button) return;
   if (!button.dataset.label) button.dataset.label = button.textContent.trim() || button.getAttribute("aria-label") || "操作";
+  if (busy && !busyButtonLabels.has(button)) {
+    busyButtonLabels.set(button, { name: button.getAttribute("aria-label"), title: button.title });
+  }
+  const original = busyButtonLabels.get(button);
   button.disabled = busy;
   button.classList.toggle("is-busy", busy);
   button.setAttribute("aria-busy", String(Boolean(busy)));
   const text = busy ? (label || "处理中") : button.dataset.label;
-  button.setAttribute("aria-label", text);
-  if (button.dataset.iconOnly === "true") { button.title = text; return; }
+  if (busy) button.setAttribute("aria-label", text);
+  else if (original) {
+    if (original.name === null) button.removeAttribute("aria-label");
+    else button.setAttribute("aria-label", original.name);
+    busyButtonLabels.delete(button);
+  }
+  if (button.dataset.iconOnly === "true") {
+    button.title = busy ? text : original?.title || text;
+    return;
+  }
   // 沿现有文字节点更新，保留图标和嵌套 span；不会重复追加文案。
   const walker = document.createTreeWalker(button, NodeFilter.SHOW_TEXT);
   const nodes = [];
   while (walker.nextNode()) {
     const node = walker.currentNode;
-    if (node.textContent.trim() && !node.parentElement?.closest("svg, [aria-hidden='true']")) nodes.push(node);
+    const hidden = node.parentElement?.closest("svg, [aria-hidden='true']");
+    if (node.textContent.trim() && (!hidden || !button.contains(hidden))) nodes.push(node);
   }
   if (nodes.length) {
     nodes[0].textContent = text;
@@ -20089,28 +22299,18 @@ function setBusy(button, busy, label) {
 function setSendButtonRunning(running) {
   setWorkbenchMotionState("chat", WORKBENCH_MOTION_STATES.chat, running);
   const button = actionButtons.get("send-message");
-  if (!button) {
-    return;
+  const stop = actionButtons.get("stop-reply");
+  if (button) {
+    button.disabled = running || !activeChatRoomId;
+    button.setAttribute("aria-busy", String(running));
   }
-  if (!button.dataset.label) {
-    button.dataset.label = button.textContent.trim() || "发送";
+  if (stop) {
+    stop.hidden = !running;
+    stop.disabled = false;
+    stop.querySelector('[data-role="stop-reply-label"]').textContent = "停止回复";
   }
-  button.disabled = false;
-  button.classList.toggle("is-busy", running);
-  const image = button.querySelector("img");
-  if (image) {
-    image.src = running ? "./assets/icons-wuxia/stop.svg" : "./assets/icons-wuxia/send.svg";
-  }
-  const textNode = Array.from(button.childNodes).find(
-    (node) => node.nodeType === Node.TEXT_NODE && node.textContent.trim(),
-  );
-  if (textNode) {
-    textNode.textContent = running ? "中止本轮" : button.dataset.label;
-  }
-  button.title = running
-    ? "中止当前回复；服务端将停止后续模型轮次、工具派发与后续写回"
-    : button.dataset.label;
-  button.setAttribute("aria-label", running ? "中止当前回复；服务端将停止后续模型轮次、工具派发与后续写回" : button.dataset.label);
+  reportConsoleActivity();
+  updateAgentTriggerText();
 }
 
 // 视频状态与停止等待由独立模块管理，后端状态仍为唯一事实来源。
@@ -20142,7 +22342,7 @@ function applyVideoToMessage(messageId, url) {
   if (list) list.scrollTop = list.scrollHeight;
 }
 
-function upsertMessage(message, { streaming = false, sessionId = activeSessionId } = {}) {
+function upsertMessage(message, { streaming = false, sessionId = message.session_id } = {}) {
   if (window.CoolzhuChatExperience?.intercept(message, streaming)) return null;
   const list = chatMessageList();
   if (!list) {
@@ -20158,10 +22358,12 @@ function upsertMessage(message, { streaming = false, sessionId = activeSessionId
     const messageKind = message.kind || existing.dataset.messageKind || "";
     existing.className = `message ${kindForMessage(message)}`;
     existing.classList.toggle("is-streaming", streaming);
+    existing.classList.toggle("is-selected", selectedMessageIds.has(messageId));
     existing.dataset.messageKind = messageKind;
     if (messageRole) {
       existing.dataset.messageRole = messageRole;
     }
+    if (sessionId) existing.dataset.sessionId = sessionId;
     const portrait = existing.querySelector(".portrait");
     if (portrait) {
       const avatarPath = avatarForAuthor(message.author, message.session_id || existing.dataset.sessionId || sessionId, messageRole, messageKind);
@@ -20174,6 +22376,8 @@ function upsertMessage(message, { streaming = false, sessionId = activeSessionId
       }
     }
     existing.querySelector("strong").textContent = message.author;
+    existing.querySelector("[data-message-select]")?.setAttribute("aria-label", `选择${message.author || ""}的消息，${existing.querySelector("time").firstChild.textContent}`);
+    updateMessageRecipient(existing);
     const content = existing.querySelector('[data-role="message-content"]') || existing.querySelector("p");
     if (content) {
       renderChatMessageText(content, message.content || "", {
@@ -20270,13 +22474,18 @@ function addMessage({ id, author, text, kind, icon, attachments = [], createdAt 
   article.innerHTML = `
     <img class="portrait" src="${avatarPath ? avatarUrl(avatarPath) : defaultIconUrlForIcon(icon)}" alt="" />
     <div>
-      <strong></strong>
+      <span class="message-heading">
+        <strong></strong>
+        <time>${new Date(createdAt || Date.now()).toLocaleTimeString("zh-CN", { hour12: false })}</time>
+        <button type="button" class="message-select" data-message-select aria-pressed="false" title="选择消息，可引用或转交"><span aria-hidden="true">✓</span></button>
+      </span>
       <div class="message-content" data-role="message-content"></div>
       <div class="attachments"></div>
     </div>
-    <time>${new Date(createdAt || Date.now()).toLocaleTimeString("zh-CN", { hour12: false })}</time>
   `;
   article.querySelector("strong").textContent = author;
+  article.querySelector("[data-message-select]").setAttribute("aria-label", `选择${author || ""}的消息，${article.querySelector("time").textContent}`);
+  updateMessageRecipient(article);
   renderChatMessageText(article.querySelector('[data-role="message-content"]'), text, {
     role,
     kind,
@@ -21085,15 +23294,15 @@ let sttChunks = [];
 let sttTailCapture = null;
 let sttSessionId = null;
 let isDictating = false;
+let dictationTarget = null;
 let audioRealtimeRunning = false;
 let audioRealtimeAutoTtsEnabled = false;
-// 语音输入选中的朗读音色（持久化）；voiceInputAwaitingTts 标记"本轮回复需自动朗读"（语音输入触发）。
+// 实时对话与手动朗读共享音色，普通听写只编辑草稿。
 let selectedTtsVoice = (() => { try { return localStorage.getItem("ttsVoice") || ""; } catch { return ""; } })();
 let selectedAudioInputDeviceId = (() => { try { return localStorage.getItem("audioInputDeviceId") || "default"; } catch { return "default"; } })();
 let selectedAudioOutputDeviceId = (() => { try { return localStorage.getItem("audioOutputDeviceId") || "default"; } catch { return "default"; } })();
 let stopAudioOutputDeviceWatcher = null;
 let stopAudioDeviceListWatcher = null;
-let voiceInputAwaitingTts = false;
 let audioRealtimeAwaitingReplyTts = false;
 let audioRealtimeResumeAfterTts = false;
 let activeTtsAudio = null;
@@ -21208,7 +23417,8 @@ async function discardSttCaptureResources() {
   sttChunks = [];
   sttSessionId = null;
   isDictating = false;
-  renderSttDictationButton("语音输入");
+  dictationTarget = null;
+  renderSttDictationButton("听写");
 }
 
 function releaseVoiceResourcesOnUnload() {
@@ -21311,16 +23521,12 @@ async function submitRealtimeFinalTranscript(text, { provider = "unknown" } = {}
   realtimeTurn.turnId = newRealtimeTurnId();
   audioRealtimeAwaitingReplyTts = true;
   audioRealtimeAutoTtsEnabled = true;
-  const input = document.querySelector('[data-role="message-input"]');
-  if (!input) return false;
-  input.value = transcript;
-  input.focus();
   emitLocalRealtimeSessionEvent("full_stream_turn_started", {
     turn_id: realtimeTurn.turnId,
     generation_id: realtimeTurn.generationId,
     provider,
   });
-  await sendMessage({ replaceActive: true });
+  await sendMessage({ replaceActive: true, transcript });
   return true;
 }
 
@@ -21488,9 +23694,9 @@ async function refreshAudioStatus() {
     }
     renderAudioRealtimeStatus(realtime, voices);
     setAudioRealtimeButtons(audioRealtimeRunning);
-    if (sttBtn) {
-      sttBtn.disabled = !status.stt_available;
-      sttBtn.title = status.stt_available ? "点击开始听写" : (status.error || "STT 不可用");
+    if (sttBtn && !isDictating && !dictationTarget && !sttSessionId) {
+      sttBtn.dataset.unavailable = status.stt_available ? "" : (status.error || "听写服务不可用");
+      syncComposerRoomControls();
     }
     if (ttsBtn) {
       ttsBtn.disabled = !status.tts_available;
@@ -22595,8 +24801,43 @@ function playTtsAudioUrl(audioUrl, { source = "manual", replace = true, playback
 async function sttDictateToggle() {
   if (isDictating) {
     await sttStopDictation();
+  } else if (audioRealtimeRunning || realtimeSessionRunning) {
+    composerNotice("请先结束实时语音对话，再开始普通听写。");
   } else {
-    await sttStartDictation();
+    if (!activeComposerDraft?.roomId || dictationTarget) return;
+    const input = document.querySelector('[data-role="message-input"]');
+    const draft = activeComposerDraft;
+    dictationTarget = { draft, position: input.selectionEnd, version: draft.version };
+    renderSttDictationButton("启动中", { disabled: true });
+    if (!await sttStartDictation()) {
+      dictationTarget = null;
+      renderSttDictationButton("听写");
+    }
+  }
+}
+
+function insertDictation(target, text) {
+  const draft = target?.draft;
+  if (!draft || composerDrafts.get(draft.key) !== draft) {
+    composerNotice("原聊天室已关闭，听写内容未插入。", true);
+    return;
+  }
+  const input = document.querySelector('[data-role="message-input"]');
+  const current = draft === activeComposerDraft;
+  const position = draft.version === target.version ? target.position : (current ? input.selectionEnd : draft.cursor);
+  const at = Math.min(position ?? draft.text.length, draft.text.length);
+  if (current) {
+    input.setRangeText(text, at, at, "end");
+    saveComposerDraft();
+    input.focus();
+    closeSlashPopover();
+    composerNotice("听写已插入，检查后再发送。");
+  } else {
+    draft.text = draft.text.slice(0, at) + text + draft.text.slice(at);
+    draft.version++;
+    draft.cursor = at + text.length;
+    persistComposerText(draft);
+    composerNotice("听写已插入开始录音时的聊天室草稿。");
   }
 }
 
@@ -22667,9 +24908,10 @@ async function sttStartDictation({ realtime = false, throwOnError = false } = {}
       throw e;
     }
 
-    renderSttDictationButton("停止", { recording: true });
+    renderSttDictationButton(realtime ? "结束语音" : "结束听写", { recording: true });
     setAudioRealtimeButtons(audioRealtimeRunning);
     showSttStatus("");
+    if (!realtime) composerNotice("听写中，点击「结束听写」插入文字。");
     await refreshAudioDeviceSelectors();
     return true;
   } catch (e) {
@@ -22688,7 +24930,7 @@ async function sttStartDictation({ realtime = false, throwOnError = false } = {}
     sttTailCapture = null;
     sttChunks = [];
     sttSessionId = null;
-    renderSttDictationButton("语音输入");
+    renderSttDictationButton("听写");
     if (e.name === "NotAllowedError") {
       showSttStatus("麦克风权限未授予，请点击浏览器地址栏左侧的锁图标，允许麦克风访问后刷新页面");
     } else if (e.name === "NotFoundError") {
@@ -22709,9 +24951,15 @@ function renderSttDictationButton(label, { recording = false, disabled = false }
   const icon = document.createElement("img");
   icon.src = iconUrl("microphone");
   icon.alt = "";
-  btn.replaceChildren(icon, label);
+  const text = document.createElement("span");
+  text.textContent = label;
+  btn.replaceChildren(icon, text);
+  btn.setAttribute("aria-pressed", String(recording));
+  btn.setAttribute("aria-label", label === "听写" ? "开始听写" : label);
+  btn.title = recording ? "听写中，点击结束" : label === "听写" ? "开始听写，识别后插入光标处" : label;
   btn.classList.toggle("is-recording", recording);
-  btn.disabled = disabled;
+  btn.disabled = disabled || (!recording && (!activeChatRoomId || Boolean(btn.dataset.unavailable)));
+  if (!disabled && !recording && btn.disabled) btn.title = activeChatRoomId ? btn.dataset.unavailable : "请先新建或选择聊天室";
 }
 
 function showSttStatus(msg) {
@@ -22742,7 +24990,8 @@ async function sttStopDictation() {
       await sttFinishDictation(result.blob, "wav");
     } catch (error) {
       showSttStatus("听写失败: " + error.message);
-      renderSttDictationButton("语音输入");
+      dictationTarget = null;
+      renderSttDictationButton("听写");
     }
     return;
   }
@@ -22756,6 +25005,7 @@ async function sttStopDictation() {
 }
 
 async function sttFinishDictation(recordedBlob = null, extension = "webm") {
+  const target = dictationTarget;
   if (!sttSessionId || (!recordedBlob && sttChunks.length === 0)) {
     if (audioRealtimeRunning) {
       try {
@@ -22768,6 +25018,8 @@ async function sttFinishDictation(recordedBlob = null, extension = "webm") {
     }
     sttSessionId = null;
     sttChunks = [];
+    dictationTarget = null;
+    renderSttDictationButton("听写");
     setAudioRealtimeButtons(false);
     return;
   }
@@ -22819,12 +25071,11 @@ async function sttFinishDictation(recordedBlob = null, extension = "webm") {
       transcriptText = String(result.text || "").trim();
     }
 
-    const input = document.querySelector('[data-role="message-input"]');
-    if (input && transcriptText) {
-      input.value = transcriptText;
-      input.focus();
+    if (transcriptText) {
       showSttStatus("");
-      if (realtimeFullStreamActive()) {
+      if (target || recordedBlob) {
+        insertDictation(target, transcriptText);
+      } else if (realtimeFullStreamActive()) {
         await submitRealtimeFinalTranscript(transcriptText, { provider: "mediarecorder_final" });
       } else if (audioRealtimeRunning) {
         const keepAutoTtsPending = audioRealtimeAutoTtsEnabled;
@@ -22832,11 +25083,7 @@ async function sttFinishDictation(recordedBlob = null, extension = "webm") {
         audioRealtimeResumeAfterTts = keepAutoTtsPending && realtimeSessionRunning;
         const realtimeStop = await stopAudioRealtimeState({ keepAutoTtsPending });
         renderAudioRealtimeStatus(realtimeStop);
-        await sendMessage();
-      } else {
-        // 普通语音输入：识别后自动发送，并标记本轮大模型回复需自动朗读。
-        voiceInputAwaitingTts = true;
-        await sendMessage();
+        await sendMessage({ transcript: transcriptText });
       }
     } else {
       if (audioRealtimeRunning) {
@@ -22849,7 +25096,8 @@ async function sttFinishDictation(recordedBlob = null, extension = "webm") {
   } finally {
     sttSessionId = null;
     sttChunks = [];
-    renderSttDictationButton("语音输入");
+    dictationTarget = null;
+    renderSttDictationButton("听写");
     setAudioRealtimeButtons(audioRealtimeRunning);
   }
 }

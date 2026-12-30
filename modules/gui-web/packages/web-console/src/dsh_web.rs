@@ -201,11 +201,8 @@ impl PendingAction {
                     || execution_id.is_empty()
                     || provider_id.is_empty()
                     || provider_id.len() > 192
-                    || !(parent.host_model_snapshots.get(session)
+                    || !parent.host_model_snapshots.get(session)
                         .is_some_and(|host| host.agent_session_id() == session)
-                        || parent.session_backend_model.as_ref().is_some_and(|agent|
-                            agent.id == *session && agent_session_backend::AgentSessionBackend::for_provider(&agent.provider)
-                                == agent_session_backend::AgentSessionBackend::DevinAcp))
                     || parent
                         .goal_phase
                         .as_ref()
@@ -218,14 +215,6 @@ impl PendingAction {
                     .as_ref()
                     .ok_or("DSH没有父轮事实数据库")?;
                 validate_frozen_parent_relations(db, parent).map_err(|e| e.reason())?;
-                if parent.session_backend_model.as_ref().is_some_and(|agent| agent.id == *session) {
-                    let connection = open_session_connection(db).map_err(|e| e.to_string())?;
-                    if !chat_run_admission::target_is_admitted_on(&connection,
-                        parent.parent_run_id.as_deref().ok_or("DSH缺少真实父运行")?, session)
-                        .map_err(|e| e.to_string())? {
-                        return Err("DSH模型不是本轮接纳的发送目标".into());
-                    }
-                }
                 let manager = extension_market::manager(root).map_err(|_| "DSH工程配置无法读取")?;
                 if !(if full_source {
                     dsh_execution::still_current(&manager, binding)
@@ -416,23 +405,15 @@ pub(super) async fn call_from_model(
         user_authorized: false,
         user_confirmed_twice: false,
     };
-    let mut outcome = run_action(action.clone(), invoke.clone(), pin).await;
-    let acp = devin_acp::bridge::current().is_some();
-    if acp && outcome.status == ToolOutcomeStatus::DryRunOnly
-        && outcome.permission_gate.decision.requires_ui() {
-        // ACP没有跨回合审批续接协议；不留下回合结束后执行、结果无法回传的请求。
-        // 必须同时返回终态拒绝；仅改文案仍会被外层记成 awaiting_approval 并锁住远端绑定。
-        outcome.status = ToolOutcomeStatus::Rejected;
-        outcome.summary_text = "本轮插件未执行：请先完成聊天室授权再重新发起；未保留延期执行请求。".into();
-    }
+    let outcome = run_action(action.clone(), invoke.clone(), pin).await;
     if outcome.status == ToolOutcomeStatus::DryRunOnly
-        && outcome.permission_gate.decision.requires_ui() && !acp
+        && outcome.permission_gate.decision.requires_ui()
     {
         settlement
             .handoff_approval()
             .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     }
-    finish_action(&action, &invoke, &outcome, !acp);
+    finish_action(&action, &invoke, &outcome, true);
     Ok(outcome)
 }
 

@@ -1,6 +1,7 @@
 //! OpenAI 订阅通过官方 Codex app-server 协议接入，不提取/转发 OAuth token，不冒充 HTTP API。
 //! 首批仅对话。CLI 独立目录、只读沙箱、禁用原生 shell/联网/多 Agent；宿主工具未开放。
 use super::*;
+use super::agent_session_backend::ModelStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
@@ -296,7 +297,14 @@ async fn models() -> ApiResult<Json<JsonValue>> {
     ))
 }
 
+pub(super) fn valid_model_id(model: &str) -> bool {
+    !model.trim().is_empty() && model.len() <= 1024 && !model.chars().any(char::is_control)
+}
+
 pub(super) fn validate_input(payload: &UpsertSessionRequest) -> ApiResult<()> {
+    if payload.model.as_deref().is_some_and(|model| !valid_model_id(model)) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "请选择订阅账号可用的模型。"));
+    }
     if payload
         .api_key_ref
         .as_deref()
@@ -386,11 +394,129 @@ impl Drop for Active {
     }
 }
 
+/// 正常终态必须由协议完成帧证明；缺完成回执或空回复一律失败，不重发本轮。
+async fn consume_model_stream(
+    stream: &mut ModelStream,
+    response: &mut crate::AgentModelResponse,
+    agent: &AgentSessionDto,
+    turn: &str,
+    room: Option<&str>,
+) -> Result<(), api::ApiError> {
+    // live 投影限频：每个增量都同步克隆全文并双锁落库会让消费端持续落后于生产端，
+    // 有界队列被短暂积压误判为“队列超限”。仅在投影窗口内写；正常终态在下方
+    // 强制补写最新全文，节流不丢尾、思考段仍不入 live 行。
+    const LIVE_FLUSH_INTERVAL: Duration = Duration::from_millis(800);
+    let live_room = room.filter(|_| !turn.is_empty());
+    let live_message_id = format!("live-{turn}-{}", agent.id);
+    let mut last_live_flush = std::time::Instant::now()
+        .checked_sub(LIVE_FLUSH_INTERVAL)
+        .unwrap_or_else(std::time::Instant::now);
+    while let Some(event) = stream.next_event().await? {
+        if let api::StreamEvent::ContentBlockDelta(event) = event {
+            match event.delta {
+                api::ContentBlockDelta::TextDelta { text } => {
+                    response.answer_text.push_str(&text);
+                    if let Some(room) = live_room {
+                        if last_live_flush.elapsed() >= LIVE_FLUSH_INTERVAL {
+                            crate::upsert_room_live_message(turn, room, crate::ChatMessageDto {
+                                id: live_message_id.clone(),
+                                author: agent.display_name.clone(),
+                                role: "assistant".to_string(),
+                                target: "聊天".to_string(),
+                                content: response.answer_text.clone(),
+                                kind: "assistant-partial".to_string(),
+                                attachments: Vec::new(),
+                            }, false);
+                            last_live_flush = std::time::Instant::now();
+                        }
+                    }
+                }
+                api::ContentBlockDelta::ThinkingDelta { thinking } => {
+                    response.reasoning_text.push_str(&thinking)
+                }
+                _ => {}
+            }
+        }
+    }
+    if !stream.protocol_completed() || response.answer_text.trim().is_empty() {
+        return Err(fail("会话未返回完整可见回复。"));
+    }
+    // 正常终态强制刷新：节流窗口内暂存的最新全文必须落盘（force 绕过内部频率上限）。
+    if let Some(room) = live_room {
+        crate::upsert_room_live_message(turn, room, crate::ChatMessageDto {
+            id: live_message_id,
+            author: agent.display_name.clone(),
+            role: "assistant".to_string(),
+            target: "聊天".to_string(),
+            content: response.answer_text.clone(),
+            kind: "assistant-partial".to_string(),
+            attachments: Vec::new(),
+        }, true);
+    }
+    Ok(())
+}
+
+pub(crate) async fn response(
+    agent: &AgentSessionDto,
+    prompt: &str,
+    image_urls: &[String],
+    history: &[crate::PersistedChatMessage],
+    roster: Option<&crate::ChatRosterResponse>,
+    room: Option<&str>,
+    parent: Option<&FrozenParentContext>,
+) -> crate::AgentModelResponse {
+    let turn = parent
+        .and_then(|p| p.public_turn_id.clone())
+        .unwrap_or_default();
+    let mut response = crate::AgentModelResponse {
+        execution_failed: true,
+        answer_text: String::new(),
+        reasoning_text: String::new(),
+        tool_requests: vec![],
+        tool_write_executed: false,
+        model_tool_calls_executed: true,
+        turn_id: turn.clone(),
+        used_real_model: false,
+        diagnostic_note: None,
+        context_footer: None,
+        context_usage: None,
+    };
+    let outcome = async {
+        let (mut stream, _, _) = crate::stream_agent_model(
+            agent,
+            prompt,
+            image_urls,
+            history,
+            roster,
+            &turn,
+            room,
+            parent.and_then(|p| p.parent_run_id.as_deref()),
+            parent,
+        )
+        .await?;
+        consume_model_stream(&mut stream, &mut response, agent, &turn, room).await
+    }
+    .await;
+    match outcome {
+        Ok(()) => {
+            response.execution_failed = false;
+            response.used_real_model = true;
+        }
+        Err(reason) => {
+            response.diagnostic_note = Some(reason.to_string());
+            response
+                .answer_text
+                .push_str(&format!("\n\n本轮未完成：{reason}"));
+        }
+    }
+    response
+}
+
 pub(crate) async fn start(
     agent: &AgentSessionDto,
     assembly: &ContextAssembly,
     parent: Option<&FrozenParentContext>,
-) -> Result<devin_acp::chat::ModelStream, api::ApiError> {
+) -> Result<ModelStream, api::ApiError> {
     let parent = parent
         .cloned()
         .ok_or_else(|| fail("订阅会话缺少冻结运行身份。"))?;
@@ -512,7 +638,7 @@ pub(crate) async fn start(
             })
             .await;
     });
-    Ok(devin_acp::chat::ModelStream::OpenAi(TextStream {
+    Ok(ModelStream::OpenAi(TextStream {
         events,
         cancel,
         completed: false,

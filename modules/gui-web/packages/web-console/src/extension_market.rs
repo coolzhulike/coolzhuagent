@@ -4,6 +4,7 @@ use plugins::{PluginKind, PluginSummary};
 
 pub(super) fn routes() -> Router {
     Router::new()
+        .route("/api/extension-market/access", get(session_access))
         .route("/api/extension-market/plugins", get(list_plugins))
         .route("/api/extension-market/plugins/install", post(install_plugin))
         .route("/api/plugins/install", post(install_plugin))
@@ -69,6 +70,109 @@ fn assert_workspace(expected: &str, workspace: &Path) -> ApiResult<()> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct AccessQuery {
+    room_id: String,
+    session_id: String,
+}
+
+// 只展示此刻可向模型提供的工具。不会创建运行、签发授权或调用插件。
+// 真正执行时仍由本轮快照、审批和工具执行器复核。
+#[derive(Default, Serialize)]
+struct ExtensionAccess {
+    skill: bool,
+    plugins: BTreeMap<String, usize>,
+    restricted: std::collections::BTreeSet<String>,
+    reason: Option<String>,
+}
+
+fn resolve_access(
+    definitions: &[ToolDefinition],
+    bindings: &[(String, String)],
+    permission: PermissionMode,
+) -> ExtensionAccess {
+    let available = definitions.iter()
+        .map(|tool| tool.name.as_str())
+        .collect::<HashSet<_>>();
+    let mut result = ExtensionAccess {
+        skill: available.contains("Skill") && required_permission_for_tool("Skill") <= permission,
+        ..Default::default()
+    };
+    for (plugin, name) in bindings {
+        if !available.contains(name.as_str()) {
+            continue;
+        }
+        if required_permission_for_tool(name) > permission {
+            result.restricted.insert(plugin.clone());
+        } else {
+            *result.plugins.entry(plugin.clone()).or_default() += 1;
+        }
+    }
+    result
+}
+
+fn current_access(query: &AccessQuery, snapshot: &session_config_service::Snapshot) -> ApiResult<ExtensionAccess> {
+    use agent_session_backend::AgentSessionBackend;
+    let blocked = |reason: &str| Ok(ExtensionAccess { reason: Some(reason.to_owned()), ..Default::default() });
+    let agent = &snapshot.agent;
+    let settings = &snapshot.parameters;
+    if !agent.enabled || !agent.selectable || agent.system {
+        return blocked("此会话不可用于普通聊天");
+    }
+    let backend = AgentSessionBackend::for_provider(&agent.provider);
+    if backend.validate(settings.backend_kind).is_err() {
+        return blocked("会话后端配置不一致，请检查模型设置");
+    }
+    if backend != AgentSessionBackend::LlmHttp {
+        return blocked("此会话后端未开放本地扩展工具");
+    }
+    let (model, tools, _) = chat_room_capabilities_sqlite(&default_session_sqlite_path(), &query.room_id)
+        .map_err(sqlite_api_error)?;
+    if !model { return blocked("聊天室已关闭模型调用"); }
+    if !tools { return blocked("聊天室已关闭工具调用"); }
+    if !settings.enable_llm_tools.unwrap_or_else(llm_tools_enabled) {
+        return blocked("模型工具调用未开启");
+    }
+    if settings.llm_tool_exposure.as_deref().map(normalize_llm_tool_exposure)
+        .unwrap_or_else(llm_tool_exposure_mode) == "dispatch-only" {
+        return blocked("此会话只开放语义调度入口");
+    }
+    let room = Some(query.room_id.as_str());
+    let definitions = llm_tool_definitions_for_session(&query.session_id, room).unwrap_or_default();
+    let mut bindings = Vec::new();
+    if definitions.iter().any(|tool| plugin_runtime::is_plugin_name(&tool.name)) {
+        let workspace = active_workspace_path();
+        for tool in manager(&workspace)?.aggregated_tools().map_err(plugin_error)? {
+            if let Ok(name) = plugin_runtime::exposed_name(&tool.definition().name) {
+                bindings.push((tool.plugin_id().to_string(), name));
+            }
+        }
+        if let Ok(dsh) = dsh_web::model_bindings(&workspace) {
+            for binding in dsh.into_values() {
+                bindings.push((binding.snapshot.plugin_id, binding.definition.name));
+            }
+        }
+    }
+    Ok(resolve_access(&definitions, &bindings, llm_tool_permission_for_room(room)))
+}
+
+async fn session_access(headers: HeaderMap, axum::extract::Query(query): axum::extract::Query<AccessQuery>)
+    -> ApiResult<Json<JsonValue>>
+{
+    tokio::task::spawn_blocking(move || {
+        let service = session_config_service::SessionConfigService::new(session_store(), &headers)?;
+        chat_room_name_for_permission(&query.room_id)?;
+        let snapshot = service.read(query.session_id.clone())?;
+        let access = current_access(&query, &snapshot)?;
+        Ok(Json(json!({
+            "workspace_id": workspace_identity(&active_workspace_path()),
+            "session_id": query.session_id,
+            "room_id": query.room_id,
+            "access": access,
+        })))
+    }).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "扩展可用状态读取中断"))?
+}
+
 #[derive(Serialize)]
 struct PluginListResponse {
     workspace_id: String,
@@ -88,7 +192,7 @@ fn plugin_catalog(workspace: &Path, manager: &plugins::PluginManager) -> ApiResu
     if let Ok(bindings) = dsh_web::model_bindings(workspace) {
         loaded.extend(bindings.into_values().map(|binding| binding.snapshot.plugin_id));
     }
-    let mut plugins: Vec<PluginEntry> = manager.list_plugins().map_err(plugin_error)?.into_iter()
+    let plugins: Vec<PluginEntry> = manager.list_plugins().map_err(plugin_error)?.into_iter()
         .map(|mut item| { let is_installed = installed.contains(&item.metadata.id);
             let is_loaded = loaded.contains(&item.metadata.id);
             if item.metadata.dsh.is_some() {
@@ -188,14 +292,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_devin_catalog_matches_market_entry_schema() {
-        // 使用真实内置目录生产者与市场消费类型，防止跨模块合入后目录接口整体读取失败。
-        let workspace = tempfile::tempdir().unwrap();
-        let entry: PluginEntry = serde_json::from_value(devin_plugin::catalog(workspace.path())).unwrap();
-        assert_eq!(entry.id, "devin-cloud@native");
-        assert!(entry.installed);
-        assert!(!entry.dsh);
-        assert!(entry.dsh_source_sha256.is_none());
-        assert!(!entry.enabled && !entry.loaded_in_chat);
+    fn extension_status_requires_session_exposure_and_room_permission() {
+        let mut plugin = skill_catalog::definition();
+        plugin.name = "plugin__format".into();
+        let mut community = skill_catalog::definition();
+        community.name = "dsh__preview".into();
+        let definitions = vec![skill_catalog::definition(), plugin, community];
+        let bindings = vec![
+            ("one".to_owned(), "plugin__format".to_owned()),
+            ("two".to_owned(), "dsh__preview".to_owned()),
+            ("missing".to_owned(), "plugin__not_in_session".to_owned()),
+        ];
+        let read = resolve_access(&definitions, &bindings, PermissionMode::WorkspaceWrite);
+        assert!(read.skill);
+        assert!(read.plugins.is_empty());
+        assert!(read.restricted.contains("one") && read.restricted.contains("two"));
+        assert!(!read.restricted.contains("missing"));
+        let full = resolve_access(&definitions, &bindings, PermissionMode::DangerFullAccess);
+        assert_eq!(full.plugins.len(), 2);
+        assert_eq!(full.plugins["one"], 1);
+        assert!(!full.plugins.contains_key("missing"));
+        assert!(!resolve_access(&[], &bindings, PermissionMode::DangerFullAccess).skill);
     }
+
 }

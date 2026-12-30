@@ -112,6 +112,9 @@
 
     #closeButton {
       position: fixed;
+      /* 宠物帧的透明区域也会命中点击，按钮必须位于图片和气泡上方。 */
+      z-index: 4;
+      cursor: pointer;
       right: 8px;
       bottom: 12px;
       width: 28px;
@@ -127,7 +130,7 @@
       transition: opacity 140ms ease;
     }
 
-    body:hover #closeButton {
+    body:hover #closeButton, #closeButton:focus-visible {
       opacity: 0.92;
     }
 
@@ -139,7 +142,8 @@
       top: 50%;
       transform: translate(-50%, -50%);
       z-index: 9;
-      min-width: 128px;
+      width: 138px;
+      box-sizing: border-box;
       padding: 6px;
       border: 1px solid rgba(255, 221, 91, 0.92);
       border-radius: 10px;
@@ -152,14 +156,27 @@
       gap: 4px;
     }
 
+    body:has(#petMenu.is-visible) #closeButton {
+      visibility: hidden;
+    }
+
+    #petMenu button:focus-visible, #closeButton:focus-visible {
+      outline: 2px solid #fff;
+      outline-offset: 1px;
+    }
+
+    #petMenu button:hover {
+      background: #ffe790;
+    }
+
     #petMenu button {
       width: 100%;
-      padding: 4px 12px;
+      padding: 4px 9px;
       border: 1px solid rgba(12, 23, 38, 0.9);
       border-radius: 7px;
       background: linear-gradient(180deg, #ffe270, #d18c19);
       color: #15130b;
-      font: 800 16px/1.3 "Microsoft YaHei", "Segoe UI", sans-serif;
+      font: 700 14px/1.25 "Microsoft YaHei", "Segoe UI", sans-serif;
       text-align: left;
       cursor: pointer;
       box-shadow: inset 0 1px #fff4a8, 0 1px 0 #5c3106;
@@ -176,11 +193,12 @@
   <img id="bubbleImage" src="" alt="" draggable="false" />
   <div id="bubbleText" aria-hidden="true"></div>
   <div id="petShadow"></div>
-  <button id="closeButton" aria-label="退出程序">×</button>
+  <button type="button" id="closeButton" aria-label="隐藏桌宠" title="隐藏桌宠，可从托盘恢复">×</button>
   <nav id="petMenu" aria-label="桌宠交互菜单">
+    <button type="button" data-act="console">显示控制台</button>
     <button type="button" data-act="martial">⚔ 剑术</button>
     <button type="button" data-act="sleep">😴 睡觉</button>
-    <button type="button" data-act="console">🖥 控制台</button>
+    <button type="button" data-act="hide">隐藏桌宠</button>
   </nav>
 
   <script>
@@ -711,6 +729,7 @@
     }
 
     async function handlePetDoubleClick(event) {
+      if (event?.target.closest("button, #petMenu")) return;
       event?.preventDefault();
       if (wasDragged) {
         wasDragged = false;
@@ -731,7 +750,7 @@
       lastToggleAt = now;
 
       setState("thinking");
-      const result = await call("toggle_console");
+      const result = await call("show_console_command");
       setState(result?.visible ? "success" : "idle", result || {});
     }
 
@@ -814,7 +833,8 @@
     document.body.addEventListener("dblclick", handlePetDoubleClick);
 
     document.getElementById("closeButton").addEventListener("click", () => {
-      call("quit_app");
+      hidePetMenu();
+      call("hide_pet_command");
     });
 
     // 右键交互菜单：点播表演（高优先级覆盖当前状态）/ 睡眠切换 / 打开控制台。
@@ -830,7 +850,24 @@
         sleepItem.textContent = state === "sleeping" ? "☀ 唤醒" : "😴 睡觉";
       }
       petMenu.classList.add("is-visible");
+      petMenu.querySelector("button")?.focus({ preventScroll: true });
     }
+
+    window.addEventListener("blur", hidePetMenu);
+    petMenu.addEventListener("keydown", event => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        hidePetMenu();
+        return;
+      }
+      if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+      event.preventDefault();
+      const items = Array.from(petMenu.querySelectorAll("button"));
+      const offset = event.key === "ArrowDown" ? 1 : -1;
+      const index = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
+        : (items.indexOf(document.activeElement) + offset + items.length) % items.length;
+      items[index].focus({ preventScroll: true });
+    });
 
     document.body.addEventListener("contextmenu", (event) => {
       event.preventDefault();
@@ -838,7 +875,7 @@
         hidePetMenu();
         return;
       }
-      recordPetActivity();
+      // 打开菜单本身不唤醒桌宠，保留可选的「唤醒」操作。
       showPetMenu();
     });
 
@@ -849,18 +886,17 @@
       }
       event.stopPropagation();
       const act = item.dataset.act;
+      const wasSleeping = state === "sleeping";
       hidePetMenu();
       recordPetActivity();
       if (act === "martial") {
         applyStatus({ state: "perform_martial", priority: 9, message: "武术时间！" });
-      } else if (act === "sleep") {
-        if (state === "sleeping") {
-          applyStatus({ state: "idle", message: "我醒啦。" });
-        } else {
-          applyStatus({ state: "sleeping", priority: 8, message: "我先睡了…" });
-        }
+      } else if (act === "sleep" && !wasSleeping) {
+        applyStatus({ state: "sleeping", priority: 8, message: "我先睡了…" });
       } else if (act === "console") {
-        await handlePetDoubleClick();
+        await call("show_console_command");
+      } else if (act === "hide") {
+        await call("hide_pet_command");
       }
     });
 

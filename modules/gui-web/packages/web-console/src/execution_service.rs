@@ -34,15 +34,13 @@ pub(crate) struct ExecutionSpec {
     pub deadline_ms: u64,
 }
 
-/// 契约按实际入口声明；ACP普通聊天不能推出ACP子Agent或Goal可用。
+/// 只有本地模型和 API 支持后台执行。
 pub(crate) fn require_capability(provider: &str, source: Source) -> Result<(), String> {
     use crate::agent_session_backend::AgentSessionBackend as B;
     match (B::for_provider(provider), source) {
-        (B::LlmHttp, _) | (B::DevinAcp, Source::Scheduled) => Ok(()),
-        (B::DevinAcp, Source::SessionTool) => Err("Devin ACP 尚未提供冻结模型快照的会话工具契约，子 Agent 未执行；普通聊天及定时 poll 不受此限制".into()),
-        (B::DevinAcp, Source::GoalPhase) => Err("Devin ACP Goal 阶段尚未开放，未派发请求".into()),
+        (B::LlmHttp, _) => Ok(()),
         (B::OpenaiSubscription, _) => Err("OpenAI 订阅目前仅开放文本聊天；后台任务、子 Agent 和 Goal 尚未派发".into()),
-        (B::DevinCloud, _) => Err("Devin Cloud 尚未接入共享执行服务，未派发请求".into()),
+        (B::Retired, _) => Err("会话接入方式已停用，未派发请求。".into()),
     }
 }
 
@@ -755,7 +753,7 @@ mod tests {
         .is_err());
         assert!(!parent.is_requested());
         assert!(require_capability("devin", Source::SessionTool).is_err());
-        assert!(require_capability("devin", Source::Scheduled).is_ok());
+        assert!(require_capability("devin", Source::Scheduled).is_err());
         assert!(require_capability("devin_cloud", Source::Scheduled).is_err());
     }
     #[tokio::test]

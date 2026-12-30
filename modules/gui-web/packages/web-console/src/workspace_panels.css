@@ -53,27 +53,51 @@ body.ui-3d .window-dock-more .window-dock-secondary { max-width:100%; }
 body.ui-3d .quick-catalog-panel,
 body.ui-3d .app-update-panel { width:100%; max-width:100%; min-width:0; }
 .quick-panel-intro { margin:0 0 14px; color:#D4E5D9; font-size:13px; line-height:1.6; }
-.quick-catalog-facts { display:flex; flex-wrap:wrap; gap:6px 14px; margin:0 0 12px; color:#D4E5D9; font-size:12px; }
-.quick-catalog-facts b { color:#EDF1E8; font-weight:600; }
 .quick-catalog-list { display:grid; gap:10px; margin-top:12px; }
 .quick-catalog-item { display:grid; gap:7px; padding:11px; border:1px solid #587B66; border-radius:8px; background:rgba(11,34,28,.94); color:#EDF1E8; }
 .quick-catalog-item strong { font-size:14px; overflow-wrap:anywhere; }
 .quick-catalog-item small { color:#C5D7C8; font-size:12px; overflow-wrap:anywhere; }
 .quick-catalog-item p { margin:0; font-size:13px; line-height:1.55; overflow-wrap:anywhere; }
 body.ui-3d .quick-catalog-item button { justify-self:start; min-height:30px; }
-.app-update-facts { display:grid; gap:8px; margin:0 0 15px; }
-.app-update-facts > div { display:grid; grid-template-columns:minmax(90px,36%) minmax(0,1fr); gap:8px; padding:8px 10px; border:1px solid #49695B; border-radius:6px; background:rgba(10,31,26,.85); }
-.app-update-facts dt { color:#C5D7C8; font-size:12px; }
-.app-update-facts dd { margin:0; color:#EDF1E8; font-size:13px; overflow-wrap:anywhere; }
-.app-update-state { margin:0 0 6px; color:#EDF1E8; font-weight:700; }
-.app-update-message { min-height:1.5em; margin:0 0 12px; color:#D4E5D9; font-size:13px; line-height:1.55; overflow-wrap:anywhere; }
-.app-update-actions { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:12px; }
-.app-update-actions a { display:inline-flex; align-items:center; min-height:34px; padding:5px 10px; box-sizing:border-box; border:1px solid #86B49A; border-radius:6px; color:#EDF1E8; background:#19392B; font-size:13px; text-decoration:none; }
-.app-update-actions a[hidden] { display:none; }
-.app-update-actions a:hover { background:#285742; }
-.app-update-actions a:focus-visible { outline:2px solid #B8D9C6; outline-offset:2px; }
-.app-update-scope { display:block; color:#C5D7C8; font-size:12px; line-height:1.5; }
-@media (max-width:480px) { .app-update-facts > div { grid-template-columns:1fr; gap:3px; } }
+/* 软件更新只提供版本查询和发布页，操作区独立于滚动的版本信息。 */
+#chat-right-rail .app-update-workbench-window.is-active,
+#chat-right-rail .app-update-panel { min-height:0; height:100%; overflow:hidden; box-sizing:border-box; }
+#chat-right-rail .app-update-panel {
+  display:grid; grid-template-rows:auto minmax(0,1fr) auto; grid-template-columns:minmax(0,1fr); gap:10px; padding:6px 8px;
+}
+#chat-right-rail .app-update-state {
+  margin:0; padding:10px 12px; font-size:15px; font-weight:650; line-height:1.45; overflow-wrap:anywhere;
+  color:#e3f1e3; border-radius:8px; background:#1b382b; border:1px solid #42694f;
+}
+.app-update-state::before { content:""; display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:9px; background:#97ac9c; }
+.app-update-state:is([data-update-status="up_to_date"],[data-update-status="update_available"])::before { background:#8fddab; }
+.app-update-state[data-update-status="check_failed"]::before { background:#ffb984; }
+.app-update-content { overflow:auto; min-height:0; padding:2px; overscroll-behavior:contain; }
+.app-update-message { margin:0 0 12px; color:#e3eddf; font-size:13px; line-height:1.6; overflow-wrap:anywhere; }
+.app-update-message:empty { display:none; }
+.app-update-facts { margin:0 0 12px; }
+.app-update-facts > div { display:grid; grid-template-columns:minmax(78px,32%) minmax(0,1fr); gap:8px; padding:10px 2px; border-bottom:1px solid #395344; }
+.app-update-facts dt { color:#bbd1c0; font-size:13px; }
+.app-update-facts dd { margin:0; color:#edf4e8; font-size:13px; overflow-wrap:anywhere; }
+.app-update-scope { display:block; color:#bdd1c2; font-size:12px; line-height:1.6; }
+#chat-right-rail .app-update-actions {
+  display:flex; align-items:center; justify-content:flex-end; gap:8px; padding-top:8px; border-top:1px solid #466250;
+}
+#chat-right-rail .app-update-actions :is(a,button) {
+  display:inline-flex; align-items:center; justify-content:center; min-height:38px; padding:6px 14px;
+  font-size:13px; box-sizing:border-box; border:1px solid #658f72; border-radius:7px;
+  color:#eaf5e9; background:#163828; text-decoration:none;
+}
+#chat-right-rail .app-update-actions button { background:#28664c; color:#f2fff3; border-color:#7fbb93; }
+#chat-right-rail .app-update-actions a[hidden] { display:none; }
+#chat-right-rail .app-update-actions :is(a,button):hover { filter:brightness(1.15); }
+#chat-right-rail .app-update-actions :is(a,button):focus-visible,
+#chat-right-rail .app-update-content:focus-visible { outline:2px solid #e3cb8d; outline-offset:-2px; }
+@container extension (max-width:310px) {
+  .app-update-facts > div { grid-template-columns:minmax(0,1fr); gap:3px; }
+  #chat-right-rail .app-update-actions { flex-direction:column; gap:5px; }
+  #chat-right-rail .app-update-actions :is(a,button) { width:100%; min-height:36px; }
+}
 
 /* 正文仅保留紧凑引用；图片原尺寸与视频播放交给右栏。 */
 body.ui-3d .workbench-window .rich-media-frame { display:inline-flex; flex-direction:column; align-items:flex-start; vertical-align:middle; gap:4px; margin:5px 8px 5px 0; max-width:min(240px,100%); }

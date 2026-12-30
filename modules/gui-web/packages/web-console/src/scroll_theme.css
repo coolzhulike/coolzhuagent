@@ -173,11 +173,11 @@ body.ui-3d .shell.ui-redesign :is(.window-tab, .chat-right-tab, .chat-main-actio
   body.ui-3d .scroll-frame-gem-bottom { background-position:center -143px; }
 }
 
-/* 三个真实环境入口分列在居中字标两侧；两侧等宽，字标不随文本长短偏移。 */
+/* 两侧等宽，让字标对准上方玉石，不受工程名和聊天室名长度影响。 */
 body.ui-3d .layout-top-region {
   display:grid;
   grid-template-areas:"identity brand context" !important;
-  grid-template-columns:minmax(0,1fr) minmax(230px,290px) minmax(0,1fr) !important;
+  grid-template-columns:minmax(0,1fr) clamp(122px,12vw,174px) minmax(0,1fr) !important;
   gap:10px;
   overflow:visible;
   z-index:20;
@@ -218,15 +218,45 @@ body.ui-3d .layout-top-region > .brand-banner .brand-banner-title {
 }
 body.ui-3d .layout-top-region > .overview-card {
   grid-area:identity;
-  padding:6px 9px;
+  padding:4px 8px;
   background:rgba(3,20,17,.76);
 }
+body.ui-3d .layout-top-region .overview-identity {
+  grid-template-columns:minmax(0,1fr);
+  align-items:center;
+}
+body.ui-3d .layout-top-region .overview-identity-copy {
+  grid-column:1; align-items:center; gap:12px;
+}
+body.ui-3d .layout-top-region .overview-identity-copy .overview-agent-field { flex:none; }
+body.ui-3d .layout-top-region .overview-identity-copy .overview-field,
+body.ui-3d .layout-top-region > .top-chat-context > .top-chat-room-slot {
+  display:flex; align-items:center; gap:10px;
+}
+body.ui-3d .layout-top-region .overview-identity-copy .overview-agent-field > .overview-field-label,
+body.ui-3d .layout-top-region .overview-agent-name [data-role="overview-agent-label"] { display:none; }
+body.ui-3d .layout-top-region .overview-identity-copy .overview-agent-name {
+  display:inline-flex; align-items:center; width:auto; gap:4px; padding:3px 5px;
+}
+body.ui-3d .layout-top-region .overview-agent-name .overview-mascot {
+  display:grid; position:relative; inset:auto; width:26px; height:26px; min-height:0; max-height:26px; margin:0; padding:0;
+  border:0; border-radius:50%; overflow:hidden; flex:none;
+}
+body.ui-3d .layout-top-region .overview-agent-name .overview-mascot img {
+  width:100%; height:100%; min-height:0; max-height:26px; object-fit:cover;
+}
+body.ui-3d .layout-top-region .overview-workspace-control,
+body.ui-3d .layout-top-region .top-chat-room-slot > .top-chat-room-entry {
+  min-width:0; flex:1 1 0; width:auto;
+}
+body.ui-3d .layout-top-region .overview-workspace-control { display:flex; }
+body.ui-3d .layout-top-region .overview-workspace-control > .overview-workspace-name { width:100%; min-width:0; }
 body.ui-3d .layout-top-region > .top-chat-context {
   grid-area:context;
-  grid-template-columns:minmax(0,1fr) auto auto;
+  grid-template-columns:minmax(0,1fr) auto;
   grid-template-rows:minmax(0,1fr);
   gap:8px;
-  padding:6px 9px;
+  padding:4px 8px;
   background:rgba(3,20,17,.76);
   overflow:visible;
 }
@@ -251,7 +281,7 @@ body.ui-3d .layout-top-region > .top-chat-context > .top-chat-permissions {
 }
 body.ui-3d .top-chat-permissions > summary {
   display:flex; align-items:center; justify-content:center; gap:5px;
-  height:27px; min-height:27px; padding:0 7px;
+  height:36px; min-height:36px; padding:0 11px;
   border:1px solid #6d9179; border-radius:6px;
   background:linear-gradient(#1a392dbd,#0a231bcf); color:#d8c28f;
   cursor:pointer; list-style:none; white-space:nowrap; font-size:10px;
@@ -263,7 +293,7 @@ body.ui-3d .top-chat-permissions > summary::after {
   transform:rotate(45deg) translateY(-2px);
 }
 body.ui-3d .top-chat-permissions[open] > summary { border-color:#b8d9c6; background:#214b39; }
-body.ui-3d .top-chat-permissions .chat-permission-status { color:#edf1e8; font-size:11px; font-weight:650; }
+body.ui-3d .top-chat-permissions .chat-permission-status { color:#edf1e8; font-size:13px; font-weight:650; }
 body.ui-3d .top-chat-permissions:not([open]) > .top-chat-permission-dialog { display:none; }
 body.ui-3d .top-chat-permissions > .top-chat-permission-dialog {
   position:absolute; top:calc(100% + 8px); right:0; z-index:40;
@@ -285,43 +315,43 @@ body.ui-3d .top-chat-permission-dialog > small {
 }
 body.ui-3d .layout-top-region .overview-field-label,
 body.ui-3d .layout-top-region .top-chat-room-slot > span {
+  flex:none;
   color:#c1c9b8;
-  font-size:10px;
+  font-size:12px;
   letter-spacing:.02em;
 }
 body.ui-3d .layout-top-region :is(.overview-agent-name,.overview-workspace-name,.top-chat-room-entry) {
-  height:27px;
-  min-height:27px;
+  height:36px;
+  min-height:36px;
   border-color:#6d9179;
   background:linear-gradient(#1a392dbd,#0a231bcf);
 }
-body.ui-3d .layout-top-region .top-chat-room-entry > strong { text-align:left; }
+body.ui-3d .layout-top-region :is(button,summary):is(:hover,:focus-visible,[aria-expanded="true"]) {
+  border-color:#a1d0b1; background:#214b39;
+}
+body.ui-3d .layout-top-region .top-chat-room-slot .top-chat-room-entry > strong {
+  flex:1; min-width:0; text-align:left; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
 @media (max-width:1050px) {
   body.ui-3d .layout-top-region {
-    grid-template-areas:"identity brand context" !important;
-    grid-template-columns:minmax(0,1fr) 190px minmax(0,1fr) !important;
+    grid-template-columns:minmax(0,1fr) 116px minmax(0,1fr) !important;
     gap:7px;
   }
-  body.ui-3d .layout-top-region > .brand-banner { display:grid; }
-  body.ui-3d .layout-top-region > .brand-banner .brand-banner-art { background-size:100% auto; }
-  body.ui-3d .layout-top-region .overview-mascot { display:none; }
-  body.ui-3d .layout-top-region .overview-identity { grid-template-columns:minmax(0,1fr); }
+  body.ui-3d .layout-top-region .overview-identity-copy { gap:6px; }
+  body.ui-3d .layout-top-region .overview-identity-copy .overview-field-divider { height:22px; }
+  body.ui-3d .top-chat-permissions > summary > span { display:none; }
+}
+@media (max-width:920px) {
   body.ui-3d .layout-top-region .overview-field-label,
   body.ui-3d .layout-top-region .top-chat-room-slot > span { display:none; }
-  body.ui-3d .layout-top-region .overview-identity-copy .overview-field,
-  body.ui-3d .layout-top-region .top-chat-room-slot { grid-template-rows:minmax(0,1fr); }
-  body.ui-3d .layout-top-region .overview-identity-copy .overview-field-divider { height:22px; }
-  body.ui-3d .layout-top-region > .top-chat-context { grid-template-columns:minmax(0,1fr) auto; }
-  body.ui-3d .layout-top-region > .top-chat-context > .chat-top-statuses { display:none; }
-  body.ui-3d .top-chat-permissions > summary > span { display:none; }
 }
 @media (max-width:760px) {
   body.ui-3d .layout-top-region {
-    grid-template-areas:"identity brand context" !important;
-    grid-template-columns:minmax(0,1fr) 150px minmax(0,1fr) !important;
+    grid-template-areas:"identity context" !important;
+    grid-template-columns:minmax(0,1fr) minmax(0,1.18fr) !important;
     gap:4px;
   }
-  body.ui-3d .layout-top-region > .brand-banner .brand-banner-art { background-size:100% auto; }
+  body.ui-3d .layout-top-region > .brand-banner { display:none; }
   body.ui-3d .layout-top-region > :is(.overview-card,.top-chat-context) { padding:4px; }
   body.ui-3d .layout-top-region .overview-identity-copy { column-gap:4px; }
   body.ui-3d .layout-top-region > .top-chat-context { gap:3px; }
