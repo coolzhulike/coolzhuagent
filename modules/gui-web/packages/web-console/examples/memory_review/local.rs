@@ -17,6 +17,8 @@ use std::{
 
 #[path = "local/collection.rs"]
 mod collection;
+#[path = "local/pressure.rs"]
+mod pressure;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const DIM: usize = 512;
 const MAX_INPUT: usize = 8 * 1024 * 1024;
@@ -64,6 +66,11 @@ impl Archive {
         let mut db = Connection::open(path)?;
         db.execute_batch("CREATE TABLE facts(
           id TEXT PRIMARY KEY, body TEXT NOT NULL, visible INTEGER NOT NULL, vec BLOB, tokens INTEGER);")?;
+        db.execute_batch("CREATE TABLE generation(origin BLOB NOT NULL,epoch INTEGER NOT NULL);
+            INSERT INTO generation VALUES(randomblob(16),0);
+            CREATE TRIGGER add_fact AFTER INSERT ON facts BEGIN UPDATE generation SET epoch=epoch+1; END;
+            CREATE TRIGGER change_fact AFTER UPDATE ON facts BEGIN UPDATE generation SET epoch=epoch+1; END;
+            CREATE TRIGGER remove_fact AFTER DELETE ON facts BEGIN UPDATE generation SET epoch=epoch+1; END;")?;
         let tx = db.transaction()?;
         for row in docs {
             tx.execute(
@@ -145,6 +152,7 @@ struct Request {
     mode: Mode,
     query: String,
     vector: Option<String>,
+    cache: Option<pressure::Spec>,
 }
 
 #[derive(Serialize, Debug)]
@@ -270,7 +278,9 @@ pub(super) fn serve(dataset: &str) -> Result<()> {
     let (docs, cases) = match dataset {
         "fixed" => (fixture::corpus(), fixture::validation()),
         "extended" => collection::extended(),
-        _ => return Err("仅接受 fixed / extended 合成集".into()),
+        "pressure" => pressure::corpus(false),
+        "shifted" => pressure::corpus(true),
+        _ => return Err("未知合成集".into()),
     };
     let mut archive = Archive::create(&root.path().join("review.sqlite"), &docs)?;
     let filtered: Vec<_> = docs.iter().filter(|d| visible(d)).collect();
@@ -293,6 +303,7 @@ pub(super) fn serve(dataset: &str) -> Result<()> {
     drop(docs);
     archive.index(read_line(&mut lines)?.ok_or("缺少索引")?)?;
     send(json!({"indexed":true}))?;
+    let mut cache = pressure::Cache::default();
     while let Some(input) = read_line::<Request>(&mut lines)? {
         let start = Instant::now();
         if input.query.len() > 4096 || input.query.trim().is_empty() {
@@ -303,10 +314,19 @@ pub(super) fn serve(dataset: &str) -> Result<()> {
             (Mode::Keyword, Some(_)) | (_, None) => return Err("查询向量与方案不匹配".into()),
             (_, Some(encoded)) => decode(&encoded)?,
         };
-        let docs = archive.read(input.mode != Mode::Keyword)?;
-        let answer = select(&docs, &input.query, input.mode, &vector)?;
+        let (answer, stats) = if let Some(spec) = input.cache {
+            if input.mode != Mode::Adaptive {
+                return Err("压力对照固定使用按需重排".into());
+            }
+            let (answer, stats) = cache.query(&archive, spec, &input.query, &vector)?;
+            (answer, Some(stats))
+        } else {
+            cache = pressure::Cache::default();
+            let docs = archive.read(input.mode != Mode::Keyword)?;
+            (select(&docs, &input.query, input.mode, &vector)?, None)
+        };
         let took = start.elapsed().as_micros();
-        send(json!({"result":answer,"retrieve_us":took}))?;
+        send(json!({"result":answer,"retrieve_us":took,"cache":stats}))?;
     }
     Ok(())
 }

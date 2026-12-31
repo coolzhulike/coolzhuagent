@@ -129,6 +129,7 @@ def measure(review, models, mode, repeats, **extra):
     scores = Counter()
     evidence, latency, retrieval, embedding, context, summary_time = [], [], [], [], [], []
     resource = Resources(review.child.pid)
+    pass_rss = []
     cases = review.data["cases"]
     for cycle in range(repeats):
         for i, case in enumerate(cases):
@@ -149,6 +150,8 @@ def measure(review, models, mode, repeats, **extra):
             retrieval.append(response["retrieve_us"] / 1000)
             context.append(count)
             resource.sample()
+            if i == len(cases) - 1:
+                pass_rss.append(round(resource.samples[-1] / 2**20, 2))
             ids = item["ids"]
             selected = set(ids)
             if (not review.rules <= selected <= review.available or len(ids) != len(selected)
@@ -172,7 +175,8 @@ def measure(review, models, mode, repeats, **extra):
     return {"scores": dict(scores), "query_to_context_ms": distribution(latency),
             "rust_retrieve_and_render_ms": distribution(retrieval), "query_embedding_ms": distribution(embedding),
             "summary_ms": distribution(summary_time), "context_tokens": distribution(context),
-            "tokens_one_pass": sum(x["tokens"] for x in evidence), "cases": evidence, **resource.report()}
+            "tokens_one_pass": sum(x["tokens"] for x in evidence), "cases": evidence,
+            "rss_after_passes_mib": pass_rss, **resource.report()}
 
 
 def run(binary, models, repeats):
@@ -185,8 +189,46 @@ def run(binary, models, repeats):
     return result
 
 
+def pressure(binary, models, repeats):
+    result = {}
+    for dataset in ("pressure", "shifted"):
+        with Review(binary, dataset) as review:
+            setup = review.prepare(models)
+            reference = measure(review, models, "adaptive", repeats)
+            methods = {"unlimited": reference}
+            for kib in (128, 512, 2048):
+                for policy in ("fifo", "value", "protected"):
+                    current = measure(review, models, "adaptive", repeats, cache={"kib": kib, "policy": policy})
+                    methods[f"{policy}_{kib}"] = current
+                    stats = [c["cache"] for c in current["cases"]]
+                    if any(r["resident"] > kib * 1024 or r["cold_rows"] > 1024 for r in stats):
+                        raise AssertionError("缓存或单次回源超限")
+                    missing = []
+                    recovered = []
+                    for i, (case, baseline) in enumerate(zip(current["cases"], reference["cases"], strict=True)):
+                        if case["ids"] != baseline["ids"]:
+                            missing.append(i)
+                        probe = stats[i]
+                        if (set(probe["first_ids"]) - review.rules and
+                                set(baseline["ids"]) - set(probe["first_ids"]) and case["ids"] == baseline["ids"]):
+                            recovered.append(i)
+                    current["cache_summary"] = {
+                        "hot_bytes": max(r["resident"] for r in stats),
+                        "max_decode_bytes": max(r["decoded"] for r in stats),
+                        "rebuild_ms": sum(r["rebuild_us"] for r in stats) / 1000,
+                        "changed_cases": missing, "partial_recoveries": recovered,
+                        "fallback_reasons": dict(Counter(r["reason"] for r in stats if r["reason"])),
+                    }
+                    if policy == "protected" and missing:
+                        raise AssertionError(f"保护档偏离持久层选择 {missing}")
+            setup["methods"] = methods
+            result[dataset] = setup
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pressure", action="store_true")
     parser.add_argument("--models", type=Path, required=True)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
@@ -202,7 +244,8 @@ def main():
               "python": platform.python_version(), "ort": ort.__version__, "numpy": np.__version__,
               "tokenizers": tokenizers.__version__, "load_ms": round((CLOCK() - start) / 1e6, 2),
               "load_resources": setup.report(), "gpu_board_start_mib": initial, "production": False}
-    report["datasets"] = run(args.binary, models, args.repeats)
+    experiment = pressure if args.pressure else run
+    report["datasets"] = experiment(args.binary, models, args.repeats)
     report["gpu_board_end_mib"] = board_memory_mib()
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf8")
 
