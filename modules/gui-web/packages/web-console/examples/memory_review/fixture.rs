@@ -66,8 +66,10 @@ impl MemoryBeadView for Record {
 
 impl Record {
     pub fn eligible(&self) -> bool {
-        matches!(self.scope.as_str(), "project" | "agent-a/room-1")
-            && self.source != "tool"
+        matches!(
+            self.scope.as_str(),
+            "project" | "agent-a/room-1" | "agent-a/room-1/task-1"
+        ) && self.source != "tool"
             && self.source != "inference"
             && self.layer() != "L4"
             && runtime::is_memory_bead_active(self)

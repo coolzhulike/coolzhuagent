@@ -59,7 +59,7 @@ fn similarity(left: &[f32], right: &[f32]) -> f32 {
     }
 }
 
-fn hybrid<'a>(
+pub(super) fn hybrid<'a>(
     docs: &[&'a Record],
     query: &str,
     vector: &[f32],
