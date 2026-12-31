@@ -23,6 +23,10 @@ pub struct Profile {
     token: String,
 }
 impl Profile {
+    #[cfg(windows)]
+    pub(crate) fn token(&self) -> &str {
+        &self.token
+    }
     pub fn generate(endpoint: Endpoint) -> Result<Self> {
         Ok(Self {
             endpoint,

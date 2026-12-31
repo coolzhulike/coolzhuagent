@@ -198,9 +198,16 @@ impl Drop for Listener {
 
 pub async fn serve(hub: Hub, addr: SocketAddr, cert: &Certificate) -> anyhow::Result<Listener> {
     anyhow::ensure!(private(addr.ip()), "必须选择明确的本机或私网地址");
-    let tls = cert.acceptor()?;
-    let listener = TcpListener::bind(addr).await?;
+    serve_bound(hub, TcpListener::bind(addr).await?, cert).await
+}
+pub(crate) async fn serve_bound(
+    hub: Hub,
+    listener: TcpListener,
+    cert: &Certificate,
+) -> anyhow::Result<Listener> {
     let addr = listener.local_addr()?;
+    anyhow::ensure!(private(addr.ip()), "请选择本机或私网地址");
+    let tls = cert.acceptor()?;
     let (lifetime, stop) = shutdown::channel(());
     let limits = Arc::new(crate::limits::Limits::default());
     let routes = router(hub, stop, limits.clone());

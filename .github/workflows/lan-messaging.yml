@@ -32,6 +32,19 @@ jobs:
       - run: cargo build --locked --workspace
       - run: cargo test --locked --workspace --all-targets
       - run: cargo run --locked --example hub_review -- "$env:RUNNER_TEMP/lan-hub-review" 37
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Test independent Windows panels over loopback
+        shell: pwsh
+        run: |
+          npm install --no-save --ignore-scripts --prefix "$env:RUNNER_TEMP/lan-browser" playwright-core@1.57.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:NODE_PATH = "$env:RUNNER_TEMP/lan-browser/node_modules"
+          node "$env:NODE_PATH/playwright-core/cli.js" install chromium --only-shell
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Path tmp -Force | Out-Null
+          node scripts/windows_verify.cjs target/debug/coolzhu-lan.exe
 
   panda:
     name: Independent p2panda probe
