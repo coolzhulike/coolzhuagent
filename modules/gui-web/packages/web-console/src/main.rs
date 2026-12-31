@@ -37031,13 +37031,27 @@ async fn run_model_tool_dispatch_within_root(
     let runtime_input = runtime_tool_input_with_defaults(name, input);
     diag!("[TOOL-CHAIN] registry path: name={name}, runtime_input={}",
         tool_diagnostics::input_shape(&runtime_input));
-    let outcome = if let Some(host_child_agent::HostToolScope::Child(child)) = host_scope {
-        invoke_through_runtime_for_session_in_workspace(
-            name, &runtime_input, caller_session_id, chat_room_id,
-            Some(&child.workspace_root),
-        ).await
+    let root = match host_scope {
+        Some(host_child_agent::HostToolScope::Child(child)) => child.workspace_root.clone(),
+        _ => active_workspace_path(),
+    };
+    let outcome = invoke_through_runtime_for_session_in_workspace(
+        name, &runtime_input, caller_session_id, chat_room_id, Some(&root),
+    ).await;
+    // 只在内建工具的真实分支采集证据，不接受外部工具仿造的 JSON。
+    let (runtime_input, outcome) = if matches!(name, "write_file" | "edit_file" | "PowerShell")
+        && outcome.tool_name == name && settlement.observation.is_some()
+        && parent.is_some_and(|parent| parent.workspace_id.as_str() == workspace_identity(&root)) {
+        let (runtime_input, outcome, proof) = tokio::task::spawn_blocking(move || {
+            let proof = harness_trace::verifier::registry(&root, &runtime_input, &outcome);
+            (runtime_input, outcome, proof)
+        }).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "宿主验收工作线程中断，需核对实际效果"))?;
+        if let (Some(record), Some(proof)) = (&mut settlement.observation, proof) {
+            record.proof(proof);
+        }
+        (runtime_input, outcome)
     } else {
-        invoke_through_runtime_for_session(name, &runtime_input, caller_session_id, chat_room_id).await
+        (runtime_input, outcome)
     };
     Ok(tool_outcome_to_dispatch_response(
         name,

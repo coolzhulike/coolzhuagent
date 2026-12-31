@@ -427,7 +427,18 @@ window.CoolzhuWorkspacePanels = (() => {
     const source = stamp.fallback ? " · 已回退到内建基线" : stamp.revision === 0 ? " · 内建基线" : "";
     return `策略 v${stamp.revision}${source}`;
   }
+  const hostChecks = new Map([
+    ["file_content", "文件内容"], ["artifact_version", "编辑产物"],
+    ["process_exit", "进程退出码"], ["test_exit", "测试命令退出码"],
+  ]);
   function verdictLabel(call) {
+    const check = call.verification?.host;
+    const label = hostChecks.get(check?.check);
+    if (label && check.check === call.verification.expected && call.status === "completed" && !check.interrupted) {
+      if (check.passed === true && call.verification.verdict === "verified") return label + "已核对";
+      if (check.passed === false && call.verification.verdict === "goal_failed") return label + "不符";
+    }
+    if (call.verification?.verdict === "verified" && call.verification.expected !== "computer_use_goal") return "目标未验证";
     return verificationLabels.get(call.verification?.verdict) || "目标未验证";
   }
   function showExperienceReview(host, data, run, scope) {
@@ -462,6 +473,17 @@ window.CoolzhuWorkspacePanels = (() => {
     const steps = Array.isArray(result?.steps) ? result.steps : [];
     const last = steps.at(-1);
     const fields = [];
+    const host = result?.host;
+    if (host) {
+      if (Number.isInteger(host.exit_code)) fields.push("退出码 " + host.exit_code);
+      if (host.interrupted === true) fields.push("进程中断");
+      if (typeof host.saved_artifact === "boolean") fields.push(host.saved_artifact ? "结果原文已核对" : "结果原文不符");
+      if (host.approval_id === call.call_id) fields.push("审批关联 " + call.call_id);
+      if (host.child_id === "child-execution:" + call.call_id) {
+        const state = new Map([["completed","已完成"],["failed","失败"],["running","运行中"]]).get(host.child_state) || "结果未知";
+        fields.push("子任务" + state + " " + host.child_id);
+      }
+    }
     if (Number.isInteger(result?.criteria_count)) fields.push(`成功条件 ${result.criteria_count} 项`);
     if (last) fields.push(`末步证据 ${Number(!!last.before_evidence) + Number(!!last.after_evidence)}/2`);
     if (Number.isInteger(result?.input_fields)) fields.push(`输入 ${result.input_fields} 个字段`);

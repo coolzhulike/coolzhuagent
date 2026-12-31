@@ -2,12 +2,20 @@
 use std::path::Path;
 
 pub(crate) fn for_context(text: String, frozen_db_path: Option<&Path>, can_read_original: bool) -> String {
+    with_observation(text, frozen_db_path, can_read_original, None)
+}
+
+pub(crate) fn with_observation(text: String, frozen_db_path: Option<&Path>, can_read_original: bool,
+    observation: Option<&mut crate::harness_trace::host::Observation>) -> String {
     if text.chars().count() <= 8000 { return text; }
     let store = frozen_db_path.and_then(Path::parent).map(|parent| parent.join("tool-results"));
     let saved = store.as_ref().ok_or_else(|| "缺少冻结存储位置".to_string())
         .and_then(|root| crate::content_blob_store::put(root, text.as_bytes(), "txt").map_err(|error| error.to_string()));
     match saved {
         Ok(blob) => {
+            if let (Some(check), Some(root)) = (observation, store.as_deref()) {
+                check.artifact(crate::harness_trace::verifier::stored(root, &blob, text.as_bytes()));
+            }
             // 保存成功不等于模型能够读回；不能以一个未开放工具的指针替代真实结果。
             if !can_read_original {
                 return format!("[工具结果已保存原文；SHA256={}，字节数={}。本轮没有可用的原文读取工具，以下保留完整结果，不代表执行成功。]\n{text}",
