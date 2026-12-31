@@ -4,8 +4,8 @@ use std::path::Path;
 
 /// 单设备单库。游标仅由服务器已授权的、完整的有序页推进，接收单个包不跨越缺口。
 pub struct Replica {
-    db: Connection,
-    owner: String,
+    pub(crate) db: Connection,
+    pub(crate) owner: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -34,6 +34,7 @@ impl Replica {
           CREATE TABLE IF NOT EXISTS bookmarks(room TEXT PRIMARY KEY, position INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS drafts(room TEXT NOT NULL,mode TEXT NOT NULL,
               content TEXT NOT NULL,PRIMARY KEY(room,mode));")?;
+        db.execute_batch(include_str!("timeline.sql"))?;
         db.execute("INSERT OR IGNORE INTO holder VALUES(1,?1)", [owner])?;
         if db.query_row("SELECT device FROM holder WHERE id=1", [], |r| {
             r.get::<_, String>(0)
@@ -95,13 +96,52 @@ impl Replica {
     }
 
     /// 只给当前设备分配序号。发件箱与消息在同一事务写入。
-    pub fn queue(&mut self, key: &Identity, mut e: Event) -> Result<Envelope> {
+    pub fn queue(&mut self, key: &Identity, e: Event) -> Result<Envelope> {
+        self.enqueue(key, e, None).map(|row| row.0)
+    }
+
+    /// 重复点击或上次响应丢失时保留原始时间、签名和序号。清稿只对完全匹配的草稿生效。
+    pub fn enqueue(
+        &mut self,
+        key: &Identity,
+        mut e: Event,
+        draft: Option<(&str, &str)>,
+    ) -> Result<(Envelope, bool)> {
         if key.device() != self.owner || e.device != self.owner {
             return Err(Error::Identity);
         }
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let old = tx
+            .query_row(
+                "SELECT body,signature FROM inbox i JOIN outbox o USING(room,eid)
+            WHERE i.room=?1 AND i.eid=?2",
+                params![e.room, e.event_id],
+                |r| {
+                    Ok(Envelope {
+                        body: r.get(0)?,
+                        signature: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(existing) = old {
+            let original = existing.open(&key.public())?;
+            e.created_ms = original.created_ms;
+            e.author_seq = original.author_seq;
+            if original != e {
+                return Err(Error::Conflict);
+            }
+            return Ok((existing, false));
+        }
+        if tx.query_row(
+            "SELECT count(*)>=512 FROM outbox WHERE room=?1 AND state='pending'",
+            [&e.room],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(Error::Rate);
+        }
         let last: i64 = tx.query_row(
             "SELECT coalesce(max(seq),0) FROM inbox WHERE room=?1 AND device=?2",
             params![e.room, self.owner],
@@ -117,8 +157,14 @@ impl Replica {
             "INSERT INTO outbox VALUES(?1,?2,'pending')",
             params![e.room, e.event_id],
         )?;
+        if let Some((mode, content)) = draft {
+            tx.execute(
+                "DELETE FROM drafts WHERE room=?1 AND mode=?2 AND content=?3",
+                params![e.room, mode, content],
+            )?;
+        }
         tx.commit()?;
-        Ok(signed)
+        Ok((signed, true))
     }
 
     pub fn pending(&self, room: &str) -> Result<Vec<Envelope>> {

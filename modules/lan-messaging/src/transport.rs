@@ -326,11 +326,18 @@ impl Client {
                 .await
                 .map_err(|_| Failure::Unknown)?;
             let code = res.status();
-            let bytes = Limited::new(res.into_body(), PAGE_MAX * 4)
-                .collect()
-                .await
-                .map_err(|_| Failure::Unknown)?
-                .to_bytes();
+            let bytes = Limited::new(
+                res.into_body(),
+                if path == "state" {
+                    PAGE_MAX * 8
+                } else {
+                    PAGE_MAX * 4
+                },
+            )
+            .collect()
+            .await
+            .map_err(|_| Failure::Unknown)?
+            .to_bytes();
             *slot = Some(sender);
             if code.is_client_error() {
                 return Err(Failure::Refused(code.as_u16()));

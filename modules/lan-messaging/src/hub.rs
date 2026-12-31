@@ -389,11 +389,21 @@ impl Hub {
     }
 
     pub fn ack(&self, token: &str, ack: &Ack) -> Result<()> {
-        let db = self.connection()?;
+        let mut conn = self.connection()?;
+        let db = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let who = principal(&db, token)?;
         if ack.position <= 0 {
             return Err(Error::Invalid);
         }
+        let previous: i64 = db
+            .query_row(
+                "SELECT max(floor,CASE WHEN ?3 THEN read_at ELSE durable END)
+             FROM members WHERE room=?1 AND device=?2",
+                params![ack.room, who.device, ack.read],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Error::Denied)?;
         let n = db.execute(
             "UPDATE members SET durable=max(durable,?3),
             read_at=CASE WHEN ?4 THEN max(read_at,?3) ELSE read_at END
@@ -404,6 +414,13 @@ impl Hub {
         if n != 1 {
             return Err(Error::Denied);
         }
+        db.execute(
+            "UPDATE audience SET saved=1,opened=max(opened,?4)
+            WHERE device=?1 AND opened=0 AND position>?5 AND position<=?3
+              AND position IN (SELECT position FROM events WHERE room=?2 AND position>?5 AND position<=?3)",
+            params![who.device, ack.room, ack.position, ack.read,previous],
+        )?;
+        db.commit()?;
         Ok(())
     }
 
@@ -429,6 +446,7 @@ impl Hub {
                     epoch: r.get(3)?,
                     latest: r.get(4)?,
                     members: Vec::new(),
+                    receipts: Vec::new(),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -436,7 +454,21 @@ impl Hub {
             "SELECT d.device,d.actor,d.label,m.role,d.seen,m.durable,m.read_at,m.floor FROM members m
             JOIN devices d USING(device) WHERE m.room=?1 AND d.enabled=1 ORDER BY d.actor",
         )?;
+        let mut receipts=db.prepare("SELECT s.position,count(a.device),coalesce(sum(a.saved),0),coalesce(sum(a.opened),0)
+            FROM (SELECT position FROM events WHERE room=?1 AND device=?2 AND position>
+                (SELECT floor FROM members WHERE room=?1 AND device=?2) ORDER BY position DESC LIMIT 64) s
+            LEFT JOIN audience a ON a.position=s.position GROUP BY s.position ORDER BY s.position DESC")?;
         for room in &mut rooms {
+            room.receipts = receipts
+                .query_map(params![room.id, who.device], |r| {
+                    Ok(Receipt {
+                        position: r.get(0)?,
+                        total: r.get(1)?,
+                        saved: r.get(2)?,
+                        read: r.get(3)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             room.members = peers
                 .query_map([&room.id], |r| {
                     Ok(Member {

@@ -49,6 +49,15 @@ pub struct Room {
     pub epoch: i64,
     pub latest: i64,
     pub members: Vec<Member>,
+    pub receipts: Vec<Receipt>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct Receipt {
+    pub position: i64,
+    pub total: i64,
+    pub saved: i64,
+    pub read: i64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

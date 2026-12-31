@@ -1,8 +1,10 @@
 //! LAN 传输共用的签名信封、本地持久化和隔离验证负载。
 mod identity;
 mod replica;
+mod timeline;
 pub use identity::*;
 pub use replica::*;
+pub use timeline::*;
 pub mod fixture;
 
 use serde::{Deserialize, Serialize};

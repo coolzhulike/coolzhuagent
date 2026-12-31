@@ -33,3 +33,17 @@ CREATE TABLE IF NOT EXISTS invitations(
     device TEXT UNIQUE, public TEXT, label TEXT, token_hash TEXT UNIQUE
 );
 CREATE INDEX IF NOT EXISTS contact_memberships ON members(device,room);
+
+-- 分母取提交事务可见的收件设备。后续移除不抹掉已经落库的回执。
+CREATE TABLE IF NOT EXISTS audience(
+    position INTEGER NOT NULL REFERENCES events(position), device TEXT NOT NULL REFERENCES devices(device),
+    saved INTEGER NOT NULL DEFAULT 0, opened INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(position,device)
+);
+CREATE INDEX IF NOT EXISTS acknowledgements ON audience(device,position) WHERE opened=0;
+CREATE TRIGGER IF NOT EXISTS freeze_audience AFTER INSERT ON events
+BEGIN
+    INSERT INTO audience(position,device)
+      SELECT NEW.position,device FROM members WHERE room=NEW.room AND device<>NEW.device;
+END;
+CREATE INDEX IF NOT EXISTS sent_by_device ON events(room,device,position);
