@@ -132,3 +132,10 @@ python -B -X utf8 -c "import json,time,pathlib; from scripts.testing.harness_rev
 python -B -X utf8 -m unittest -v scripts.testing.harness_review.test_proposals scripts.testing.harness_review.test_ledger
 python -B -X utf8 -m scripts.testing.harness_review.comparison --server $server --model $model --output tmp/comparison.json --repeats 3
 ```
+
+## 合并前本地复核
+
+- Rust 串行回归按顶层测试套件计数。Web 1,697、运行时与模型适配器及 CLI 674、工具注册表 58、桌面 Tauri 80、模块联动和夹具合同 10、记忆示例 23，合计 2,542 项通过。该数字不叠加定向重跑或子进程中的重复用例。默认跳过 Web 6 项及运行时等 6 项，包括需单独启动的 UIA、外部 SDK、DSH 和付费模型探针、仅供父测试调用的子进程与独立耗时实验。未把它们计为通过。
+- Web 前端 Node 233 项、隔离 Python 17 项通过。S0 回放 6 个正例和 3 个拒绝用例通过。CLI 预热一次、测三次，每次各一次上下文读取和提交。SQLite 会话缓存 100 / 1,000 / 5,000 行冷启动和重启回读、128 / 512 KiB 独立进程恢复均通过。既有编译警告仍保留。
+- [交互样稿](2026-12-31-lan-preview.html)用本地 Chromium 离线检查 320、360、412、780、781、1,024、1,440 px 七档。验证深浅切换、消息容器与弹层无横向溢出、目标限制、断网排队、恢复查证、审批禁用、模拟批准与两步取消、双目标确认和文本转义。未发送外部请求。尚未进行原生设备、辅助技术或 LAN 链路实测。
+- 执行入口与 [S0 流程](../../.github/workflows/s0-baseline.yml)对齐，Cargo 本机增加 `--offline`，每组使用锁文件。受控回放只用临时输出目录。未重写生产数据库或提交模型、密钥和本地测试日志。

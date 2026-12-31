@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>CoolzhuAgent · 项目协作群交互样稿</title>
+<style>
+* { box-sizing: border-box }
+:root {
+  color-scheme: dark;
+  --bg:#071622; --panel:#102535; --raised:#162e3f; --ink:#f5f8fa; --soft:#b8cad8;
+  --line:#2c4658; --brand:#ffc526; --accent:#81cbff; --success:#79dfb2; --me:#204260;
+}
+:root.light {
+  color-scheme: light;
+  --bg:#e6edf4; --panel:#fff; --raised:#f3f7fb; --ink:#142c40; --soft:#4d6577;
+  --line:#c9d7e2; --accent:#085f9c; --success:#08653d; --me:#d7ebfd;
+}
+body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.6 "Microsoft YaHei UI",sans-serif }
+button,textarea,select { font:inherit; color:inherit }
+button,select { border:1px solid transparent; border-radius:9px; background:none; padding:6px 10px; min-height:38px; cursor:pointer }
+button:hover:not(:disabled),select { background:var(--raised); border-color:var(--line) }
+button:disabled { opacity:.55; cursor:not-allowed }
+button.primary,button.primary:hover:not(:disabled) { background:var(--brand); color:#172334; font-weight:700; padding-inline:18px }
+button[aria-pressed=true],button.selected { color:var(--accent); background:var(--me); border-color:var(--me) }
+button,textarea,select { outline-offset:2px }
+:focus-visible { outline:3px solid var(--accent) }
+small,.muted,time { color:var(--soft); font-size:13px }
+p,h1,h2,h3 { margin:0 }
+h1,h2 { font-size:19px; line-height:1.45 }
+h3 { font-size:15px }
+.row { display:flex; align-items:center; gap:8px }
+.wrap { flex-wrap:wrap }
+.grow { flex:1; min-width:0 }
+.push { margin-left:auto }
+.top { padding:10px 20px; border-bottom:1px solid var(--line) }
+.mark { background:var(--brand); color:#102535; border-radius:10px; width:34px; height:34px; display:grid; place-items:center; font-weight:900 }
+.mock { color:var(--accent); font-size:13px; margin-left:6px }
+.layout { display:grid; grid-template-columns:248px minmax(0,1fr) 272px; min-height:0; flex:1 }
+.frame { height:100vh; height:100dvh; display:flex; flex-direction:column }
+.rooms,aside { padding:18px 16px; overflow:auto; background:var(--panel) }
+.rooms { border-right:1px solid var(--line) }
+aside { border-left:1px solid var(--line) }
+section + section { border-top:1px solid var(--line); padding-top:20px; margin-top:20px }
+.item { padding:13px 8px; border-radius:12px; display:flex; align-items:center; gap:10px; margin-top:7px }
+.item.active { background:var(--me) }
+.item small { display:block }
+.avatar { width:36px; height:36px; flex:none; display:grid; place-items:center; border-radius:50%; background:#235e87; color:#f2fbff; font-weight:700; font-size:14px }
+.avatar.ai { border-radius:10px; background:#31605a }
+.avatar.alt { background:#695495 }
+.room-head { padding:14px 22px; background:var(--panel); border-bottom:1px solid var(--line) }
+.status { color:var(--success); font-size:13px }
+.chat { display:flex; flex-direction:column; min-width:0; min-height:0 }
+.history { flex:1; overflow:auto; padding:20px 24px 24px; min-height:0 }
+.date { font-size:13px; color:var(--soft); text-align:center; padding-bottom:18px }
+article { display:flex; align-items:flex-start; gap:11px; margin:0 0 21px }
+article .body { max-width:min(89%,640px); min-width:0 }
+article header { margin-bottom:6px; display:flex; align-items:center; flex-wrap:wrap; gap:9px; font-size:14px }
+article .bubble { padding:11px 15px; border-radius:0 14px 14px 14px; background:var(--raised); overflow-wrap:anywhere }
+article.mine { justify-content:flex-end; text-align:right }
+article.mine header { justify-content:flex-end }
+.mine .bubble { text-align:left; background:var(--me); border-radius:14px 0 14px 14px; white-space:pre-wrap }
+.chip { display:inline-block; color:var(--accent); font-size:12px; border:1px solid var(--line); padding:1px 6px; border-radius:6px; vertical-align:middle }
+.at { color:var(--accent); font-weight:600 }
+pre { background:var(--bg); padding:8px 12px; font-size:13px; border-radius:6px; overflow:auto; margin:9px 0 0 }
+.task { border:1px solid var(--line); border-left:4px solid var(--brand); padding:14px; background:var(--panel); border-radius:10px; min-width:min(370px,100%) }
+.task p { margin:7px 0 }
+.body:has(.task) { width:min(100%,385px) }
+.task .row { flex-wrap:wrap }
+.composer { padding:12px 19px 15px; background:var(--panel); border-top:1px solid var(--line) }
+textarea { display:block; width:100%; resize:none; min-height:58px; border:none; padding:8px; background:none; margin:4px 0 }
+textarea::placeholder { color:var(--soft) }
+dialog { border:1px solid var(--line); border-radius:18px; background:var(--panel); color:var(--ink); padding:23px; width:min(430px,94%); max-height:90dvh; overflow:auto }
+dialog::backdrop { background:#03101dc2 }
+dl { display:grid; grid-template-columns:auto 1fr; gap:10px 18px; margin:18px 0 }
+dt { color:var(--soft) }
+dd { margin:0; overflow-wrap:anywhere }
+dialog p,aside p { margin:12px 0 }
+dialog .actions { display:flex; justify-content:flex-end; flex-wrap:wrap; gap:8px; padding-top:16px }
+.mobile,.narrow { display:none }
+@media(max-width:1120px) {
+  .layout { grid-template-columns:232px minmax(0,1fr) }
+  aside { display:none }
+  .narrow { display:inline-block }
+}
+@media(max-width:780px) {
+  .layout { display:flex }
+  .rooms,.desktop { display:none }
+  .mobile { display:inline-flex }
+  .top,.room-head,.composer { padding:6px 10px }
+  .top { gap:4px }
+  .mark { width:27px; height:27px; font-size:12px; border-radius:7px }
+  .mock { margin-left:2px }
+  h1,h2 { font-size:17px }
+  .chat { width:100% }
+  .history { padding:12px }
+  .date { padding-bottom:10px }
+  article { gap:7px; margin-bottom:14px }
+  article .body { max-width:calc(100% - 41px) }
+  article .bubble { padding:9px 11px }
+  .avatar { width:32px; height:32px }
+  button,select { min-height:48px; min-width:48px; padding:5px 8px }
+  .composer .row { gap:4px }
+  textarea { min-height:40px; height:46px; font-size:16px }
+  .task { padding:10px; min-width:0 }
+  .task .row { gap:5px }
+  .composer { padding-bottom:max(8px,env(safe-area-inset-bottom)) }
+  .room-head .row { gap:4px }
+  .room-head button { padding:4px }
+}
+@media(max-width:780px) and (max-height:800px) {
+  .date { display:none }
+  .history { padding-block:8px }
+  .top,.room-head,.composer { padding-block:3px }
+  article { margin-bottom:10px }
+  article:last-child { margin-bottom:0 }
+  textarea { margin-block:0; height:40px }
+}
+</style>
+</head>
+<body>
+<div class="frame">
+  <header class="top row">
+    <span class="mark">CZ</span><strong class="desktop">CoolzhuAgent</strong>
+    <span class="mock">交互样稿 · 仅模拟</span>
+    <button class="push" id="offline" aria-pressed="false">模拟断网</button>
+    <button id="theme" aria-label="切换深浅主题">浅色</button>
+  </header>
+  <div class="layout">
+    <nav class="rooms" aria-label="会话与任务" id="room-list">
+      <div class="row"><h2>消息</h2><button class="push" data-open="pair">＋ 配对</button></div>
+      <div class="item active" aria-current="page"><span class="avatar">协</span><div><b>项目协作群</b><small>编码助手 · <span data-state>等待审批</span></small></div></div>
+      <div class="item"><span class="avatar alt">林</span><div>林夏 · 真人<small>好的，下午见</small></div></div>
+      <div class="item"><span class="avatar ai">AI</span><div>审查助手<small>上次审查已完成</small></div></div>
+      <section><h3>我的任务</h3><button data-open="audit">T-24　<span data-state>等待审批</span></button></section>
+      <section><h3>联系人和设备</h3><p class="muted">本机与 2 台可信设备</p><button data-open="members">成员与权限</button></section>
+    </nav>
+    <main class="chat">
+      <div class="row room-head">
+        <button class="mobile" data-open="list" aria-label="消息列表">‹</button>
+        <div class="grow"><h1>项目协作群 <span class="chip">LAN</span></h1>
+          <div id="network" class="status" role="status">4 人在线 · 同步完成</div></div>
+        <button class="narrow" data-open="members">成员</button><button data-open="audit">任务</button>
+      </div>
+      <div class="history" id="history" role="log" aria-label="消息记录" tabindex="0">
+        <p class="date">今天 · 12 月 31 日</p>
+        <article><span class="avatar alt">林</span><div class="body">
+          <header><b>林夏</b><span class="chip">真人</span><time>10:04</time></header>
+          <div class="bubble">断网后再发一次，同一条消息会重复显示吗？
+            <pre tabindex="0"><code>receipt.lookup(room_id, client_message_id, ordered_targets)</code></pre></div>
+        </div></article>
+        <article class="mine"><div class="body">
+          <header><span class="chip">真人</span><b>我</b><time>10:05</time></header>
+          <div class="bubble"><span class="at">@编码助手</span> 请检查消息去重逻辑，给出测试结果。</div>
+          <small>对端入库 3/3 · 已读 1/3</small>
+        </div></article>
+        <article><span class="avatar ai">AI</span><div class="body">
+          <header><b>编码助手</b><span class="chip">AI</span><time>10:06</time></header>
+          <div class="task"><div class="row"><b>T-24 · 复核消息去重</b><span class="chip" data-state>等待审批</span></div>
+            <p class="muted">工作区「协作台」 · PC-02</p>
+            <div class="row"><small>仅你可见任务详情</small><button class="push primary" data-open="audit">查看任务</button></div>
+          </div>
+        </div></article>
+      </div>
+      <div class="composer">
+        <div class="row wrap">
+          <select id="mode" aria-label="消息类型"><option>普通讨论</option><option>委派任务</option><option>询问群组</option><option>公告</option></select>
+          <button data-agent="编码助手" aria-pressed="false">@编码</button>
+          <button data-agent="审查助手" aria-pressed="false">@审查</button>
+        </div>
+        <textarea id="draft" aria-label="消息或任务目标" maxlength="1200" rows="2" placeholder="写一条消息…"></textarea>
+        <div class="row"><small class="grow" id="hint" aria-live="polite"></small><button id="send" class="primary" disabled>发送</button></div>
+      </div>
+    </main>
+    <aside id="people">
+      <h2>成员与权限</h2>
+      <section><h3>真人 · 2</h3><div class="item"><span class="avatar">我</span><div>我 · 群主<small>本机 · 在线</small></div></div>
+        <div class="item"><span class="avatar alt">林</span><div>林夏<small>Android · <span data-remote>在线</span></small></div></div></section>
+      <section><h3>AI · 2</h3>
+        <div class="item"><span class="avatar ai">AI</span><div>编码助手<small>PC-02 · <span data-state>等待审批</span></small></div></div>
+        <div class="item"><span class="avatar ai">AI</span><div>审查助手<small>PC-01 · 仅回复</small></div></div>
+      </section>
+      <section><h3>房间策略</h3><p class="muted">仅点名时答复。<br>只有群主可以委派任务。<br>新工具操作逐项审批。</p></section>
+    </aside>
+  </div>
+</div>
+<dialog id="sheet" aria-labelledby="title">
+  <div class="row"><h2 id="title" class="grow"></h2><button id="close" aria-label="关闭">✕</button></div>
+  <div id="details"></div>
+  <div class="actions" id="actions"></div>
+</dialog>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const sheet = byId("sheet"), details = byId("details"), actions = byId("actions");
+const mode = byId("mode"), draft = byId("draft"), send = byId("send"), historyPane = byId("history");
+let offline = false, state = "等待审批";
+const selected = new Set();
+const taskMode = () => mode.value === "委派任务";
+const groupMode = () => mode.value === "询问群组";
+
+function sync() {
+  const notice = mode.value === "公告";
+  if (notice) selected.clear();
+  if (taskMode()) selected.delete("审查助手");
+  for (const button of document.querySelectorAll("[data-agent]")) {
+    button.disabled = notice || (taskMode() && button.dataset.agent !== "编码助手");
+    button.setAttribute("aria-pressed", String(selected.has(button.dataset.agent)));
+  }
+  const targeted = selected.size > 0 || groupMode() || taskMode();
+  const reason = offline && targeted ? "当前离线，恢复后请重新确认" :
+    (taskMode() || groupMode()) && !selected.size ? "先选择可用的 AI" : "";
+  const hint = reason || (notice ? "全群可见 · 不触发 AI" : taskMode() ? "仅发起人与执行主机可见" :
+    selected.size ? "本群可见 · " + selected.size + " 个 AI 答复" : "本群可见 · AI 静默");
+  byId("hint").textContent = hint;
+  send.disabled = !!reason || !draft.value.trim();
+  send.textContent = targeted ? "复核" : offline ? "排队" : "发送";
+  byId("offline").setAttribute("aria-pressed", String(offline));
+  byId("offline").textContent = offline ? "恢复联网" : "模拟断网";
+  document.querySelector("[data-remote]").textContent = offline ? "连接未知" : "在线";
+  const queued = document.querySelectorAll(".queued").length;
+  byId("network").textContent = offline ? "离线 · " + queued + " 条待同步" :
+    queued ? "已连接 · " + queued + " 条待查收据" : "4 人在线 · 同步完成";
+  for (const cell of document.querySelectorAll("[data-state]")) cell.textContent = offline ? "待核实" : state;
+}
+
+function add(tag, text, parent = details) {
+  const el = document.createElement(tag);
+  el.textContent = text;
+  parent.append(el);
+  return el;
+}
+function action(label, callback, primary = false) {
+  const button = add("button", label, actions);
+  if (primary) button.className = "primary";
+  button.onclick = callback;
+}
+function table(rows) {
+  const dl = add("dl", "");
+  for (const [label, value] of rows) { add("dt", label, dl); add("dd", value, dl); }
+}
+function change(next) { state = next; sync(); show("audit"); }
+function show(name) {
+  actions.replaceChildren();
+  details.replaceChildren();
+  byId("title").textContent = { list:"消息", members:"成员与权限", pair:"配对预览",
+    audit:"任务 T-24", review:"确认" + mode.value }[name];
+  if (name === "list") {
+    for (const item of byId("room-list").querySelectorAll(".item")) details.append(item.cloneNode(true));
+    for (const [label, target] of [["消息","list"],["任务","audit"],["联系人","members"],["我","pair"]])
+      action(label, () => target === "list" ? sheet.close() : show(target));
+  } else if (name === "members") {
+    for (const section of byId("people").children) if (section.tagName === "SECTION") details.append(section.cloneNode(true));
+    action("设备配对", () => show("pair"));
+  } else if (name === "pair") {
+    add("p", "请在两台设备上核对身份，再选择房间和角色。");
+    table([["对端","Android · 演示设备"],["指纹示例","7C21 · CD90 · 1458"],["允许房间","项目协作群"],["角色","真人成员 · 无执行权"]]);
+    add("small", "仅供评审，不会搜索或连接实际设备。");
+  } else if (name === "audit") {
+    table([["状态",offline ? "连接中断 · 待核实" : state],["请求 ID","T-24 / R-17 / OP-02"],
+      ["请求者","我 · 群主"],["执行方","编码助手 · PC-02"],["工作区","协作台"],["操作","只读检查去重测试报告"],
+      ["范围","仅本次读取，不写文件、不外发"],["时限","5 分钟 · 1 次操作"]]);
+    if (offline) add("p", "已停用审批。恢复后只查原请求。");
+    else if (state === "等待审批") {
+      action("模拟拒绝", () => change("已拒绝"));
+      action("模拟批准本次", () => change("执行中"), true);
+    } else if (state === "执行中") action("请求取消", () => change("已请求取消"));
+    else if (state === "已请求取消") {
+      add("p", "等待执行主机确认已终止并清理。");
+      action("模拟收到清理回执", () => change("已取消"), true);
+    } else add("small", "演示结束，刷新页面可重置。");
+  } else if (name === "review") {
+    table([["目标", [...selected].join("、")],["内容", draft.value.trim()],
+      ...(taskMode() ? [["执行主机","PC-02"],["工作区","协作台"],["交付物","只读检查结果"],
+        ["上限","5 分钟 · 2 次调用 · 4096 Token"],["授权","只读，工具另行审批"]] :
+        [["受众","本群成员"],["策略","各目标独立回答一次"]])]);
+    action("返回修改", () => sheet.close());
+    action("模拟提交", submit, true);
+  }
+  if (!sheet.open) sheet.showModal();
+  else byId("close").focus();
+}
+function submit() {
+  sync();
+  if (send.disabled) return;
+  const article = add("article", "", historyPane);
+  article.className = "mine";
+  const body = add("div", "", article);
+  body.className = "body";
+  add("header", "我 · 真人 · " + mode.value, body);
+  add("div", [...selected].map(x => "@" + x + " ").join("") + draft.value.trim(), body).className = "bubble";
+  const status = add("small", offline ? "已在本机保存 · 待同步" :
+    taskMode() ? "模拟已提交 · 待接纳" : "模拟已保存 · 待查对端回执", body);
+  if (offline) status.className = "queued";
+  draft.value = "";
+  selected.clear();
+  mode.selectedIndex = 0;
+  sheet.close();
+  sync();
+  historyPane.scrollTop = historyPane.scrollHeight;
+  draft.focus();
+}
+byId("close").onclick = () => sheet.close();
+mode.onchange = draft.oninput = sync;
+byId("theme").onclick = e => {
+  const light = document.documentElement.classList.toggle("light");
+  e.currentTarget.textContent = light ? "深色" : "浅色";
+};
+byId("offline").onclick = () => {
+  offline = !offline;
+  for (const el of document.querySelectorAll(".queued"))
+    el.textContent = offline ? "已在本机保存 · 待同步" : "已在本机保存 · 待查收据";
+  sync();
+};
+for (const b of document.querySelectorAll("[data-agent]")) b.onclick = () => {
+  const id = b.dataset.agent;
+  if (selected.has(id)) selected.delete(id);
+  else { if (!groupMode()) selected.clear(); selected.add(id); }
+  sync();
+};
+for (const b of document.querySelectorAll("[data-open]")) b.onclick = () => show(b.dataset.open);
+send.onclick = () => selected.size ? show("review") : submit();
+sync();
+historyPane.scrollTop = historyPane.scrollHeight;
+</script>
+</body>
+</html>
