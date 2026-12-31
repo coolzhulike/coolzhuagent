@@ -24,3 +24,12 @@ CREATE TABLE IF NOT EXISTS events(
 CREATE INDEX IF NOT EXISTS events_page ON events(room,position);
 CREATE INDEX IF NOT EXISTS events_author ON events(device,at_ms);
 CREATE INDEX IF NOT EXISTS events_parent ON events(room,original,kind);
+
+CREATE TABLE IF NOT EXISTS local_operator(
+    id INTEGER PRIMARY KEY CHECK(id=1), device TEXT NOT NULL UNIQUE REFERENCES devices(device)
+);
+CREATE TABLE IF NOT EXISTS invitations(
+    ticket TEXT PRIMARY KEY, expires_ms INTEGER NOT NULL,
+    device TEXT UNIQUE, public TEXT, label TEXT, token_hash TEXT UNIQUE
+);
+CREATE INDEX IF NOT EXISTS contact_memberships ON members(device,room);

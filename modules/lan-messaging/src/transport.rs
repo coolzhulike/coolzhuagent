@@ -138,29 +138,45 @@ async fn watch(
     }).into_response()
 }
 
-fn router(hub: Hub, stop: shutdown::Receiver<()>) -> Router {
+fn action<I: DeserializeOwned + Send + 'static, O: Serialize + Send + 'static>(
+    call: fn(&Hub, &str, &I) -> Result<O>,
+) -> axum::routing::MethodRouter<Hub> {
+    post(
+        move |State(h): State<Hub>, headers: HeaderMap, Json(input): Json<I>| async move {
+            let Ok(t) = token(&headers) else {
+                return StatusCode::UNAUTHORIZED.into_response();
+            };
+            offload(move || call(&h, &t, &input)).await
+        },
+    )
+}
+
+fn router(hub: Hub, stop: shutdown::Receiver<()>, limits: Arc<crate::limits::Limits>) -> Router {
     let notifications = Router::new()
         .route("/lan/v1/watch", get(watch))
         .with_state((hub.clone(), Arc::new(Semaphore::new(64)), stop));
     Router::new()
-        .route("/lan/v1/events",post(|State(h):State<Hub>,headers:HeaderMap,Json(data):Json<Submission>|async move{
-            let Ok(t)=token(&headers) else{return StatusCode::UNAUTHORIZED.into_response()};
-            offload(move||h.submit(&t,&data)).await
-        }))
-        .route("/lan/v1/changes",post(|State(h):State<Hub>,headers:HeaderMap,Json(data):Json<Pull>|async move{
-            let Ok(t)=token(&headers) else{return StatusCode::UNAUTHORIZED.into_response()};
-            offload(move||h.pull(&t,&data)).await
-        }))
-        .route("/lan/v1/acks",post(|State(h):State<Hub>,headers:HeaderMap,Json(data):Json<Ack>|async move{
-            let Ok(t)=token(&headers) else{return StatusCode::UNAUTHORIZED.into_response()};
-            offload(move||h.ack(&t,&data)).await
-        }))
-        .route("/lan/v1/state",post(|State(h):State<Hub>,headers:HeaderMap|async move{
-            let Ok(t)=token(&headers) else{return StatusCode::UNAUTHORIZED.into_response()};
-            offload(move||h.snapshot(&t)).await
-        }))
+        .route("/lan/v1/pair", action(Hub::request_pairing))
+        .route("/lan/v1/contacts", action(|h, t, _: &()| h.contacts(t)))
+        .route(
+            "/lan/v1/rooms",
+            action(|h, t, b: &NewRoom| h.create_room(t, &b.room, &b.title, &b.others, b.direct)),
+        )
+        .route(
+            "/lan/v1/membership",
+            action(|h, t, b: &Change| h.change_member(t, &b.room, &b.device, b.epoch, b.add)),
+        )
+        .route("/lan/v1/leave", action(Hub::leave))
+        .route("/lan/v1/events", action(Hub::submit))
+        .route("/lan/v1/changes", action(Hub::pull))
+        .route("/lan/v1/acks", action(Hub::ack))
+        .route("/lan/v1/state", action(|h, t, _: &()| h.snapshot(t)))
         .merge(notifications)
         .layer(DefaultBodyLimit::max(FRAME_MAX))
+        .layer(axum::middleware::from_fn_with_state(
+            limits,
+            crate::limits::admission,
+        ))
         .with_state(hub)
 }
 
@@ -186,7 +202,8 @@ pub async fn serve(hub: Hub, addr: SocketAddr, cert: &Certificate) -> anyhow::Re
     let listener = TcpListener::bind(addr).await?;
     let addr = listener.local_addr()?;
     let (lifetime, stop) = shutdown::channel(());
-    let routes = router(hub, stop);
+    let limits = Arc::new(crate::limits::Limits::default());
+    let routes = router(hub, stop, limits.clone());
     let worker = tokio::spawn(async move {
         // Hyper 升级后的连接已脱离 JoinSet，监听器关闭时也要让 WSS 退出。
         let _lifetime = lifetime;
@@ -196,9 +213,9 @@ pub async fn serve(hub: Hub, addr: SocketAddr, cert: &Certificate) -> anyhow::Re
                 Some(_)=clients.join_next(),if !clients.is_empty()=>{},
                 incoming=listener.accept()=>{
                     let Ok((tcp,peer))=incoming else{break};
-                    if clients.len()>=96||!private(peer.ip()){continue}
+                    if clients.len()>=96||!private(peer.ip())||!limits.admit(peer.ip(),false){continue}
                     let _=tcp.set_nodelay(true);
-                    let service=TowerToHyperService::new(routes.clone());
+                    let service=TowerToHyperService::new(routes.clone().layer(axum::Extension(peer.ip())));
                     let tls=tls.clone();
                     clients.spawn(async move{
                         let Ok(Ok(conn))=timeout(IO,tls.accept(tcp)).await else{return};
@@ -218,6 +235,7 @@ pub async fn serve(hub: Hub, addr: SocketAddr, cert: &Certificate) -> anyhow::Re
 pub struct Client {
     addr: SocketAddr,
     tls: TlsConnector,
+    pinned: Arc<[u8]>,
     token: String,
     conn: Arc<Mutex<Option<SendRequest<Full<Bytes>>>>>,
 }
@@ -250,6 +268,7 @@ impl Client {
         Ok(Self {
             addr,
             tls: TlsConnector::from(Arc::new(cfg)),
+            pinned: Arc::from(cert),
             token,
             conn: Default::default(),
         })
@@ -259,7 +278,17 @@ impl Client {
         let tcp = TcpStream::connect(self.addr).await?;
         tcp.set_nodelay(true)?;
         let name = ServerName::IpAddress(self.addr.ip().into());
-        Ok(self.tls.connect(name, tcp).await?)
+        let stream = self.tls.connect(name, tcp).await?;
+        let server = stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|certs| certs.first());
+        anyhow::ensure!(
+            server.is_some_and(|c| c.as_ref() == self.pinned.as_ref()),
+            "Hub 证书已改变"
+        );
+        Ok(stream)
     }
 
     pub async fn call<T: Serialize + Sync, R: DeserializeOwned>(

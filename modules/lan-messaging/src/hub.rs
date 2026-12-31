@@ -1,4 +1,8 @@
-use crate::{api::*, protocol::*};
+use crate::{
+    api::*,
+    pairing::{name, room_capacity},
+    protocol::*,
+};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{
     path::Path,
@@ -154,18 +158,20 @@ impl Hub {
         label: &str,
         token: &str,
     ) -> Result<()> {
-        if !id(actor)
-            || !id(token)
-            || token.len() != 43
-            || label.trim().is_empty()
-            || label.len() > 96
-        {
+        if !id(actor) || !id(token) || token.len() != 43 || !name(label, 96) {
             return Err(Error::Invalid);
         }
-        self.connection()?.execute(
+        let mut db = self.connection()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "INSERT INTO devices(device,actor,label,public,token_hash) VALUES(?1,?2,?3,?4,?5)",
             params![key.device(), actor, label, key.public(), digest(token)],
         )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO local_operator(id,device) VALUES(1,?1)",
+            [key.device()],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -178,8 +184,13 @@ impl Hub {
         direct: bool,
     ) -> Result<()> {
         if !id(room)
-            || title.trim().is_empty()
-            || title.len() > 128
+            || !name(title, 128)
+            || others.iter().any(|d| d.len() != 64 || !id(d))
+            || others
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != others.len()
             || others.len() >= 64
             || (direct && others.len() != 1)
         {
@@ -188,11 +199,18 @@ impl Hub {
         let mut db = self.connection()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let owner = principal(&tx, token)?;
-        tx.execute(
-            "INSERT INTO rooms VALUES(?1,?2,?3,1)",
+        if others.contains(&owner.device) {
+            return Err(Error::Invalid);
+        }
+        let n = tx.execute(
+            "INSERT OR IGNORE INTO rooms VALUES(?1,?2,?3,1)",
             params![room, title, direct],
         )?;
+        if n != 1 {
+            return Err(Error::Conflict);
+        }
         for device in std::iter::once(&owner.device).chain(others) {
+            room_capacity(&tx, device)?;
             let role = if device == &owner.device {
                 "owner"
             } else {
@@ -230,6 +248,7 @@ impl Hub {
             return Err(Error::Stale);
         }
         if add {
+            room_capacity(&tx, device)?;
             let added=tx.execute("INSERT OR IGNORE INTO members(room,device,role,floor)
               SELECT ?1,device,'member',(SELECT coalesce(max(position),0) FROM events WHERE room=?1)
               FROM devices WHERE device=?2 AND enabled=1 AND (SELECT count(*) FROM members WHERE room=?1)<64",
@@ -397,7 +416,8 @@ impl Hub {
             params![who.device, now, now - 5000],
         )?;
         let mut query = db.prepare(
-            "SELECT id,title,direct,epoch FROM rooms JOIN members ON room=id
+            "SELECT id,title,direct,epoch,(SELECT coalesce(max(position),0) FROM events WHERE events.room=rooms.id)
+            FROM rooms JOIN members ON room=id
             WHERE device=?1 ORDER BY id LIMIT 128",
         )?;
         let mut rooms = query
@@ -407,12 +427,13 @@ impl Hub {
                     title: r.get(1)?,
                     direct: r.get(2)?,
                     epoch: r.get(3)?,
+                    latest: r.get(4)?,
                     members: Vec::new(),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut peers = db.prepare(
-            "SELECT d.device,d.actor,d.label,m.role,d.seen,m.durable,m.read_at FROM members m
+            "SELECT d.device,d.actor,d.label,m.role,d.seen,m.durable,m.read_at,m.floor FROM members m
             JOIN devices d USING(device) WHERE m.room=?1 AND d.enabled=1 ORDER BY d.actor",
         )?;
         for room in &mut rooms {
@@ -426,6 +447,7 @@ impl Hub {
                         online: (now - 30000..=now).contains(&r.get(4)?),
                         durable: r.get(5)?,
                         read: r.get(6)?,
+                        floor: r.get(7)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;

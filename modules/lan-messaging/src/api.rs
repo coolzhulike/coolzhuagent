@@ -36,6 +36,7 @@ pub struct Member {
     pub label: String,
     pub role: String,
     pub online: bool,
+    pub floor: i64,
     pub durable: i64,
     pub read: i64,
 }
@@ -46,6 +47,7 @@ pub struct Room {
     pub title: String,
     pub direct: bool,
     pub epoch: i64,
+    pub latest: i64,
     pub members: Vec<Member>,
 }
 
@@ -68,4 +70,53 @@ pub struct Submission {
 pub struct Notice {
     pub room: String,
     pub position: i64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Claim {
+    pub invite: String,
+    pub public: String,
+    pub proof: String,
+    pub label: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Candidate {
+    pub ticket: String,
+    pub expires_ms: i64,
+    pub device: Option<String>,
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Contact {
+    pub actor: String,
+    pub device: String,
+    pub label: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewRoom {
+    pub room: String,
+    pub title: String,
+    pub others: Vec<String>,
+    pub direct: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Change {
+    pub room: String,
+    pub device: String,
+    pub epoch: i64,
+    pub add: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Leave {
+    pub room: String,
+    pub epoch: i64,
 }
