@@ -1,0 +1,51 @@
+name: LAN messaging
+
+on:
+  pull_request:
+    paths:
+      - "modules/lan-messaging/**"
+      - ".github/workflows/lan-messaging.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  windows:
+    name: Windows LAN tests
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: modules/lan-messaging
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.96.0
+          components: rustfmt
+      - run: cargo fmt --all --check
+      - run: cargo build --locked --workspace
+      - run: cargo test --locked --workspace --all-targets
+      - run: cargo run --locked --example hub_review -- "$env:RUNNER_TEMP/lan-hub-review" 37
+
+  panda:
+    name: Independent p2panda probe
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: modules/lan-messaging/probes/panda
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.96.0
+          components: rustfmt
+      - run: cargo fmt --all --check
+      - run: cargo build --locked
+      - run: cargo test --locked
