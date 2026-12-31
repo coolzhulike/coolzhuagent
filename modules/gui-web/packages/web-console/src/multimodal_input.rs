@@ -12,7 +12,12 @@ pub(super) fn supports_images(agent: &AgentSessionDto, settings: &SessionModelLi
 }
 
 pub(super) fn session_supports_images(session: &PersistedSession) -> bool {
-    supports_images(&session.to_agent_session(false), &session_model_settings_for(&session.id))
+    let settings = session_model_settings_for(&session.id);
+    let agent = session.to_agent_session_with_model_settings(settings.clone());
+    let backend = agent_session_backend::AgentSessionBackend::for_saved(&agent.provider, &settings);
+    agent.enabled && backend.require_http().is_ok() && backend.validate(settings.backend_kind).is_ok()
+        && matches!(normalize_model_type(Some(&agent.model_type)).as_str(), "text" | "vision" | "multimodal")
+        && supports_images(&agent, &settings)
 }
 
 fn input_error(message: impl Into<String>) -> api::ApiError {
@@ -50,12 +55,10 @@ pub(super) fn configured_vision_agent() -> Result<AgentSessionDto, api::ApiError
     let id = store.state.active_vision_session_id.as_deref()
         .ok_or_else(|| input_error("当前会话为纯文本模型，但尚未配置默认视觉 Agent；请在设置中选择支持图片的视觉会话。"))?;
     let session = store.find_session(id).ok_or_else(|| input_error("配置的默认视觉 Agent 已不存在，请重新选择。"))?;
-    let agent = session.to_agent_session(store.is_active(id));
-    drop(store);
-    if !agent.enabled || !supports_images(&agent, &session_model_settings_for(&agent.id)) {
+    if !session_supports_images(session) {
         return Err(input_error("默认视觉 Agent 未启用或已被设为纯文本；请选择支持图片的视觉会话。"));
     }
-    Ok(agent)
+    Ok(session.to_agent_session(store.is_active(id)))
 }
 
 fn described_input(prompt: &str, count: usize, vision: &AgentSessionDto, description: &str) -> Result<PreparedImages, api::ApiError> {

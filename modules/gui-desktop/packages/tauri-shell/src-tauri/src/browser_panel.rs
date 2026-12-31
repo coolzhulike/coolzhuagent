@@ -125,6 +125,7 @@ pub fn trusted_custom_command(label: &str, url: &Url, command: &str) -> bool {
             "toggle_console"
                 | "show_console_command"
                 | "hide_console_command"
+                | "report_console_activity"
                 | "quit_app"
                 | "start_pet_dragging"
                 | "report_throne_zone"
@@ -139,10 +140,8 @@ pub fn trusted_custom_command(label: &str, url: &Url, command: &str) -> bool {
         ),
         super::PET_LABEL if trusted_asset_url(url) => matches!(
             command,
-            "toggle_console"
-                | "show_console_command"
-                | "hide_console_command"
-                | "quit_app"
+            "show_console_command"
+                | "hide_pet_command"
                 | "start_pet_dragging"
                 | "stabilize_pet_window_command"
                 | "pet_status"
@@ -152,7 +151,7 @@ pub fn trusted_custom_command(label: &str, url: &Url, command: &str) -> bool {
         super::STARTUP_PERFORMANCE_LABEL
             if super::trusted_startup_performance_url(url) =>
         {
-            matches!(command, "report_startup_performance" | "show_console_command" | "quit_app")
+            matches!(command, "report_startup_performance" | "show_console_command" | "open_startup_logs" | "quit_app")
         }
         _ => false,
     }
@@ -1043,6 +1042,19 @@ mod tests {
             &Url::parse(super::super::DEFAULT_GUI_WEB_URL).unwrap(),
             "unregistered_command"
         ));
+    }
+
+    #[test]
+    fn pet_may_present_console_and_hide_itself_but_cannot_exit() {
+        let page = Url::parse("http://tauri.localhost/pet-mini.html").unwrap();
+        assert!(trusted_custom_command("pet", &page, "show_console_command"));
+        assert!(trusted_custom_command("pet", &page, "hide_pet_command"));
+        for command in ["quit_app", "toggle_console", "hide_console_command", "open_startup_logs", "report_console_activity"] {
+            assert!(!trusted_custom_command("pet", &page, command));
+        }
+        let splash = super::super::startup_performance_url().unwrap();
+        assert!(trusted_custom_command("launch-performance", &splash, "open_startup_logs"));
+        assert!(!trusted_custom_command("launch-performance", &page, "open_startup_logs"));
     }
 
     #[test]

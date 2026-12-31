@@ -63,8 +63,10 @@ assert.ok(listenerBlock.includes("payload.room_id") && listenerBlock.includes("a
 assert.ok(appSource.includes("scheduleTodosRefresh"), "缺少事件防抖刷新");
 
 // ── /clear 兜底刷新 ────────────────────────────────────────────────────
-const clearBlock = extractBalancedBlock(appSource, "async function runSlashClear(");
-assert.ok(clearBlock.includes("todosRefresh"), "runSlashClear 缺少清单刷新兜底");
+const clearBlock = extractBalancedBlock(appSource, "function runSlashClear(");
+assert.ok(clearBlock.includes("reviewChatDeletion(input)"), "/clear 必须先核对删除范围");
+const reviewBlock = extractBalancedBlock(appSource, "async function reviewChatDeletion(");
+assert.ok(reviewBlock.includes("todosRefresh"), "清空记录后缺少清单刷新兜底");
 
 // ── vm：徽标合计纯函数 todosTotals ──────────────────────────────────────
 const snippet = extractBalancedBlock(experienceSource, "function todosTotals(");

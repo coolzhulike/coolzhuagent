@@ -43,9 +43,8 @@ pub(super) struct SessionModelLimitOverride {
 }
 
 pub(super) fn model_settings_protocol(agent: &AgentSessionDto, settings: &SessionModelLimitOverride) -> &'static str {
-    match agent_session_backend::AgentSessionBackend::for_provider(&agent.provider) {
-        agent_session_backend::AgentSessionBackend::DevinAcp => return "devin_acp",
-        agent_session_backend::AgentSessionBackend::DevinCloud => return "devin_cloud",
+    match agent_session_backend::AgentSessionBackend::for_saved(&agent.provider, settings) {
+        agent_session_backend::AgentSessionBackend::Retired => return "retired",
         agent_session_backend::AgentSessionBackend::OpenaiSubscription => return "openai_subscription",
         agent_session_backend::AgentSessionBackend::LlmHttp => {}
     }
@@ -62,7 +61,7 @@ pub(super) fn model_settings_protocol(agent: &AgentSessionDto, settings: &Sessio
 }
 
 pub(super) fn model_settings_base_url(agent: &AgentSessionDto, settings: &SessionModelLimitOverride) -> String {
-    if agent_session_backend::AgentSessionBackend::for_provider(&agent.provider) != agent_session_backend::AgentSessionBackend::LlmHttp { return String::new(); }
+    if agent_session_backend::AgentSessionBackend::for_saved(&agent.provider, settings) != agent_session_backend::AgentSessionBackend::LlmHttp { return String::new(); }
     settings.base_url.as_deref().filter(|value| !value.trim().is_empty())
         .or(agent.base_url.as_deref().filter(|value| !value.trim().is_empty()))
         .map(str::to_string)

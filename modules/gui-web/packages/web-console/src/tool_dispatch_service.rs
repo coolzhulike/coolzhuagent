@@ -4,7 +4,7 @@ use std::sync::Arc;
 use axum::http::StatusCode;
 use super::{
     api_error, computer_use_context_incomplete_response, default_session_sqlite_path,
-    devin_acp, dsh_execution, host_child_agent, random_hex_identifier,
+    dsh_execution, host_child_agent, random_hex_identifier,
     register_tool_call_at_dispatch, root_execution_budget, run_model_tool_dispatch_within_root,
     tool_invocation_identity, tool_loop_coordinator, tool_turn_cancellation_registry,
     truncate_tool_result_for_context, ApiResult, ChatTurnCancellation, FrozenParentContext,
@@ -148,13 +148,10 @@ impl ToolDispatchService {
         settlement.finish(status).map_err(|error| terminal_error(api_error(StatusCode::INTERNAL_SERVER_ERROR,
             &format!("工具已结束等待，但终态记录未确认：{error}；不可自动重试"))))?;
     }
-    // ACP 由外层桥对完整结构化回执投影一次，避免内层先截断或重复保存带提示的原文。
-    if devin_acp::bridge::current().is_none() {
-        if let Ok(response) = outcome.as_mut() {
-            if let Some(text) = response.tool_result_text.take() {
-                // 此入口没有本轮实际声明的读取能力证明，不能默认交回未开放的续读指针。
-                response.tool_result_text = Some(truncate_tool_result_for_context(text, parent, false));
-            }
+    if let Ok(response) = outcome.as_mut() {
+        if let Some(text) = response.tool_result_text.take() {
+            // 此入口没有本轮实际声明的读取能力证明，不能默认交回未开放的续读指针。
+            response.tool_result_text = Some(truncate_tool_result_for_context(text, parent, false));
         }
     }
     outcome

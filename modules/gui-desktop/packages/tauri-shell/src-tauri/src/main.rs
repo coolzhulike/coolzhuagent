@@ -29,7 +29,7 @@ use std::os::windows::process::CommandExt;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 use tauri::{
-    menu::{Menu, MenuItem},
+    menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, PhysicalPosition, Url, WebviewWindowBuilder,
     WindowEvent,
@@ -58,6 +58,8 @@ static STARTUP_PERFORMANCE_STARTED_AT: OnceLock<Instant> = OnceLock::new();
 static STARTUP_PERFORMANCE_FINISHED: AtomicBool = AtomicBool::new(false);
 static BACKEND_READY: AtomicBool = AtomicBool::new(false);
 static BACKEND_WAITING: AtomicBool = AtomicBool::new(false);
+static CONSOLE_HAS_WORK: AtomicBool = AtomicBool::new(false);
+static EXIT_PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
 static THRONE_ZONE: OnceLock<Mutex<Option<ThroneZone>>> = OnceLock::new();
 static BROWSER_RUNTIME_STATE: OnceLock<Mutex<BrowserRuntimeState>> = OnceLock::new();
 
@@ -252,6 +254,9 @@ fn main() {
                 toggle_console,
                 show_console_command,
                 hide_console_command,
+                hide_pet_command,
+                report_console_activity,
+                open_startup_logs,
                 quit_app,
                 start_pet_dragging,
                 report_throne_zone,
@@ -582,6 +587,25 @@ fn arm_startup_performance_fallback(app: &AppHandle) {
     });
 }
 
+struct TrayActions {
+    console: MenuItem<tauri::Wry>,
+    pet: MenuItem<tauri::Wry>,
+}
+
+fn window_shown(app: &AppHandle, label: &str) -> bool {
+    app.get_window(label).is_some_and(|window| {
+        window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false)
+    })
+}
+
+fn update_tray_actions(app: &AppHandle) {
+    let Some(actions) = app.try_state::<TrayActions>() else { return };
+    let console = if window_shown(app, CONSOLE_LABEL) { "隐藏控制台" } else { "显示控制台" };
+    let pet = if window_shown(app, PET_LABEL) { "隐藏桌宠" } else { "显示桌宠" };
+    let _ = actions.console.set_text(console);
+    let _ = actions.pet.set_text(pet);
+}
+
 fn build_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let tray_icon = app.default_window_icon().cloned().ok_or_else(|| {
         std::io::Error::new(
@@ -589,32 +613,22 @@ fn build_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
             "Tauri default window icon is missing",
         )
     })?;
-    let show_item = MenuItem::with_id(app, "show", "显示控制台", true, None::<&str>)?;
-    let hide_item = MenuItem::with_id(app, "hide", "隐藏控制台", true, None::<&str>)?;
-    let pet_item = MenuItem::with_id(app, "pet", "显示桌宠", true, None::<&str>)?;
-    let hide_pet_item = MenuItem::with_id(app, "hide-pet", "隐藏桌宠", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "quit", "退出 COOLZHU AGENT", true, None::<&str>)?;
-
-    let menu = Menu::with_items(
-        app,
-        &[
-            &show_item,
-            &hide_item,
-            &pet_item,
-            &hide_pet_item,
-            &quit_item,
-        ],
-    )?;
+    let console = MenuItem::with_id(app, "console", "显示控制台", true, None::<&str>)?;
+    let pet = MenuItem::with_id(app, "pet", "显示桌宠", true, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let quit = MenuItem::with_id(app, "quit", "退出整个应用", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&console, &pet, &separator, &quit])?;
+    app.manage(TrayActions { console, pet });
 
     TrayIconBuilder::with_id("main")
         .icon(tray_icon)
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "show" => show_console(app),
-            "hide" => hide_console(app),
+            "console" if window_shown(app, CONSOLE_LABEL) => hide_console(app),
+            "console" => show_console(app),
+            "pet" if window_shown(app, PET_LABEL) => hide_pet(app),
             "pet" => show_pet(app),
-            "hide-pet" => hide_pet(app),
             "quit" => quit_application(app),
             _ => {}
         })
@@ -665,6 +679,7 @@ fn build_console_window(app: &AppHandle) -> Result<(), Box<dyn std::error::Error
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
         ) {
             browser_panel::suspend(&app_for_close, "window-resized");
+            update_tray_actions(&app_for_close);
         }
         if let WindowEvent::CloseRequested { api, .. } = event {
             // 标题栏的关闭按钮必须真的退出。原实现是 prevent_close + hide：窗口消失了，
@@ -673,7 +688,6 @@ fn build_console_window(app: &AppHandle) -> Result<(), Box<dyn std::error::Error
             // 不再借用窗口关闭语义。
             // 先 prevent_close 再回收：避免窗口关闭触发主循环退出、抢在回收 web-console 之前。
             api.prevent_close();
-            browser_panel::invalidate(&app_for_close, "closed");
             quit_application(&app_for_close);
         }
     });
@@ -717,7 +731,7 @@ fn build_pet_window(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     pet_window.on_window_event(move |event| match event {
         WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
-            quit_application(&app_for_close);
+            hide_pet(&app_for_close);
         }
         WindowEvent::Moved(_) | WindowEvent::Focused(_) => {
             repair_pet_window_chrome(&pet_for_events);
@@ -759,7 +773,7 @@ fn wait_for_backend(app: &AppHandle) {
     let _ = build_startup_performance_window(app);
     if let Some(window) = app.get_webview_window(STARTUP_PERFORMANCE_LABEL) {
         let _ = window.show();
-        let _ = window.eval("document.getElementById('startup-backend-status').hidden=false;document.getElementById('startup-backend-message').textContent='正在载入工程与会话…';");
+        let _ = window.eval("document.getElementById('startup-backend-status').hidden=false;document.getElementById('startup-backend-retry').hidden=true;document.getElementById('startup-backend-message').textContent='正在载入工程与会话…';");
     }
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -812,14 +826,18 @@ fn show_console(app: &AppHandle) {
 
     if let Some(console) = app.get_window(CONSOLE_LABEL) {
         present_console(&console);
+        update_tray_actions(app);
+        emit_pet_status(app, "success", "控制台已显示");
+    } else {
+        emit_pet_status(app, "warning", "控制台窗口创建失败");
     }
-    emit_pet_status(app, "success", "控制台已显示");
 }
 
 fn hide_console(app: &AppHandle) {
     if let Some(console) = app.get_window(CONSOLE_LABEL) {
         console.hide().ok();
     }
+    update_tray_actions(app);
     emit_pet_status(app, "idle", "控制台已隐藏");
 }
 
@@ -843,12 +861,14 @@ fn show_pet(app: &AppHandle) {
         pet.show().ok();
         stabilize_pet_window(&pet);
     }
+    update_tray_actions(app);
 }
 
 fn hide_pet(app: &AppHandle) {
     if let Some(pet) = app.get_webview_window(PET_LABEL) {
         pet.hide().ok();
     }
+    update_tray_actions(app);
 }
 
 fn do_toggle_console(app: &AppHandle) -> ConsoleState {
@@ -876,8 +896,7 @@ fn do_toggle_console(app: &AppHandle) -> ConsoleState {
         );
         match decision {
             ConsoleToggleDecision::Hide => {
-                console.hide().ok();
-                emit_pet_status(app, "idle", "控制台已隐藏");
+                hide_console(app);
                 ConsoleState {
                     visible: false,
                     message: "控制台已隐藏".to_string(),
@@ -885,6 +904,7 @@ fn do_toggle_console(app: &AppHandle) -> ConsoleState {
             }
             ConsoleToggleDecision::Present => {
                 present_console(&console);
+                update_tray_actions(app);
                 emit_pet_status(app, "success", "控制台已显示");
                 ConsoleState {
                     visible: true,
@@ -909,10 +929,36 @@ fn toggle_console(app: tauri::AppHandle) -> ConsoleState {
 #[tauri::command]
 fn show_console_command(app: tauri::AppHandle) -> ConsoleState {
     show_console(&app);
+    let visible = window_shown(&app, CONSOLE_LABEL);
     ConsoleState {
-        visible: true,
-        message: "控制台已显示".to_string(),
+        visible,
+        message: if visible { "控制台已显示" } else if BACKEND_WAITING.load(Ordering::SeqCst) {
+            "后台正在准备"
+        } else { "暂时无法显示控制台" }.into(),
     }
+}
+
+#[tauri::command]
+fn hide_pet_command(app: tauri::AppHandle) {
+    hide_pet(&app);
+}
+
+#[tauri::command]
+fn open_startup_logs() -> Result<(), String> {
+    let dir = diagnostics::log_path()
+        .and_then(std::path::Path::parent)
+        .filter(|path| path.is_dir())
+        .ok_or("尚未创建启动日志目录")?;
+    // 目录只取自本进程的日志配置，不接受页面传入路径或命令。
+    let opener = if cfg!(windows) { "explorer.exe" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    std::process::Command::new(opener).arg(dir).spawn()
+        .map(|_| ())
+        .map_err(|error| format!("无法打开日志目录 {}，{error}", dir.display()))
+}
+
+#[tauri::command]
+fn report_console_activity(busy: bool) {
+    CONSOLE_HAS_WORK.store(busy, Ordering::SeqCst);
 }
 
 #[tauri::command]
@@ -934,8 +980,24 @@ fn quit_app(app: tauri::AppHandle) {
 /// `app.exit(0)` 只是把 `RequestExit` 投递给事件循环，实测在窗口事件回调里调用时
 /// 事件循环并不会因此退出：点标题栏关闭后 web-console 已被回收，但 Tauri 进程和
 /// 控制台窗口都还在，用户看到的就是"点了关闭却没退出"。这里再显式结束进程兜底，
-/// 让标题栏关闭 / 托盘退出 / 桌宠关闭三条路径都拿到确定的退出结果。
+/// 标题栏和托盘共用此出口，取消退出时保留浏览器面板与后台任务。
 fn quit_application(app: &tauri::AppHandle) {
+    if EXIT_PROMPT_OPEN.swap(true, Ordering::SeqCst) { return; }
+    #[cfg(windows)]
+    if CONSOLE_HAS_WORK.load(Ordering::SeqCst) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_YESNO, MB_ICONWARNING, MB_DEFBUTTON2, MB_SETFOREGROUND};
+        let text: Vec<u16> = "仍有回复或任务正在执行。退出会关闭整个应用，并可能中断尚未完成的工作。\n\n确定退出吗？如需继续运行，可在托盘中选择「隐藏控制台」。\0".encode_utf16().collect();
+        let title: Vec<u16> = "退出 COOLZHU AGENT？\0".encode_utf16().collect();
+        let owner = app.get_window(CONSOLE_LABEL).filter(|_| window_shown(app, CONSOLE_LABEL))
+            .and_then(|window| window.hwnd().ok()).map_or(std::ptr::null_mut(), |hwnd| hwnd.0 as _);
+        // 文本缓冲区在同步窗口返回前保持有效。默认聚焦「否」。
+        let choice = unsafe { MessageBoxW(owner, text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) };
+        if choice != IDYES {
+            EXIT_PROMPT_OPEN.store(false, Ordering::SeqCst);
+            return;
+        }
+    }
+    browser_panel::invalidate(app, "closed");
     terminate_owned_web_console_process();
     app.exit(0);
     std::process::exit(0);
@@ -2234,9 +2296,10 @@ mod tests {
             .split("#[cfg(test)]")
             .next()
             .expect("production source should precede tests");
-        assert!(production
-            .contains("MenuItem::with_id(app, \"hide-pet\", \"隐藏桌宠\", true, None::<&str>)?"));
-        assert!(production.contains("\"hide-pet\" => hide_pet(app)"));
+        assert!(production.contains("let pet = if window_shown(app, PET_LABEL) { \"隐藏桌宠\" } else { \"显示桌宠\" }"));
+        assert!(production.contains("\"pet\" if window_shown(app, PET_LABEL) => hide_pet(app)"));
+        assert!(production.contains("PredefinedMenuItem::separator(app)"));
+        assert!(production.contains("退出整个应用"));
 
         let action_handler = production
             .split("fn handle_pet_action_args(")
@@ -2258,6 +2321,9 @@ mod tests {
             !build_pet.contains("pet_window.show().ok();"),
             "building the pet window must not make it visible without an explicit request"
         );
+        assert!(build_pet.contains("api.prevent_close()"));
+        assert!(build_pet.contains("hide_pet(&app_for_close)"));
+        assert!(!build_pet.contains("quit_application"));
 
         let hide_pet = production
             .split("fn hide_pet(")
@@ -2618,7 +2684,7 @@ mod tests {
     }
 
     #[test]
-    fn pet_exit_path_reclaims_web_console_before_app_exit() {
+    fn app_exit_path_reclaims_web_console_before_app_exit() {
         let source = normalized_main_source();
         let production = source
             .split("#[cfg(test)]")
@@ -2636,6 +2702,9 @@ mod tests {
             .map(|offset| terminate + offset)
             .expect("quit_application should exit the Tauri app");
         assert!(terminate < exit);
+        let prompt = production[quit..terminate].find("MB_DEFBUTTON2").unwrap();
+        let release = production[quit..terminate].find("browser_panel::invalidate").unwrap();
+        assert!(prompt < release);
         assert!(production.contains("quit_application(&app_for_close)"));
         assert!(production.contains("quit_application(app)"));
         assert!(production.contains("#[tauri::command]\nfn quit_app"));
@@ -2708,7 +2777,24 @@ mod tests {
         assert!(PET_MINI_HTML.contains("handlePetDoubleClick"));
         assert!(PET_MINI_HTML.contains("lastClickAt"));
         assert!(PET_MINI_HTML.contains("mouseup"));
-        assert!(PET_MINI_HTML.contains("toggle_console"));
+        for html in [PET_MINI_HTML, include_str!("../../ui/pet.html")] {
+            assert!(html.contains("show_console_command"));
+            assert!(html.contains("hide_pet_command"));
+            assert!(!html.contains("toggle_console"));
+            assert!(!html.contains("quit_app"));
+        }
+    }
+
+    #[test]
+    fn pet_menu_preserves_sleep_until_explicit_selection_and_supports_escape() {
+        let close = PET_MINI_HTML.split("#closeButton {").nth(1).unwrap().split('}').next().unwrap();
+        assert!(close.contains("z-index: 4"), "隐藏按钮应在透明宠物图片和气泡上层");
+        let open = PET_MINI_HTML.split("addEventListener(\"contextmenu\",").nth(1).unwrap()
+            .split("petMenu.addEventListener(\"click\",").next().unwrap();
+        assert!(open.contains("showPetMenu()"));
+        assert!(!open.contains("recordPetActivity()"));
+        assert!(PET_MINI_HTML.contains("event.key === \"Escape\""));
+        assert!(PET_MINI_HTML.contains("addEventListener(\"blur\", hidePetMenu)"));
     }
 
     #[test]

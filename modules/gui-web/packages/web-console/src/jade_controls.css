@@ -150,7 +150,7 @@ body.ui-3d .ui-redesign :is(.chat-tool-host-content, .workbench-stage > .workben
   background: linear-gradient(180deg, #4a2924, #2a1512);
 }
 body.ui-3d .ui-redesign :is(.chat-tool-host-content, .workbench-stage > .workbench-window:not([data-window-id="chat"]), .workbench-window[data-window-theme="communication-bay"] .composer)
-  :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]), select, textarea) {
+  :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]), select, textarea:not(.ide-edit-surface)) {
   min-height: var(--ui-control-h);
   border: 1px solid var(--ui-gold-edge-soft);
   border-radius: var(--ui-control-radius);
@@ -181,30 +181,134 @@ body.ui-3d .ui-redesign .chat-tool-host-content :is(h3, .workspace-panel-toolbar
 body.ui-3d .ui-redesign .chat-tool-host-content :is(.ms-hint, .quick-panel-intro, .ms-intro p, [role="status"]) { font-size: var(--ui-fs-hint); }
 body.ui-3d .ui-redesign .chat-tool-host-content summary { font-size: var(--ui-fs-body); }
 
-/* 终端：命令框占满一行，清空与运行两个 36px 键靠右并与输入框底边对齐；状态行左文右键。 */
-body.ui-3d .ui-redesign .terminal-workbench-window .terminal-window-toolbar {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: var(--ui-control-h);
+/* 右栏按可用宽度布局。输入和主要动作始终可见，只有结果、输出和网页滚动。 */
+#chat-right-rail :is(.terminal-workbench-window,.browser-workbench-window,[data-window-id="history"]).is-active,
+#chat-right-rail :is(.terminal-console-shell,.terminal-window-panel,.browser-window-panel,.history-panel) {
+  min-height:0; height:100%; min-width:0; overflow:hidden; box-sizing:border-box;
 }
-body.ui-3d .ui-redesign .terminal-workbench-window [data-role="terminal-window-status"] { font-size: var(--ui-fs-hint); color: var(--jade-muted, #b5cbbd); }
-body.ui-3d .ui-redesign .terminal-workbench-window .terminal-window-controls { display: flex; align-items: center; gap: 8px; }
-body.ui-3d .ui-redesign .terminal-workbench-window .terminal-window-output {
-  border: 1px solid rgba(215, 179, 90, .28); border-radius: 8px; font-size: var(--ui-fs-body);
+#chat-right-rail :is(.terminal-window-panel,.browser-window-panel,.history-panel) {
+  padding:4px 6px 6px; gap:8px; grid-template-columns:minmax(0,1fr);
 }
-body.ui-3d .ui-redesign .terminal-workbench-window .terminal-window-command {
-  display: grid !important;
-  grid-template-columns: minmax(0, 1fr) var(--ui-control-h) var(--ui-control-h) !important;
-  align-items: end; gap: 8px; padding: 8px;
+#chat-right-rail :is(.terminal-window-panel,.history-panel) {
+  display:grid; grid-template-rows:auto minmax(0,1fr) auto;
 }
-body.ui-3d .ui-redesign .terminal-workbench-window .terminal-window-command > .terminal-command-input {
-  grid-column: 1 !important; display: flex; align-items: center; gap: 8px; min-width: 0; margin: 0;
+#chat-right-rail :is(.terminal-window-panel,.browser-window-panel) {
+  background:#10221c; border-color:#385345; box-shadow:none;
 }
-body.ui-3d .ui-redesign .terminal-workbench-window .terminal-command-input > span { flex: 0 0 auto; color: var(--ui-gold-strong); font-weight: 700; font-size: var(--ui-fs-body); }
-body.ui-3d .ui-redesign .terminal-workbench-window .terminal-command-input > textarea {
-  flex: 1 1 auto; min-width: 0; height: var(--ui-control-h); min-height: var(--ui-control-h); max-height: 120px;
-  padding: 7px 10px; resize: vertical; font: 13px/1.5 "Cascadia Code", Consolas, "Microsoft YaHei", monospace;
+#chat-right-rail :is(.terminal-window-panel,.browser-window-panel)::after,
+#chat-right-rail :is(.terminal-window-panel,.browser-window-toolbar) button::before { content:none; }
+#chat-right-rail [data-tool-window="terminal"] [data-action="chat-tool-close"] img { display:none; }
+#chat-right-rail [data-tool-window="terminal"] [data-action="chat-tool-close"] { padding-inline:12px; }
+#chat-right-rail :is(.browser-window-toolbar,.terminal-window-panel,.history-panel) button:disabled {
+  opacity:.5; cursor:not-allowed;
 }
-body.ui-3d .ui-redesign .terminal-workbench-window .terminal-window-command > [data-action="terminal-window-clear"] { grid-column: 2; grid-row: 1; justify-self: end; }
-body.ui-3d .ui-redesign .terminal-workbench-window .terminal-window-command > [data-action="terminal-window-run"] { grid-column: 3; grid-row: 1; justify-self: end; outline: 1px solid var(--ui-gold-strong); outline-offset: -2px; }
+#chat-right-rail :is(.browser-window-toolbar,.terminal-window-panel,.history-panel) :is(button,pre):focus-visible {
+  outline:2px solid #eece89; outline-offset:-2px;
+}
+#chat-right-rail :is(.browser-window-toolbar,.terminal-window-panel,.history-search) button:not([data-icon-only]) {
+  display:inline-flex; align-items:center; justify-content:center; gap:5px;
+  min-width:0; width:auto; min-height:36px; padding:5px 10px; white-space:nowrap;
+}
+#chat-right-rail :is(.browser-window-toolbar,.terminal-window-panel) button.is-primary-control {
+  background:#28664c; color:#f2fff3; border-color:#7fbb93; box-shadow:none;
+}
+#chat-right-rail .terminal-window-toolbar {
+  display:flex; align-items:center; justify-content:space-between; padding:0; gap:6px;
+}
+#chat-right-rail [data-role="terminal-window-status"],
+#chat-right-rail #terminal-key-hint {
+  font-size:var(--ui-fs-hint); color:var(--jade-muted,#b5cbbd); line-height:1.5; overflow-wrap:anywhere;
+}
+#chat-right-rail [data-role="terminal-window-status"] { max-height:3em; overflow:auto; }
+#chat-right-rail .terminal-window-controls { display:flex; gap:6px; flex:none; }
+#chat-right-rail .terminal-window-controls img { width:16px; height:16px; }
+#chat-right-rail .terminal-window-controls [data-action="terminal-window-close"]:enabled {
+  color:#ffc6b6; border-color:#9b6657; background:#372421;
+}
+#chat-right-rail .terminal-window-output {
+  min-height:0; overflow:auto; margin:0; padding:10px; border:1px solid #3a594b; border-radius:8px;
+  white-space:pre-wrap; overflow-wrap:anywhere; background:#081b15; color:#e0f2e3;
+}
+#chat-right-rail .terminal-window-command {
+  display:grid; grid-template-columns:minmax(0,1fr) auto auto;
+  align-items:center; gap:6px; padding:0; border:0; background:transparent;
+}
+#chat-right-rail .terminal-command-input {
+  grid-column:1/-1; display:flex; align-items:center; gap:8px; min-width:0; margin:0;
+}
+#chat-right-rail .terminal-command-input > span { color:var(--ui-gold-strong); font-weight:700; }
+#chat-right-rail .terminal-command-input > textarea {
+  flex:1; min-width:0; height:44px; min-height:36px; max-height:min(120px,16vh);
+  padding:8px; resize:vertical; font:13px/1.5 "Cascadia Code", Consolas, "Microsoft YaHei", monospace;
+}
+#chat-right-rail .terminal-window-command > [data-action="terminal-window-run"] { min-width:72px; }
+@container extension (max-width:350px) {
+  #chat-right-rail .terminal-window-toolbar { flex-direction:column; align-items:stretch; gap:4px; }
+  #chat-right-rail .terminal-window-controls button { flex:1 0 auto; }
+  #chat-right-rail .terminal-window-command { grid-template-columns:1fr 1.4fr; gap:4px; }
+  #chat-right-rail #terminal-key-hint { grid-column:1/-1; }
+}
+
+/* 打开键随地址栏成组。窄栏的前进、后退、刷新和停止各有独立点击区。 */
+#chat-right-rail .browser-window-toolbar {
+  display:grid; grid-template-columns:36px 36px minmax(0,1fr) auto 36px auto;
+  grid-template-areas:"back forward address go reload stop"; align-items:center;
+  gap:6px; padding:0; border:0; background:transparent;
+}
+#chat-right-rail [data-action="browser-window-back"] { grid-area:back; }
+#chat-right-rail [data-action="browser-window-forward"] { grid-area:forward; }
+#chat-right-rail [data-role="browser-window-input"] {
+  grid-area:address; min-width:0; width:100%; padding:6px 8px; height:36px;
+}
+#chat-right-rail [data-action="browser-window-go"] { grid-area:go; }
+#chat-right-rail [data-action="browser-window-reload"] { grid-area:reload; }
+#chat-right-rail [data-action="browser-window-stop"] { grid-area:stop; }
+#chat-right-rail [data-action="browser-window-stop"] span {
+  flex:none; width:10px; height:10px; background:currentColor; border-radius:2px;
+}
+#chat-right-rail .browser-window-panel .browser-window-body {
+  flex:1 1 0; min-height:0; min-width:0; grid-template-columns:minmax(0,1fr);
+  gap:6px; background:#0a1e18; border:none;
+}
+#chat-right-rail .browser-window-frame:is(:not([src]),[src="about:blank"]) { background:transparent; }
+#chat-right-rail .browser-window-status {
+  min-height:0; max-height:5em; overflow:auto; overflow-wrap:anywhere;
+  color:#cbe1cf; border:0; background:#132e24; line-height:1.5; padding:6px 8px;
+}
+#chat-right-rail .browser-window-status:empty { display:none; }
+@container extension (max-width:445px) {
+  #chat-right-rail .browser-window-toolbar {
+    grid-template-columns:36px 36px minmax(36px,1fr) 60px;
+    grid-template-areas:"address address address go" "back forward reload stop";
+  }
+  #chat-right-rail .browser-window-toolbar [data-action="browser-window-stop"] { padding-inline:4px; }
+}
+
+#chat-right-rail .history-search {
+  display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:7px 8px;
+}
+#chat-right-rail .history-search label { grid-column:1/-1; font-size:13px; color:#dbeedb; }
+#chat-right-rail .history-search input { grid-column:1; min-width:0; height:36px; padding:6px 8px; }
+#chat-right-rail .history-search:has(button[hidden]) input { grid-column:1/-1; }
+#chat-right-rail .history-search input::-webkit-search-cancel-button { display:none; }
+#chat-right-rail .history-search p { grid-column:1/-1; margin:0; max-height:4.5em; overflow:auto; overflow-wrap:anywhere; }
+#chat-right-rail [data-role="chat-history-results"] { min-height:0; overflow:auto; scrollbar-gutter:stable; }
+#chat-right-rail .history-panel .chat-history-result {
+  display:grid; grid-template-columns:minmax(0,1fr) auto; gap:5px 10px; align-items:baseline;
+  height:auto; padding:10px; font-size:13px; font-weight:400; white-space:normal; overflow-wrap:anywhere;
+  border-color:#365445; background:#10291f; color:#e5f0e4; box-shadow:none;
+}
+#chat-right-rail .chat-history-result small { font-size:12px; opacity:1; color:#abc7b4; }
+#chat-right-rail .chat-history-result strong { color:#bee6c9; }
+#chat-right-rail .chat-history-result span { grid-column:1/-1; white-space:pre-wrap; line-height:1.6; }
+#chat-right-rail .history-panel .chat-history-result:is(:hover,[aria-current]) { border-color:#86be94; background:#1c422e; }
+#chat-right-rail .history-panel > [data-role="chat-history-more"] { width:100%; min-height:36px; white-space:normal; }
+@container extension (max-width:335px) {
+  #chat-right-rail .history-panel .chat-history-result { grid-template-columns:minmax(0,1fr); gap:4px; }
+  #chat-right-rail .history-search { grid-template-columns:minmax(0,1fr); }
+  #chat-right-rail .history-search button { grid-row:1; grid-column:1; justify-self:end; }
+  #chat-right-rail .history-search label { grid-row:1; padding-right:76px; min-height:36px; align-items:center; }
+}
 
 /* 模型与会话：隐藏头像缺图时的替代文字；原生文件框改为与其它按键同规格的「上传图片」。 */
 body.ui-3d .model-settings .ms-avatar-row img { width: 40px; height: 40px; overflow: hidden; color: transparent; font-size: 0; }
@@ -218,11 +322,232 @@ body.ui-3d .model-settings .ms-upload input { position: absolute; inset: 0; widt
 body.ui-3d .model-settings .ms-heading-actions { gap: 8px; }
 body.ui-3d .model-settings .ms-providers > div { gap: 6px; }
 
-/* SKILL 目录：标题与搜索各占一行，按键按内容宽度换行，避免被挤成竖排文字。 */
-body.ui-3d .ui-redesign .chat-tool-host-content .quick-catalog-panel > .workspace-panel-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-body.ui-3d .ui-redesign .chat-tool-host-content .quick-catalog-panel > .workspace-panel-toolbar > strong { flex: 1 0 100%; }
-body.ui-3d .ui-redesign .chat-tool-host-content .quick-catalog-panel > .workspace-panel-toolbar > input { flex: 1 1 100%; width: 100%; }
-body.ui-3d .ui-redesign .chat-tool-host-content .quick-catalog-panel > .workspace-panel-toolbar > button:not([data-icon-only="true"]) { flex: 0 0 auto; white-space: nowrap; }
+/* 插件、技能和连接设置共享一套目录切换和表单尺寸。 */
+body.ui-3d #chat-right-rail .panel-switcher {
+  display:flex; flex-wrap:wrap; align-items:center; gap:4px; padding:4px;
+  border:1px solid #395f4b; border-radius:9px; background:#091f18;
+}
+body.ui-3d #chat-right-rail .panel-switcher > button {
+  flex:1 0 auto; min-height:36px; padding:5px 9px; color:#c2dacc; font-weight:500;
+  background:transparent; border:1px solid transparent; border-radius:6px; box-shadow:none;
+}
+body.ui-3d #chat-right-rail .panel-switcher > button:is(:hover,:focus-visible) { border-color:#70a486; }
+body.ui-3d #chat-right-rail .panel-switcher > button[aria-pressed="true"] {
+  background:#25563f; border-color:#649979; color:#e9f8e8; font-weight:600;
+}
+body.ui-3d #chat-right-rail .settings-layout > .settings-section[hidden],
+body.ui-3d #chat-right-rail .connection-settings [hidden] { display:none !important; }
+body.ui-3d #chat-right-rail .settings-switcher {
+  display:grid; grid-template-columns:repeat(3,minmax(0,1fr));
+  position:sticky; top:0; z-index:5; grid-column:1/-1; box-shadow:0 -16px 0 2px #0b2019, 0 4px 0 1px #0b2019;
+}
+body.ui-3d #chat-right-rail .settings-switcher > button { min-width:0; padding-inline:3px; white-space:nowrap; }
+body.ui-3d #chat-right-rail .settings-layout { scroll-padding-block:108px 74px; }
+@container extension (max-width:390px) {
+  body.ui-3d #chat-right-rail .settings-switcher { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  body.ui-3d #chat-right-rail .settings-layout { scroll-padding-block-start:103px; }
+}
+/* 保存栏贴合滚动容器底边，防止下方露出被遮住的表单文字。 */
+body.ui-3d #chat-right-rail .settings-layout:has(> .model-settings:not([hidden])) { padding-block-end:0; }
+body.ui-3d #chat-right-rail .model-settings :is(input,select,textarea) { scroll-margin-block:23px 4px; }
+/* 独立的本地模型面板。启动开关与模型文件分区，细节按侧栏宽度排列。 */
+body.ui-3d #chat-right-rail .local-model-window.is-active {
+  width:100%; height:100%; min-width:0; min-height:0; overflow:hidden;
+}
+body.ui-3d #chat-right-rail .lm-panel {
+  display:flex; flex-direction:column; gap:12px; height:100%; min-height:0; padding:12px;
+  overflow:auto; box-sizing:border-box; overscroll-behavior:contain; scrollbar-gutter:stable;
+  color:#e6f2e7; font:14px/1.5 "Microsoft YaHei UI",sans-serif; overflow-wrap:anywhere;
+}
+body.ui-3d #chat-right-rail .lm-panel [hidden] { display:none !important; }
+body.ui-3d #chat-right-rail .lm-panel > * { flex:none; min-width:0; margin:0; }
+body.ui-3d #chat-right-rail .lm-panel > :is(section,details) {
+  background:#102820; border:1px solid #355b49; border-radius:10px; padding:14px;
+}
+body.ui-3d #chat-right-rail .lm-panel :is(h2,h3,p) { padding:0; margin:0; line-height:1.5; }
+body.ui-3d #chat-right-rail .lm-panel h2 { color:#f4dda7; font-size:18px; font-weight:650; letter-spacing:0; }
+body.ui-3d #chat-right-rail .lm-panel h3 { color:#e1eee3; font-size:14px; }
+body.ui-3d #chat-right-rail .lm-panel :is(p,small,[data-lm=file-state]) {
+  color:#b5cfbe; font-size:13px; font-weight:400;
+}
+body.ui-3d #chat-right-rail .lm-panel button {
+  box-sizing:border-box; display:inline-flex; gap:6px; align-items:center; justify-content:center;
+  padding:6px 11px; min-height:36px; min-width:0; max-width:100%; line-height:1.4;
+  background:#183a2c; border:1px solid #547563; color:#e2f1e4; box-shadow:none; border-radius:7px;
+  font-weight:500; font-size:13px; white-space:normal; cursor:pointer;
+}
+body.ui-3d #chat-right-rail .lm-panel button:enabled:hover { background:#235139; border-color:#a2c6a6; }
+body.ui-3d #chat-right-rail .lm-panel button:disabled { opacity:.52; cursor:not-allowed; }
+body.ui-3d #chat-right-rail .lm-panel :is(input,button,summary):focus-visible {
+  outline:2px solid #f2d692; outline-offset:2px;
+}
+body.ui-3d #chat-right-rail .lm-panel .lm-service { background:#143226; border-color:#6a8864; }
+body.ui-3d #chat-right-rail .lm-panel :is(.lm-heading,.lm-power,.lm-address > div,.lm-file-actions) {
+  display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;
+}
+body.ui-3d #chat-right-rail .lm-panel button[data-lm=refresh] { background:transparent; border-color:transparent; color:#bcdaca; padding:4px 6px; }
+body.ui-3d #chat-right-rail .lm-panel [data-lm=refresh] img { width:17px; height:17px; }
+body.ui-3d #chat-right-rail .lm-panel .lm-power { margin-block:10px; }
+body.ui-3d #chat-right-rail .lm-panel .lm-power small { display:block; margin-top:3px; }
+body.ui-3d #chat-right-rail .lm-panel .lm-state { display:flex; align-items:center; gap:7px; font-size:16px; font-weight:600; }
+body.ui-3d #chat-right-rail .lm-panel .lm-state::before { content:""; width:9px; height:9px; border-radius:50%; background:#91a89e; }
+body.ui-3d #chat-right-rail .lm-panel .lm-state[data-tone=ready]::before { background:#8ae3ae; box-shadow:0 0 8px #62db9b73; }
+body.ui-3d #chat-right-rail .lm-panel .lm-state[data-tone=warn]::before { background:#ffc57c; }
+body.ui-3d #chat-right-rail .lm-panel button[role=switch] {
+  min-height:44px; padding:8px 13px; font-size:14px; gap:12px; background:#266344; border-color:#83b895; color:#f4fff4; font-weight:600;
+}
+body.ui-3d #chat-right-rail .lm-panel button[role=switch] i {
+  display:flex; align-items:center; flex:none; width:36px; height:21px; padding:3px; box-sizing:border-box; border-radius:14px; background:#0a2018;
+}
+body.ui-3d #chat-right-rail .lm-panel button[role=switch] i::after { content:""; width:15px; height:15px; border-radius:50%; background:#d5e7d8; }
+body.ui-3d #chat-right-rail .lm-panel button[aria-checked=true] { background:#163d30; color:#d1f9df; }
+body.ui-3d #chat-right-rail .lm-panel button[aria-checked=true] i { background:#8bdbab; justify-content:flex-end; }
+body.ui-3d #chat-right-rail .lm-panel button[aria-checked=true] i::after { background:#133324; }
+body.ui-3d #chat-right-rail .lm-panel .lm-response { border-left:3px solid #75baa1; padding:5px 10px; background:#112d24; }
+body.ui-3d #chat-right-rail .lm-panel .lm-response.is-error { border-color:#eab380; background:#392923; }
+body.ui-3d #chat-right-rail .lm-panel .lm-response.is-error p { color:#ffcfab; }
+body.ui-3d #chat-right-rail .lm-panel .lm-response summary { font-size:13px; color:#e5d1a2; padding-block:5px; }
+body.ui-3d #chat-right-rail .lm-panel [data-lm=file-name] {
+  display:block; margin-top:7px; color:#d5ead8; font-size:14px; line-height:1.45; overflow-wrap:anywhere; user-select:text;
+}
+body.ui-3d #chat-right-rail .lm-panel .lm-file input {
+  display:block; width:100%; min-width:0; min-height:39px; padding:8px 10px; margin-block:10px; box-sizing:border-box;
+  font:14px/1.5 "Microsoft YaHei UI",sans-serif; color:#e9f6ec; background:#091c15; border:1px solid #55826b; border-radius:6px; text-overflow:ellipsis;
+}
+body.ui-3d #chat-right-rail .lm-panel .lm-file input[aria-invalid=true] { border-color:#d59475; }
+body.ui-3d #chat-right-rail .lm-panel [data-lm=save] { background:#235c40; border-color:#75ad89; }
+body.ui-3d #chat-right-rail .lm-panel [data-lm=pick] { margin-right:auto; }
+body.ui-3d #chat-right-rail .lm-panel .lm-file p { margin-top:9px; }
+body.ui-3d #chat-right-rail .lm-panel .lm-address > div { margin-top:7px; }
+body.ui-3d #chat-right-rail .lm-panel code { font:13px/1.5 Consolas,monospace; color:#e3debf; user-select:text; overflow-wrap:anywhere; }
+body.ui-3d #chat-right-rail .lm-panel [data-lm=settings] { color:#a6dcbf; padding:4px 0; border:0; background:none; }
+body.ui-3d #chat-right-rail .lm-panel summary { cursor:pointer; }
+body.ui-3d #chat-right-rail .lm-panel .lm-navigation { display:grid; gap:5px; grid-template-columns:repeat(3,minmax(0,1fr)); }
+body.ui-3d #chat-right-rail .lm-panel .lm-navigation button { min-width:0; padding:5px 2px; font-size:13px; line-height:1.4; }
+body.ui-3d #chat-right-rail .lm-panel .lm-navigation [aria-pressed=true] { color:#ffe6ad; background:#294939; border-color:#c5a568; }
+body.ui-3d #chat-right-rail .lm-panel .lm-attributes { display:grid; grid-template-columns:auto minmax(0,1fr); gap:8px 14px; padding-block:12px; margin:12px 0; border-block:1px solid #ffffff21; }
+body.ui-3d #chat-right-rail .lm-panel .lm-attributes dt { color:#b7cebe; }
+body.ui-3d #chat-right-rail .lm-panel .lm-attributes dd { margin:0; color:#eff8ee; }
+body.ui-3d #chat-right-rail .lm-panel [data-lm=records] { margin-top:12px; }
+body.ui-3d #chat-right-rail .lm-panel [data-lm-page] h3 + p { margin-top:8px; }
+@container extension (max-width:360px) {
+  body.ui-3d #chat-right-rail .lm-panel { padding:8px; gap:9px; }
+  body.ui-3d #chat-right-rail .lm-panel > :is(section,details) { padding-inline:10px; }
+  body.ui-3d #chat-right-rail .lm-panel .lm-power > div { display:flex; gap:9px; align-items:center; flex-wrap:wrap; }
+  body.ui-3d #chat-right-rail .lm-panel .lm-power small { margin:0; font-size:12px; }
+  body.ui-3d #chat-right-rail .lm-panel button[role=switch] { width:100%; }
+  body.ui-3d #chat-right-rail .lm-panel .lm-file-actions { gap:5px; }
+  body.ui-3d #chat-right-rail .lm-panel .lm-file-actions button { padding-inline:7px; flex:1 0 auto; }
+}
+@container extension (max-width:279px) {
+  body.ui-3d #chat-right-rail .lm-panel h2 { font-size:16px; }
+  body.ui-3d #chat-right-rail .lm-panel [data-lm=refresh] span { display:none; }
+  body.ui-3d #chat-right-rail .lm-panel [data-lm=refresh] { width:36px; }
+  body.ui-3d #chat-right-rail .lm-panel .lm-file-actions:has([data-lm=undo]:not([hidden])) [data-lm=save] { flex-basis:100%; }
+  body.ui-3d #chat-right-rail .lm-panel button[role=switch] { gap:7px; padding-inline:5px; flex-wrap:wrap; }
+}
+@container extension (max-width:224px) {
+  body.ui-3d #chat-right-rail .lm-panel { padding-inline:4px; }
+  body.ui-3d #chat-right-rail .lm-panel > :is(section,details) { padding-inline:6px; }
+  body.ui-3d #chat-right-rail .lm-panel .lm-heading { gap:2px; }
+  body.ui-3d #chat-right-rail .lm-panel h2 { font-size:14px; font-family:Consolas,monospace; }
+  body.ui-3d #chat-right-rail .lm-panel button[data-lm=refresh] { width:30px; padding-inline:3px; margin-left:auto; }
+  body.ui-3d #chat-right-rail .lm-panel .lm-address code { font-size:12px; }
+}
+body.ui-3d #chat-right-rail .quick-catalog-panel { padding:10px 12px 18px; font-size:13px; line-height:1.55; }
+.catalog-toolbar { display:grid; gap:9px; align-items:center; min-width:0; margin:0 0 12px; }
+.catalog-workbench-window[data-updating="true"] :is(.catalog-toolbar,.quick-catalog-list) { opacity:.68; }
+.catalog-workbench-window[data-updating="true"] .quick-catalog-panel { cursor:progress; }
+.panel-switcher + #catalog-local { padding-top:12px; }
+.catalog-query { display:grid; grid-template-columns:minmax(0,1fr) 38px; align-items:center; gap:8px; }
+.catalog-scope { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+.catalog-scope label { display:grid; gap:4px; min-width:0; color:#bbd5c1; font-size:12px; }
+body.ui-3d #chat-right-rail .catalog-toolbar :is(input,select) {
+  width:100%; min-width:0; min-height:36px; padding:5px 8px; font-size:13px; border:1px solid #558167;
+  background-color:#0b211b; color:#e7f2e4; border-radius:6px;
+}
+body.ui-3d #chat-right-rail .catalog-toolbar input::placeholder { color:#a6bcac; }
+body.ui-3d #chat-right-rail .catalog-query button { width:38px; height:38px; min-height:38px; padding:5px; }
+.catalog-shortcuts, .quick-catalog-actions, .catalog-badges { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+body.ui-3d #chat-right-rail .quick-catalog-panel :is(.catalog-shortcuts,.quick-catalog-actions,.catalog-empty) :is(button,summary) {
+  min-height:36px; min-width:44px; padding:6px 10px; cursor:pointer; font-size:13px; color:#e3efdd;
+  font-weight:500; white-space:nowrap; border:1px solid #507d64; background:#133528; border-radius:6px; box-shadow:none;
+}
+body.ui-3d #chat-right-rail .quick-catalog-panel .quick-catalog-actions > button:first-child:not([aria-pressed="true"]) {
+  border-color:#5ea57c; background:#215f43; font-weight:600;
+}
+body.ui-3d #chat-right-rail .quick-catalog-panel .quick-catalog-actions .catalog-remove {
+  margin-left:auto; color:#ffc7b6; background:transparent; border-color:#9a6556;
+}
+body.ui-3d #chat-right-rail .quick-catalog-panel :is(button:not(:disabled),summary):is(:hover,:focus-visible) { border-color:#b1d6bb; filter:brightness(1.18); }
+body.ui-3d #chat-right-rail .quick-catalog-panel button:disabled { opacity:.58; cursor:default; }
+.catalog-install { position:relative; }
+.catalog-explain[open] { flex-basis:100%; }
+.catalog-shortcuts summary { display:inline-flex; align-items:center; gap:8px; list-style:none; }
+.catalog-shortcuts summary::after { content:""; width:6px; height:6px; border:solid currentColor; border-width:0 1px 1px 0; transform:translateY(-2px) rotate(45deg); }
+.catalog-shortcuts details[open] summary::after { transform:translateY(2px) rotate(225deg); }
+.catalog-install > div {
+  position:absolute; right:0; top:calc(100% + 4px); z-index:4; display:grid; gap:4px; min-width:160px;
+  background:#0e271e; border:1px solid #577e66; padding:6px; border-radius:9px; box-shadow:0 8px 16px #0006;
+}
+body.ui-3d #chat-right-rail .quick-catalog-panel :is(.catalog-hint,[role="status"]) { margin:5px 0; color:#bdd3c4; font-size:12px; overflow-wrap:anywhere; }
+body.ui-3d #chat-right-rail .quick-catalog-panel [role="status"] { color:#dce7d8; font-size:13px; }
+.catalog-empty { display:grid; gap:12px; padding:16px; background:#112e23; border:1px dashed #56745e; border-radius:8px; }
+.catalog-empty button { justify-self:start; }
+.catalog-badges span { font-size:12px; padding:2px 7px; color:#c0d5c4; background:#203c32; border-radius:5px; overflow-wrap:anywhere; }
+.catalog-badges .is-on { color:#b7f1c9; background:#215239; }
+.quick-catalog-item { min-width:0; grid-template-columns:minmax(0,1fr); }
+.quick-catalog-item > small { min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.quick-catalog-actions { margin-top:3px; }
+body.ui-3d dialog.catalog-detail-dialog { border:0; border-radius:10px; background:#0f271e; padding:0; width:min(680px,94vw); max-height:90dvh; }
+body.ui-3d dialog.catalog-detail-dialog::backdrop { background:#02140fbf; }
+body.ui-3d dialog.catalog-detail-dialog .tool-detail-card {
+  display:flex; flex-direction:column; width:100%; max-width:100%; min-width:0; max-height:90dvh; border-radius:10px;
+}
+body.ui-3d dialog.catalog-detail-dialog .tool-detail-card pre {
+  min-height:0; overflow:auto; white-space:pre-wrap; line-height:1.7; overflow-wrap:anywhere; margin:4px 0; font-size:14px;
+}
+body.ui-3d :is(dialog.catalog-detail-dialog,dialog.skill-create-dialog) button {
+  padding:6px 12px; min-height:36px; border:1px solid #558167; border-radius:6px; background:#193d2e; color:#eaf6e4; cursor:pointer;
+}
+body.ui-3d dialog.skill-create-dialog button[type="submit"] { background:#226545; }
+body.ui-3d dialog.skill-create-dialog form > div { position:sticky; bottom:-1px; padding:10px 0; background:#0d1913; flex-wrap:wrap; }
+@container extension (max-width:335px) {
+  .catalog-scope { grid-template-columns:minmax(0,1fr); gap:5px; }
+  .catalog-scope label { grid-template-columns:auto minmax(0,1fr); align-items:center; gap:8px; }
+  .catalog-install > div { position:static; margin-top:6px; }
+  .catalog-install[open] { flex-basis:100%; }
+  body.ui-3d #chat-right-rail .panel-switcher > button { font-size:12px; padding:5px; }
+  body.ui-3d #chat-right-rail .quick-catalog-panel .dsh-market > .dsh-market-controls { display:grid; grid-template-columns:minmax(0,1fr) auto; }
+  body.ui-3d #chat-right-rail .quick-catalog-panel .dsh-market > .dsh-market-controls label:first-child { grid-column:1/-1; }
+}
+@media (max-height:640px) {
+  body.ui-3d #chat-right-rail .settings-switcher { position:static; box-shadow:none; }
+  body.ui-3d #chat-right-rail .settings-layout { scroll-padding-block:8px 64px; }
+  body.ui-3d #chat-right-rail .model-settings .ms-editor-bar { padding-block:5px; }
+  body.ui-3d #chat-right-rail .model-settings .ms-editor-bar .ms-toast {
+    margin-bottom:4px; padding:3px 6px; font-size:12px; line-height:1.4; max-height:3.6em;
+  }
+  body.ui-3d #chat-right-rail .quick-catalog-panel { padding:6px 8px 12px; }
+  body.ui-3d #chat-right-rail .panel-switcher { padding:2px; }
+  .panel-switcher + #catalog-local { padding-top:5px; }
+  .catalog-toolbar { gap:5px; margin-bottom:5px; }
+  body.ui-3d #chat-right-rail .quick-catalog-panel .quick-catalog-list { margin-top:6px; }
+  @container extension (min-width:385px) {
+    .catalog-toolbar { grid-template-columns:minmax(0,1fr) minmax(0,1.13fr); gap:5px 7px; }
+    .catalog-query { gap:4px; }
+    .catalog-scope { gap:5px; }
+    .catalog-scope label span { display:none; }
+    .catalog-shortcuts { grid-column:1/-1; }
+    body.ui-3d #chat-right-rail .catalog-toolbar input { padding-inline:6px; font-size:12px; }
+    .quick-catalog-list .quick-catalog-item:has(.quick-catalog-actions) {
+      grid-template-columns:minmax(0,1fr) auto; align-items:center; padding:8px 10px; gap:4px 8px;
+    }
+    .quick-catalog-list .quick-catalog-actions { grid-column:2; grid-row:1; margin:0; gap:4px; }
+    .quick-catalog-list .quick-catalog-item > :is(.catalog-badges,p,small) { grid-column:1/-1; }
+    body.ui-3d #chat-right-rail .quick-catalog-panel .quick-catalog-actions > button { padding:4px 7px; }
+  }
+}
 
 /* 定时任务：表单不再套一层 260px 内滚动，底部按键与接力超时完整可见；勾选项与按键同一基线。 */
 body.ui-3d .ui-redesign .chat-tool-host-content .task-schedule-create { max-height: none; overflow: visible; }
@@ -234,13 +559,114 @@ body.ui-3d .ui-redesign .chat-tool-host-content .task-schedule-actions { display
 body.ui-3d .chat-tool-host-content > .clawbot-workbench-window .clawbot-window-panel { align-content: start; }
 body.ui-3d .chat-tool-host-content > .clawbot-workbench-window .clawbot-window-panel > :is(.clawbot-side-rail, .clawbot-main-console, .clawbot-right-rail) { overflow: visible; min-height: auto; }
 
-/* 工程目录：图标键紧凑流式排列，图标恢复 20px，不再分散在四列里。 */
-body.ui-3d .chat-tool-host-content > .project-workbench-window .project-layout > .project-command-rail > .ide-toolbar {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+/* 行号和编辑区按同一个行高滚动，不继承普通表单的字体或行距。 */
+body.ui-3d .ui-redesign .project-workbench-window .ide-editor.is-editable > :is(.ide-edit-surface, .ide-gutter) {
+  box-sizing:border-box; height:100%; min-height:0; padding-top:8px;
+  font:13px/20px "Cascadia Code", Consolas, "Microsoft YaHei", monospace;
 }
-body.ui-3d .chat-tool-host-content > .project-workbench-window .project-layout > .project-command-rail > .ide-toolbar > .mini-button { flex: 0 0 auto; width: var(--ui-control-h); }
-body.ui-3d .chat-tool-host-content > .project-workbench-window .project-layout > .project-command-rail > .ide-toolbar > .mini-button > img { width: 20px; max-width: 20px; height: 20px; max-height: 20px; flex-basis: 20px; }
-body.ui-3d .chat-tool-host-content > .project-workbench-window .project-layout > .project-command-rail > .ide-toolbar > .ide-omni-search { flex: 1 1 100%; height: var(--ui-control-h); font-size: var(--ui-fs-body); }
+body.ui-3d .ui-redesign .project-workbench-window .ide-editor.is-editable > .ide-gutter { padding-bottom:32px; color:#88a399; }
+/* 文件树和编辑器并排时，按工具栏自身的宽度折行。 */
+body.ui-3d .chat-tool-host-content > .project-workbench-window .project-layout > .project-command-rail > .ide-toolbar {
+  display:flex; flex-wrap:wrap; align-items:center; gap:6px; container:file-actions / inline-size;
+  width:100%; min-width:0; max-height:none; overflow:visible; flex-shrink:0;
+}
+body.ui-3d .ui-redesign .chat-tool-host-content > .project-workbench-window .project-layout > .project-command-rail > .ide-toolbar .mini-button {
+  display:inline-flex; flex:1 0 auto; align-items:center; justify-content:center; width:auto; min-width:0;
+  height:var(--ui-control-h); padding-inline:8px; gap:5px; font-size:13px; white-space:nowrap; border-radius:7px;
+}
+body.ui-3d .ui-redesign .chat-tool-host-content .ide-toolbar .mini-button[data-action="project-refresh"] {
+  flex:0 0 var(--ui-control-h); width:var(--ui-control-h);
+}
+body.ui-3d .ui-redesign .chat-tool-host-content .ide-toolbar .mini-button img { width:17px; height:17px; flex:0 0 17px; }
+body.ui-3d .ide-toolbar .ide-search-row {
+  display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:6px; flex:1 0 100%; min-width:0;
+}
+body.ui-3d .ui-redesign .ide-toolbar .ide-search-row .ide-omni-search {
+  grid-column:1; width:100%; min-width:0; padding-inline:9px; height:var(--ui-control-h); font-size:var(--ui-fs-body);
+}
+body.ui-3d .ui-redesign .ide-file-menu {
+  position:fixed; inset:auto; margin:0; box-sizing:border-box; width:min(230px,90vw); max-height:70vh;
+  background:#0e251e; color:#dbeee0; border:1px solid #638673; border-radius:10px; padding:6px;
+  box-shadow:0 10px 28px #0009; overflow:auto;
+}
+body.ui-3d .ide-file-menu:not(:popover-open) { display:none; }
+body.ui-3d .ide-file-menu:popover-open { display:grid; grid-template-columns:minmax(0,1fr); gap:3px; }
+body.ui-3d .ide-file-menu p { margin:0; padding:5px 8px 8px; overflow-wrap:anywhere; line-height:1.45; font-size:13px; color:#bed5c6; border-bottom:1px solid #406354; }
+body.ui-3d .ui-redesign .project-command-rail .ide-file-menu > button {
+  display:flex; align-items:center; justify-content:start; gap:9px; min-height:36px; font-size:14px;
+  border:1px solid transparent; padding:6px 10px; border-radius:6px; color:#e8f3e9; background:transparent; box-shadow:none;
+}
+body.ui-3d .ui-redesign .ide-file-menu button img { width:18px; height:18px; }
+body.ui-3d .ui-redesign .project-command-rail .ide-file-menu > button.is-danger { color:#ffbea5; }
+body.ui-3d .ui-redesign .project-command-rail .ide-file-menu > button:enabled:is(:hover,:focus-visible) { background:#234738; border-color:#78ab8f; }
+@container file-actions (max-width:400px) {
+  body.ui-3d .ui-redesign .chat-tool-host-content .ide-toolbar .mini-button:not([data-action="project-refresh"]) img { display:none; }
+  body.ui-3d .ui-redesign .chat-tool-host-content > .project-workbench-window .project-layout > .project-command-rail > .ide-toolbar .mini-button { padding-inline:5px; }
+}
+@container file-actions (max-width:190px) {
+  body.ui-3d .ide-toolbar .ide-search-row { grid-template-columns:minmax(0,1fr); gap:4px; }
+  body.ui-3d .ui-redesign .chat-tool-host-content > .project-workbench-window .project-layout > .project-command-rail > .ide-toolbar > .mini-button { flex-grow:1; }
+}
+/* 工程文件：切换与关闭标签是两个独立按键。窄栏可横向滚动，目录键保留在左侧。 */
+body.ui-3d .project-workbench-window .ide-tabbar {
+  gap:4px; padding:3px 4px 0; scroll-padding-inline:58px 4px;
+}
+body.ui-3d .project-workbench-window .ide-tab {
+  flex:none; max-width:min(230px, calc(100% - 50px)); gap:1px; padding:0 2px;
+  font:13px/1.4 "Microsoft YaHei UI",sans-serif; color:#b8cec0; border-radius:6px 6px 0 0;
+}
+body.ui-3d .project-workbench-window .ide-tab.is-active { background:#294335; border-color:#d6b067; color:#ffdfa0; }
+body.ui-3d .project-workbench-window .ide-tab.is-dirty { color:#ffe6a4; }
+body.ui-3d .ui-redesign .chat-tool-host-content > .project-workbench-window .ide-tabbar .ide-tab > button {
+  min-width:0; min-height:28px; height:auto; padding:0; border:0; border-radius:5px;
+  background:transparent; box-shadow:none; font:inherit; color:inherit; cursor:pointer; pointer-events:auto;
+}
+body.ui-3d .ui-redesign .chat-tool-host-content > .project-workbench-window .ide-tabbar .ide-tab > .ide-tab-label {
+  padding:4px 5px; white-space:nowrap; display:block; text-align:left;
+}
+body.ui-3d .ui-redesign .chat-tool-host-content > .project-workbench-window .ide-tabbar .ide-tab > .ide-tab-close {
+  flex:0 0 28px; width:28px;
+}
+body.ui-3d .project-workbench-window .ide-tab-close > img.wuxia-icon-only { width:19px; height:19px; pointer-events:none; }
+body.ui-3d .ui-redesign .chat-tool-host-content > .project-workbench-window .ide-tabbar .ide-tab > .ide-tab-close:hover {
+  background:#56312a; color:#ffe3d4;
+}
+body.ui-3d .project-workbench-window .ide-tab > button:focus-visible { outline:2px solid #edce90; outline-offset:-2px; }
+/* 长路径与删除清单单独滚动，底部保留取消与确认。 */
+body.ui-3d .console-action-review.project-file-dialog {
+  width:min(470px, calc(100vw - 24px)); max-height:calc(100dvh - 24px); padding:0; overflow:hidden;
+}
+body.ui-3d .project-file-dialog form { display:flex; flex-direction:column; max-height:calc(100dvh - 28px); }
+body.ui-3d .project-file-dialog h2 { padding:18px 20px 12px; color:#f6e5bc; }
+body.ui-3d .project-file-dialog .project-file-body { min-height:0; overflow:auto; padding:3px 20px 14px; font-size:14px; }
+body.ui-3d .project-file-dialog .project-file-path {
+  display:grid; grid-template-columns:4.5em minmax(0,1fr); gap:8px; align-items:baseline;
+  padding:10px 12px; border:1px solid #315342; border-radius:7px; line-height:1.5; background:#0c1d18; color:#aac6b5;
+}
+body.ui-3d .project-file-dialog .project-file-path bdi { color:#ecf8e9; white-space:pre-wrap; overflow-wrap:anywhere; }
+body.ui-3d .project-file-dialog label.project-file-name { margin:14px 0; color:#e7efde; }
+body.ui-3d .project-file-dialog input[type="text"] { width:100%; font-size:15px; }
+body.ui-3d .project-file-dialog input[aria-invalid="true"] { border-color:#d68e78; outline-color:#d68e78; }
+body.ui-3d .project-file-dialog p { margin:10px 0 0; }
+body.ui-3d .project-file-dialog summary { color:#efdbab; cursor:pointer; padding:10px 0 2px; }
+body.ui-3d .project-file-dialog ul { margin:5px 0; max-height:none; }
+body.ui-3d .project-file-dialog li { margin-bottom:2px; padding:5px 9px; }
+body.ui-3d .project-file-dialog label.project-file-discard:not([hidden]) { display:flex; align-items:center; gap:9px; margin:10px 0 0; min-height:32px; cursor:pointer; }
+body.ui-3d .project-file-dialog input[type="checkbox"] { flex:none; padding:0; margin:0; width:18px; height:18px; accent-color:#bc725e; }
+body.ui-3d .project-file-dialog :is(.is-dirty,[role="alert"]), body.ui-3d .project-file-dialog.is-destructive #project-file-hint { color:#ffb69e; }
+body.ui-3d .project-file-dialog footer { align-items:center; flex-wrap:wrap; padding:12px 20px; border-top:1px solid #395345; background:#10231d; }
+body.ui-3d .project-file-dialog button { min-height:38px; font-family:inherit; font-size:14px; line-height:1.4; white-space:nowrap; }
+body.ui-3d .project-file-dialog button[value="discard"] { margin-right:auto; border-color:#926f5d; color:#ffc2aa; background:transparent; }
+body.ui-3d .project-file-dialog button[value="accept"] { background:#2a523d; border-color:#cbb175; }
+body.ui-3d .project-file-dialog button:enabled:hover { filter:brightness(1.2); }
+body.ui-3d .project-file-dialog button:disabled { cursor:not-allowed; opacity:.5; }
+body.ui-3d .project-file-dialog [hidden], body.ui-3d .project-file-dialog p:empty { display:none; }
+@media (max-width:410px), (max-height:440px) {
+  body.ui-3d .project-file-dialog h2 { padding:12px 12px 8px; }
+  body.ui-3d .project-file-dialog .project-file-body { padding:3px 12px 10px; }
+  body.ui-3d .project-file-dialog footer { padding:9px 12px; gap:6px; }
+  body.ui-3d .project-file-dialog button { padding:6px 9px; }
+}
 /* 插件市场：搜索框、分类与搜索键保持同一行，键与输入框底边对齐。 */
 body.ui-3d .ui-redesign .chat-tool-host-content [data-role="dsh-market-root"] > .dsh-market-controls { flex-wrap: nowrap; align-items: end; gap: 8px; }
 body.ui-3d .ui-redesign .chat-tool-host-content [data-role="dsh-market-root"] > .dsh-market-controls > label { flex: 1 1 0; min-width: 0; }

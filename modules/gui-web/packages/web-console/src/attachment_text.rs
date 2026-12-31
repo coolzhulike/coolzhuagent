@@ -46,7 +46,7 @@ pub(super) fn freeze(attachments: &mut [ChatAttachmentDto], store: &Path, reject
         attachment.text_snapshot = None;
         if attachment.kind.eq_ignore_ascii_case("image") || attachment.mime_type.as_deref().is_some_and(|m| m.starts_with("image/")) { continue; }
         if !is_text(attachment) {
-            if reject_unsupported { return Err(api_error(StatusCode::BAD_REQUEST, "Devin 当前支持图片与文本文件；PDF、音视频及其它附件尚未接入，未发送。")); }
+            if reject_unsupported { return Err(api_error(StatusCode::BAD_REQUEST, "订阅会话仅支持文本文件；PDF、音视频及其它附件尚未接入，未发送。")); }
             continue;
         }
         count += 1;

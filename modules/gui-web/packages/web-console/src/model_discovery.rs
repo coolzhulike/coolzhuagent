@@ -431,7 +431,7 @@ fn credential(request: &DiscoveryRequest) -> ApiResult<Option<String>> {
     let settings = session_model_settings_for(session_id);
     if super::agent_session_backend::AgentSessionBackend::for_provider(&agent.provider)
         != super::agent_session_backend::AgentSessionBackend::LlmHttp {
-        return Err(invalid("Devin 使用 CLI 模型发现，不能继承 HTTP 查询凭据。"));
+        return Err(invalid("此会话不支持 HTTP 查询，不能继承查询凭据。"));
     }
     if !same_target(
         &request.base_url,

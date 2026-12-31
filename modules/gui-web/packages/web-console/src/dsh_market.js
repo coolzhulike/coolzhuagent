@@ -12,7 +12,7 @@
   const next = host.querySelector('[data-action="dsh-market-next"]');
   const searchButton = host.querySelector('[data-action="dsh-market-search"]');
   const state = { page: 1, pages: 1, serial: 0, loaded: false, loading: false,
-    workspaceKey: null, abort: null, suppressOpen: false };
+    workspaceKey: null, abort: null };
 
   function workspaceKey() {
     return typeof activeWorkspaceKey === "string" ? activeWorkspaceKey : "";
@@ -195,11 +195,13 @@
     detailButton.type = "button";
     detailButton.addEventListener("click", async () => {
       detailButton.disabled = true;
+      const serial = state.serial;
       try {
         const detail = await readJson(`/api/extension-market/dsh/detail?id=${encodeURIComponent(item.id)}`, {}, 100000);
+        if (serial !== state.serial || host.hidden || !detailButton.isConnected) return;
         if (key !== workspaceKey() || detail.workspace_id !== response.workspace_id) throw new Error("工程已切换，请刷新目录");
         showDetail(item, detail);
-      } catch (error) { status.textContent = `详情读取失败：${error.message}`; }
+      } catch (error) { if (serial === state.serial) status.textContent = `详情读取失败：${error.message}`; }
       finally { detailButton.disabled = false; }
     });
     card.append(detailButton);
@@ -264,7 +266,7 @@
   }
 
   function openMarket() {
-    if (state.suppressOpen || (state.loading && state.workspaceKey === workspaceKey())) return;
+    if (host.hidden || (state.loading && state.workspaceKey === workspaceKey())) return;
     if (!state.loaded || state.workspaceKey !== workspaceKey()) {
       state.page = 1;
       state.loaded = false;
@@ -275,18 +277,29 @@
 
   searchButton.addEventListener("click", () => { state.page = 1; load(false); });
   search.addEventListener("keydown", event => {
-    if (event.key === "Enter") { event.preventDefault(); state.page = 1; load(false); }
+    if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); state.page = 1; load(false); }
   });
   category.addEventListener("change", () => { state.page = 1; load(false); });
   prev.addEventListener("click", () => { if (state.page > 1) { state.page--; load(false); } });
   next.addEventListener("click", () => { if (state.page < state.pages) { state.page++; load(false); } });
-  document.querySelectorAll('[data-window-target="plugin-market"]').forEach(button =>
-    button.addEventListener("click", openMarket));
-  document.querySelector('[data-action="plugin-market-refresh"]')?.addEventListener("click", () => {
-    state.suppressOpen = true;
-    setTimeout(() => { state.suppressOpen = false; }, 0);
-    load(true);
-  }, { capture: true });
+  host.querySelector('[data-action="dsh-market-reload"]')?.addEventListener("click", () => load(true));
+  const closePanel = () => {
+    state.serial++;
+    if (state.loading) state.loaded = false;
+    state.abort?.abort();
+    state.loading = false;
+    searchButton.disabled = false;
+    document.querySelector('[data-role="dsh-market-detail"]')?.dispatchEvent(new Event("dsh-market-close"));
+  };
+  window.addEventListener("dsh-market-close-panel", closePanel);
+  window.addEventListener("coolzhu-workspace-changed", () => {
+    closePanel();
+    state.loaded = false;
+    list.replaceChildren();
+    search.value = "";
+    updateCategories([], "");
+    if (!host.hidden && host.closest(".workbench-window")?.classList.contains("is-active")) openMarket();
+  });
   window.addEventListener("dsh-market-refresh", () => {
     const modal = document.querySelector('[data-role="dsh-market-detail"]');
     if (modal && modal.dataset.workspaceKey !== workspaceKey()) modal.dispatchEvent(new Event("dsh-market-close"));

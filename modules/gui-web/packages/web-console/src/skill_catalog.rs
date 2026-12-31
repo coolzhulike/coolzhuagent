@@ -421,7 +421,20 @@ fn install_files(root: &Path, files: Vec<(String, Vec<u8>)>) -> Result<(), Strin
     }
     Ok(())
 }
-pub(super) fn guidance(workspace: &Path, session: &str) -> Option<String> {
+// 模型提示和会话工具表使用相同的清单约束。启用某项技能不会改写会话授权。
+fn session_allows_skills(settings: &SessionModelLimitOverride) -> bool {
+    settings.enable_llm_tools.unwrap_or_else(llm_tools_enabled)
+        && settings.llm_tool_exposure.as_deref().map(normalize_llm_tool_exposure)
+            .unwrap_or_else(llm_tool_exposure_mode) != "dispatch-only"
+        && settings.tool_allowlist.as_ref().map_or(true, |names| names.iter().any(|name| name == "Skill"))
+}
+
+pub(super) fn model_guidance(session: &str, settings: &SessionModelLimitOverride) -> Option<String> {
+    if !session_allows_skills(settings) { return None; }
+    guidance(&active_workspace_path(), session)
+}
+
+fn guidance(workspace: &Path, session: &str) -> Option<String> {
     let catalog = entries(workspace, session);
     let rows = catalog["skills"]
         .as_array()?
@@ -495,6 +508,45 @@ fn load(workspace: &Path, session: &str, input: &JsonValue) -> Result<String, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skill_access_honors_an_explicit_session_list_and_dispatch_mode() {
+        let mut settings = SessionModelLimitOverride {
+            enable_llm_tools: Some(true),
+            llm_tool_exposure: Some("whitelist".into()),
+            ..Default::default()
+        };
+        assert!(session_allows_skills(&settings));
+        settings.tool_allowlist = Some(vec![]);
+        assert!(!session_allows_skills(&settings));
+        settings.tool_allowlist = Some(vec!["read_file".into()]);
+        assert!(!session_allows_skills(&settings));
+        settings.tool_allowlist = Some(vec!["Skill".into()]);
+        assert!(session_allows_skills(&settings));
+        settings.llm_tool_exposure = Some("dispatch-only".into());
+        assert!(!session_allows_skills(&settings));
+        settings.llm_tool_exposure = Some("all".into());
+        settings.enable_llm_tools = Some(false);
+        assert!(!session_allows_skills(&settings));
+    }
+
+    #[test]
+    fn chat_uses_only_the_host_skill_schema() {
+        for mode in ["whitelist", "all"] {
+            let settings = SessionModelLimitOverride {
+                enable_llm_tools: Some(true),
+                llm_tool_exposure: Some(mode.into()),
+                computer_use_enabled: Some(false),
+                ..Default::default()
+            };
+            let base = llm_tool_definitions_with_settings(PermissionMode::ReadOnly, Some(&settings)).unwrap();
+            assert!(!base.iter().any(|tool| tool.name == "Skill"));
+        }
+        let host = definition();
+        assert_eq!(host.name, "Skill");
+        assert_eq!(host.input_schema["required"], json!(["id"]));
+    }
+
     #[test]
     fn discovery_enablement_and_on_demand_loading_are_isolated() {
         let ws = tempfile::tempdir().unwrap();

@@ -16,7 +16,7 @@
   ];
   const legacy = new Set(oldFiles.map((file) => `assets/avatars/${file}`));
   const normalize = (value) => String(value || "").trim().replace(/\\/g, "/").replace(/^\.\//, "");
-  // 聚合平台的模型名比 provider 更准确：Devin、百炼、OpenRouter 等均可运行其它品牌模型。
+  // 聚合平台的模型名比 provider 更准确：百炼、OpenRouter 等均可运行其它品牌模型。
   const modelRules = [
     [/(?:^|[\s/:._-])deepseek(?:$|[\s:._-]|\d)/i, "deepseek"],
     [/(?:^|[\s/:._-])(?:chatgpt|gpt(?:$|[\s:._-]|\d)|o[134](?:$|[\s:._-]))/i, "chatgpt"],

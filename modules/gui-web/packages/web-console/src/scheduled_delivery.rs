@@ -230,7 +230,7 @@ mod tests {
             capacity: crate::SessionStoreCapacity::default(),
             state: crate::PersistedSessionState {
                 sessions: vec![serde_json::from_value(serde_json::json!({
-                    "id":"agent","name":"agent","provider":"Devin","model":"SWE-2-medium",
+                    "id":"agent","name":"agent","provider":"custom","model":"sample",
                     "api_key_ref":"","created_at":0,"updated_at":0
                 }))
                 .unwrap()],

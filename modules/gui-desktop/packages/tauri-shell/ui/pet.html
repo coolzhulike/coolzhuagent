@@ -210,7 +210,7 @@
     />
     <div class="hint-strip" id="hintStrip">双击控制台，长按拖动</div>
     <nav class="toolbar" aria-label="桌宠操作">
-      <button class="tool-button" id="closeButton" title="退出程序">×</button>
+      <button class="tool-button" id="closeButton" title="隐藏桌宠，可从托盘恢复" aria-label="隐藏桌宠">×</button>
     </nav>
   </main>
 
@@ -359,19 +359,20 @@
     });
 
     petStage.addEventListener("dblclick", async (event) => {
+      if (event.target.closest("button")) return;
       event.preventDefault();
       if (clickTimer) {
         clearTimeout(clickTimer);
         clickTimer = null;
       }
-      setStatus("thinking", "正在切换控制台", 0);
+      setStatus("thinking", "正在显示控制台", 0);
       try {
-        const result = await tauriInvoke("toggle_console");
+        const result = await tauriInvoke("show_console_command");
         if (result) {
           setStatus(result.visible ? "success" : "idle", result.message, 3600);
         }
       } catch (error) {
-        setStatus("warning", `控制台切换失败：${error}`, 6200);
+        setStatus("warning", `显示控制台失败：${error}`, 6200);
       }
     });
 
@@ -393,8 +394,7 @@
     });
 
     document.getElementById("closeButton").addEventListener("click", async () => {
-      setStatus("idle", "正在退出 COOLZHU AGENT", 800);
-      await tauriInvoke("quit_app");
+      await tauriInvoke("hide_pet_command");
     });
 
     if (listen) {

@@ -6,7 +6,6 @@ mod skill_catalog;
 mod chat_todos;
 mod dsh_market;
 mod dsh_source_download;
-mod devin_plugin;
 mod dsh_source_resolve;
 mod dsh_activation_host;
 mod dsh_install_service;
@@ -61,6 +60,8 @@ mod workspace_activity;
 mod runtime_tool_supervision;
 mod chat_tool_history;
 mod multimodal_input;
+mod semantic_status;
+mod vision_control;
 mod attachment_text;
 mod model_discovery;
 mod agent_session_backend;
@@ -79,7 +80,7 @@ mod session_writer;
 mod session_room_selection;
 mod session_config_journal;
 use session_model_config::{SessionModelLimitOverride, model_settings_protocol, model_settings_base_url, constrain_session_model_limit};
-mod devin_acp;
+mod chat_reply_history;
 mod content_delivery;
 mod project_file_snapshot;
 mod content_blob_store;
@@ -665,8 +666,6 @@ struct FrozenParentContext {
     dsh_permission: dsh_web::FrozenPermission,
     /// 聊天接纳时已解析的模型、工具及权限；子任务不得在工具发起时重新读取配置扩权。
     host_model_snapshots: Arc<HashMap<String, Arc<host_child_agent::HostModelSnapshot>>>,
-    /// 会话型后端的发起模型；不依赖只能构造 HTTP 客户端的子 Agent 快照。
-    session_backend_model: Option<AgentSessionDto>,
 }
 
 impl FrozenParentContext {
@@ -709,7 +708,6 @@ impl FrozenParentContext {
             dsh_bindings,
             dsh_permission,
             host_model_snapshots: Arc::new(HashMap::new()),
-            session_backend_model: None,
         })
     }
 }
@@ -1676,7 +1674,6 @@ fn process_exists(pid: u32) -> bool {
 
 fn app() -> Router {
     Router::new()
-        .merge(devin_acp::bindings::routes())
         .route("/api/state", get(api_state))
         .route("/api/system/info", get(api_system_info))
         .route("/api/system/restart", post(service_restart::restart))
@@ -2091,10 +2088,6 @@ fn app() -> Router {
             "/api/pet/pending-attachments",
             get(api_pet_pending_attachments),
         )
-        .route(
-            "/api/showui/service",
-            get(api_showui_service).post(api_showui_service_update),
-        )
         .route("/api/local-models/status", get(api_local_models_status))
         .route("/api/local-models/switch", post(api_local_models_switch))
         .route(
@@ -2184,11 +2177,6 @@ fn app() -> Router {
         )
         .route("/api/models/capabilities", get(api_model_capabilities))
         .route("/api/models/discover", post(model_discovery::discover))
-        .route("/api/backends/devin/status", get(devin_acp::discovery::status))
-        .route("/api/backends/devin/models", post(devin_acp::discovery::discover))
-        .route("/api/backends/devin/auth", get(devin_acp::auth::status))
-        .route("/api/backends/devin/auth/login", post(devin_acp::auth::start))
-        .route("/api/backends/devin/auth/cancel", post(devin_acp::auth::cancel))
         .route(
             "/api/audio/voice-monitor/status",
             get(api_voice_monitor_status),
@@ -2235,6 +2223,10 @@ fn app() -> Router {
         .route(
             "/api/task-schedules/run-due",
             post(api_run_due_task_schedules),
+        )
+        .route(
+            "/api/task-schedules/run-due/reviewed",
+            post(api_run_reviewed_schedules),
         )
         .route(
             "/api/task-schedules/{schedule_id}",
@@ -2359,7 +2351,6 @@ fn app() -> Router {
         .merge(extension_market::routes())
         .merge(native_browser_host::routes())
         .merge(computer_use_activity::routes())
-        .merge(devin_plugin::routes())
         .route("/", get(static_index))
         .route("/{*path}", get(static_file))
 }
@@ -2391,14 +2382,8 @@ async fn api_state() -> Json<AppStateResponse> {
             reasoning: config_reasoning_model()
                 .filter(|value| !value.trim().is_empty())
                 .unwrap_or_else(|| "智谱 / DeepSeek 可配".to_string()),
-            vision: config_vision_model()
-                .or_else(|| read_config(|c| c.vision.local_model.clone()))
-                .filter(|value| !value.trim().is_empty())
-                .unwrap_or_else(|| default_local_vision_model().to_string()),
-            vision_base_url: config_vision_base_url()
-                .or_else(|| read_config(|c| c.vision.local_base_url.clone()))
-                .filter(|value| !value.trim().is_empty())
-                .unwrap_or_else(|| default_local_vision_base_url().to_string()),
+            vision: vision_control::model(&active_vision_router_config()),
+            vision_base_url: configured_local_vlm_base_url(&active_vision_router_config()),
         },
         latest_capture: latest_capture_metadata().await,
         tools: ToolState {
@@ -4825,21 +4810,11 @@ struct PetStateResponse {
 struct ShowUiServiceResponse {
     enabled: bool,
     running: bool,
-    /// 桌宠壳进程存活不等于 ShowUI grounding 端点已就绪；以前端显示真实可用性。
-    available: bool,
     pid: Option<u32>,
     disabled: bool,
     desktop_pet_exe: Option<String>,
     console_url: Option<String>,
     message: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct ShowUiServiceRequest {
-    #[serde(default)]
-    enabled: Option<bool>,
-    #[serde(default)]
-    action: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -4915,14 +4890,6 @@ fn set_showui_console_url(url: &str) {
     }
 }
 
-fn showui_console_url() -> String {
-    showui_console_url_store()
-        .lock()
-        .ok()
-        .and_then(|stored| stored.clone())
-        .unwrap_or_else(|| format!("http://{}/", config_web_bind_addr()))
-}
-
 fn showui_service_config_disabled() -> bool {
     !config_pet_enabled()
 }
@@ -4975,7 +4942,6 @@ fn showui_service_status_with_message(message: impl Into<String>) -> ShowUiServi
         enabled: SHOWUI_SERVICE_ENABLED.load(Ordering::Relaxed)
             && !showui_service_config_disabled(),
         running,
-        available: local_port_listening(LOCAL_SHOWUI_PORT),
         pid,
         disabled: showui_service_config_disabled(),
         desktop_pet_exe: desktop_pet_executable().map(|path| path.display().to_string()),
@@ -5004,7 +4970,6 @@ fn managed_showui_service_status(message: impl Into<String>) -> ShowUiServiceRes
     ShowUiServiceResponse {
         enabled: true,
         running: true,
-        available: local_port_listening(LOCAL_SHOWUI_PORT),
         pid: None,
         disabled: false,
         desktop_pet_exe: desktop_pet_executable().map(|path| path.display().to_string()),
@@ -5033,7 +4998,6 @@ fn start_showui_service(console_url: &str) -> ShowUiServiceResponse {
         return ShowUiServiceResponse {
             enabled: true,
             running: true,
-            available: local_port_listening(LOCAL_SHOWUI_PORT),
             pid: Some(pid),
             disabled: false,
             desktop_pet_exe: desktop_pet_executable().map(|path| path.display().to_string()),
@@ -5046,7 +5010,6 @@ fn start_showui_service(console_url: &str) -> ShowUiServiceResponse {
     ShowUiServiceResponse {
         enabled: true,
         running: pid.is_some(),
-        available: local_port_listening(LOCAL_SHOWUI_PORT),
         pid,
         disabled: false,
         desktop_pet_exe: desktop_pet_executable().map(|path| path.display().to_string()),
@@ -5061,18 +5024,6 @@ fn start_showui_service(console_url: &str) -> ShowUiServiceResponse {
 
 fn web_console_parent_pid_arg(pid: u32) -> String {
     format!("--web-console-pid={pid}")
-}
-
-fn stop_showui_service() -> ShowUiServiceResponse {
-    if desktop_shell_managed_by_launcher() {
-        return managed_showui_service_status(
-            "Desktop shell is managed by package launcher and remains available.",
-        );
-    }
-    terminate_showui_service_process_with_messages(
-        "ShowUI service stopped; web shell kept open.",
-        "ShowUI service is already stopped; web shell kept open.",
-    )
 }
 
 fn terminate_showui_service_process() -> ShowUiServiceResponse {
@@ -5102,12 +5053,10 @@ fn terminate_showui_service_process_with_messages(
 }
 
 // ===================== 本地模型服务开关 =====================
-// 8GB 显存单活跃：chat=本地文本推理(8082) ⇆ vision=UI-DETR(7860)+ShowUI(8000)。
-// 停用按端口杀进程（释放显存，无论谁启动）；启用按已验证命令 spawn。bge-m3(8081) 不随切换。
+// 仅释放登记过的托管实例。语义记忆与聊天、视觉工具的进程生命周期无关。
 
 const LOCAL_UIDETR_PORT: u16 = 7860;
 const LOCAL_SHOWUI_PORT: u16 = 8000;
-const LOCAL_EMBED_PORT: u16 = 8081;
 
 #[derive(Debug, Clone, Copy)]
 struct LocalChatRuntimeConfig {
@@ -5709,70 +5658,37 @@ fn start_local_gemma() -> (bool, String) {
     )
 }
 
-fn start_local_uidetr() -> (bool, String) {
-    if local_port_listening(LOCAL_UIDETR_PORT) {
-        return (true, "UI-DETR 已在运行".to_string());
-    }
-    let Some(script) = repo_resource_path("modules/vision/resources/uidetr/uidetr_service.py")
-    else {
-        return (false, "未找到 uidetr_service.py".to_string());
-    };
-    let model_path = active_vision_router_config()
-        .detection
-        .model_path
-        .unwrap_or_default();
-    let mut cmd = std::process::Command::new("python");
-    cmd.arg(&script).arg("--model").arg(&model_path).args([
-        "--host",
-        "127.0.0.1",
-        "--port",
-        "7860",
-    ]);
-    if spawn_detached(cmd, LocalServiceRole::Uidetr) {
-        (true, "UI-DETR 启动中".to_string())
-    } else {
-        (false, "UI-DETR 启动失败（需 python 环境）".to_string())
-    }
-}
-
-fn start_local_showui() -> (bool, String) {
-    if local_port_listening(LOCAL_SHOWUI_PORT) {
-        return (true, "ShowUI 已在运行".to_string());
-    }
-    let Some(script) = repo_resource_path("modules/vision/resources/local-vlm/start-local-vlm.ps1")
-    else {
-        return (false, "未找到 start-local-vlm.ps1".to_string());
-    };
-    let mut cmd = std::process::Command::new("powershell");
-    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-        .arg(&script)
-        .args(["-Profile", "showui"]);
-    if spawn_detached(cmd, LocalServiceRole::Showui) {
-        (true, "ShowUI 启动中（首次加载较久）".to_string())
-    } else {
-        (false, "ShowUI 启动失败".to_string())
-    }
-}
-
 #[derive(Debug, Clone, Serialize)]
 struct LocalServiceStatus {
     name: String,
     role: String,
     port: u16,
     running: bool,
+    listening: bool,
+    model: Option<String>,
+    issue: Option<String>,
+    /// 仅表示在本控制台登记过托管实例，不能从端口推断归属。
+    managed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct LocalModelsStatusResponse {
+    workspace: String,
     active_mode: String,
     services: Vec<LocalServiceStatus>,
+    memory: semantic_status::Status,
+    mmproj: &'static str,
+    concurrent_vision: bool,
     model_path: Option<String>,
     model_path_exists: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    picked_path: Option<String>,
     message: String,
     /// **机器可辨识的结果码**（PR-04／P1-2）：
     ///
     /// - `applied`：切换/关闭的实际状态已由本次调用落定（`active_mode` 与目标一致或已如实呈现）；
     /// - `shutdown_incomplete`：**排空未确认**，因此**没有**执行关闭/切换，配置与 UI 都不得显示 off。
+    /// - 工程或运行模式变化、释放受阻、启动失败时也返回独立结果码，界面按实测状态显示。
     ///
     /// 为什么要有它：此前只有一句人读的 message，前端只能靠"目标是否是 off"来猜是否完成——
     /// 而 `off` 是**目标状态**，不证明用户同意中断在途生成。结果就是"关闭未完成"也可能被
@@ -5795,41 +5711,36 @@ fn local_models_status_response_with_outcome(
 ) -> LocalModelsStatusResponse {
     let gemma_port = local_chat_runtime_config().port;
     let gemma = local_gemma_ready(gemma_port);
-    let uidetr = local_port_listening(LOCAL_UIDETR_PORT);
-    let showui = local_port_listening(LOCAL_SHOWUI_PORT);
-    let embed = local_port_listening(LOCAL_EMBED_PORT);
+    let cfg = active_vision_router_config();
     let model_path = configured_local_chat_model_path();
     let model_path_exists = model_path.as_ref().is_some_and(|path| path.is_file());
     LocalModelsStatusResponse {
-        active_mode: local_active_mode(gemma, uidetr || showui).to_string(),
+        workspace: display_path(&active_workspace_path()),
+        active_mode: local_active_mode(gemma, false).into(),
+        concurrent_vision: cfg.resource_switch.allow_concurrent,
+        memory: semantic_status::status(),
+        mmproj: match configured_local_chat_mmproj_path() {
+            None => "unconfigured",
+            Some(path) if path.is_file() => "present",
+            Some(_) => "missing",
+        },
         services: vec![
             LocalServiceStatus {
                 name: LOCAL_MODEL_BRAND.to_string(),
                 role: "chat".to_string(),
                 port: gemma_port,
                 running: gemma,
+                listening: gemma || local_port_listening(gemma_port),
+                model: None,
+                issue: None,
+                managed: managed_local_service_registered(LocalServiceRole::Chat),
             },
-            LocalServiceStatus {
-                name: "UI-DETR".to_string(),
-                role: "vision".to_string(),
-                port: LOCAL_UIDETR_PORT,
-                running: uidetr,
-            },
-            LocalServiceStatus {
-                name: "ShowUI".to_string(),
-                role: "vision".to_string(),
-                port: LOCAL_SHOWUI_PORT,
-                running: showui,
-            },
-            LocalServiceStatus {
-                name: "bge-m3 (embeddings)".to_string(),
-                role: "memory".to_string(),
-                port: LOCAL_EMBED_PORT,
-                running: embed,
-            },
+            vision_control::status(LocalServiceRole::Uidetr, &cfg),
+            vision_control::status(LocalServiceRole::Showui, &cfg),
         ],
         model_path: model_path.map(|path| path.to_string_lossy().to_string()),
         model_path_exists,
+        picked_path: None,
         message: message.into(),
         outcome: outcome.to_string(),
     }
@@ -5857,35 +5768,78 @@ fn release_local_model_roles(roles: &[LocalServiceRole]) -> Result<String, Strin
     })
 }
 
-/// 本地模型服务开关：chat / vision / off。
+// 分开停止文本和视觉服务。旧客户端仍可用 off 关闭两组，嵌入始终独立。
+fn local_stop_roles(mode: &str) -> &'static [LocalServiceRole] {
+    use LocalServiceRole::{Chat, Showui, Uidetr};
+    match mode {
+        "stop-chat" => &[Chat],
+        "stop-uidetr" => &[Uidetr],
+        "stop-showui" => &[Showui],
+        "stop-vision" => &[Uidetr, Showui],
+        "off" => &[Chat, Uidetr, Showui],
+        _ => &[],
+    }
+}
+
+/// 本地模型服务开关。启动时沿用现有的互斥策略。
 ///
 /// 显存释放只针对 Agent 自己创建并登记的托管实例。外部服务（例如用户自行管理的本地
 /// 聊天模型）不会被终止；当它的占用与目标模型冲突时返回明确阻断，而不是强行共存。
-fn switch_local_models(mode: &str) -> LocalModelsStatusResponse {
+fn switch_local_models(mode: &str, checked: Option<(LocalServiceRole, vision_control::Launch, bool)>) -> LocalModelsStatusResponse {
+    // 启动前先检查文件和运行程序，避免在配置不可用时无谓地停掉视觉服务。
+    let port = local_chat_runtime_config().port;
+    if mode == "chat" && !local_gemma_ready(port) {
+        if local_port_listening(port) {
+            return local_models_status_response_with_outcome(
+                format!("端口 {port} 正在使用，服务尚未就绪，请刷新后重试。"),
+                "start_failed",
+            );
+        }
+        if !configured_local_chat_model_path().is_some_and(|path| path.is_file()) {
+            return local_models_status_response_with_outcome(
+                "请先选择可用的 GGUF 模型文件并保存路径。",
+                "start_failed",
+            );
+        }
+        if find_llama_server_exe().is_none() {
+            return local_models_status_response_with_outcome(
+                "未找到 llama-server.exe，请检查本地推理运行环境。",
+                "start_failed",
+            );
+        }
+    }
+    if let Some((role, launch, concurrent)) = checked {
+        // 依赖检查和在途排空会等待数秒。释放任何实例前再核对文件、端口及互斥策略。
+        let cfg = active_vision_router_config();
+        if role.is_listening() || managed_local_service_registered(role)
+            || cfg.resource_switch.allow_concurrent != concurrent
+            || vision_control::plan(role, &cfg).as_ref() != Ok(&launch) {
+            return local_models_status_response_with_outcome("配置、文件或服务状态已变化，请刷新后重试。", "mode_changed");
+        }
+        let released = match release_local_model_roles(vision_control::release_for(role, concurrent)) {
+            Ok(message) => message,
+            Err(blocked) => return local_models_status_response_with_outcome(blocked, "release_blocked"),
+        };
+        if !launch.start() {
+            return local_models_status_response_with_outcome(format!("{released}。{} 进程创建失败",role.label()), "start_failed");
+        }
+        return local_models_status_response(format!("{released}。{} 启动中", role.label()));
+    }
     let message = match mode {
         "chat" => match release_local_model_roles(&[LocalServiceRole::Uidetr, LocalServiceRole::Showui])
         {
             Ok(released) => {
-                let (_, gemma) = start_local_gemma();
-                format!("切到 chat：{released}。{gemma}")
+                let (started, gemma) = start_local_gemma();
+                if !started {
+                    return local_models_status_response_with_outcome(gemma, "start_failed");
+                }
+                format!("{released}。{gemma}")
             }
-            Err(blocked) => blocked,
+            Err(blocked) => return local_models_status_response_with_outcome(blocked, "release_blocked"),
         },
-        "vision" => match release_local_model_roles(&[LocalServiceRole::Chat]) {
-            Ok(released) => {
-                let (_, uidetr) = start_local_uidetr();
-                let (_, showui) = start_local_showui();
-                format!("切到 vision：{released}。UI-DETR：{uidetr}；ShowUI：{showui}")
-            }
-            Err(blocked) => blocked,
-        },
-        "off" => {
+        "off" | "stop-chat" | "stop-vision" | "stop-showui" | "stop-uidetr" => {
             let mut notes = Vec::new();
-            for role in [
-                LocalServiceRole::Chat,
-                LocalServiceRole::Uidetr,
-                LocalServiceRole::Showui,
-            ] {
+            for &role in local_stop_roles(mode) {
                 match stop_managed_local_service(role) {
                     ManagedStop::Stopped { pid, .. } => {
                         notes.push(format!("已停 {}（PID {pid}）", role.label()));
@@ -5896,16 +5850,13 @@ fn switch_local_models(mode: &str) -> LocalModelsStatusResponse {
                     ManagedStop::NotManaged => {}
                 }
             }
-            format!(
-                "已停用 Agent 托管的本地模型服务（bge-m3 嵌入不受影响）：{}",
-                notes.join("；")
-            )
+            if notes.is_empty() {
+                "所选服务没有托管实例。".to_string()
+            } else {
+                notes.join("。")
+            }
         }
-        other => {
-            return local_models_status_response(format!(
-                "未知模式: {other}（支持 chat / vision / off）"
-            ));
-        }
+        _ => return local_models_status_response_with_outcome("请分别选择界面定位或元素检测，刷新后重试。", "invalid_mode"),
     };
     local_models_status_response(message)
 }
@@ -5954,7 +5905,7 @@ fn shutdown_local_model_services_on_exit() {
 }
 
 async fn api_local_models_status() -> Json<LocalModelsStatusResponse> {
-    Json(local_models_status_response("ok"))
+    Json(vision_control::verified(local_models_status_response("ok")).await)
 }
 
 /// 自动切换前允许的最长排空等待（待验默认值，不是实测时延）。
@@ -6019,11 +5970,54 @@ async fn local_model_switch_drain_gate() -> Result<(), String> {
 #[derive(Debug, Deserialize)]
 struct LocalModelsSwitchRequest {
     mode: String,
+    expected_workspace: Option<String>,
+    expected_active_mode: Option<String>,
+    expected_managed: Option<Vec<String>>,
+    expected_model_path: Option<String>,
+    expected_concurrent_vision: Option<bool>,
 }
 
 async fn api_local_models_switch(
     Json(payload): Json<LocalModelsSwitchRequest>,
 ) -> Json<LocalModelsStatusResponse> {
+    // 多个面板共用同一个服务登记表，核对和切换不能交叉执行。
+    static SWITCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _switch = SWITCH.lock().await;
+    let Ok(_pin) = workspace_activity::pin_workspace() else {
+        return Json(local_models_status_response_with_outcome("工程正在切换，请稍后重试。", "workspace_changed"));
+    };
+    let Json(data) = checked_local_models_switch(payload).await;
+    Json(vision_control::verified(data).await)
+}
+
+async fn checked_local_models_switch(payload: LocalModelsSwitchRequest) -> Json<LocalModelsStatusResponse> {
+    if payload.expected_workspace.as_deref().is_some_and(|p| p != display_path(&active_workspace_path())) {
+        return Json(local_models_status_response_with_outcome("工程已切换，请刷新。", "workspace_changed"));
+    }
+    let role = match payload.mode.as_str() {
+        "showui" => Some(LocalServiceRole::Showui),
+        "uidetr" => Some(LocalServiceRole::Uidetr),
+        "vision" => return Json(local_models_status_response_with_outcome("请单独选择定位或检测。", "invalid_mode")),
+        _ => None,
+    };
+    let checked = if let Some(role) = role {
+        if role.is_listening() || managed_local_service_registered(role) {
+            return Json(local_models_status_response_with_outcome("服务已启动或端口被占用，请刷新核对。", "mode_changed"));
+        }
+        let cfg = active_vision_router_config();
+        let launch = match vision_control::plan(role, &cfg) {
+            Ok(launch) => launch,
+            Err(reason) => return Json(local_models_status_response_with_outcome(reason, "start_failed")),
+        };
+        if let Err(reason) = launch.preflight().await {
+            return Json(local_models_status_response_with_outcome(reason, "start_failed"));
+        }
+        if payload.expected_managed.is_none() || payload.expected_active_mode.is_none()
+            || payload.expected_workspace.is_none() || payload.expected_concurrent_vision.is_none() {
+            return Json(local_models_status_response_with_outcome("请先刷新并确认受影响的服务。", "mode_changed"));
+        }
+        Some((role, launch, cfg.resource_switch.allow_concurrent))
+    } else { None };
     // 裁决 B-4：`off` **也**走同一正常关闭链——"用户要求关闭"表达的是目标状态，
     // 不自动证明用户同意中断尚未结束、甚至状态未知的生成请求。排空失败或状态未知时
     // 必须返回"关闭未完成"，不得先把配置/UI 写成 off 成功。
@@ -6037,18 +6031,52 @@ async fn api_local_models_switch(
             LOCAL_MODELS_OUTCOME_SHUTDOWN_INCOMPLETE,
         ));
     }
-    Json(switch_local_models(&payload.mode))
+    // 排空等待期间可能切换了工程，不能按新工程的路径执行旧面板的操作。
+    if let Some(expected) = payload.expected_workspace.as_deref() {
+        if expected != display_path(&active_workspace_path()) {
+            return Json(local_models_status_response_with_outcome(
+                "工程已切换，请刷新本地模型状态。",
+                "workspace_changed",
+            ));
+        }
+    }
+    if let Some(expected) = payload.expected_active_mode.as_deref() {
+        // active_mode 只表示就绪情况。还要识别刚登记、尚未监听端口的实例。
+        let snapshot = vision_control::verified(local_models_status_response_with_outcome(
+            "服务状态或模型路径已变化，请核对后重新操作。",
+            "mode_changed",
+        )).await;
+        let managed_changed = payload.expected_managed.as_ref().is_some_and(|names| {
+            let current = snapshot.services.iter().filter(|item| item.managed).map(|item| &item.name);
+            !current.eq(names.iter())
+        });
+        let model_changed = payload.expected_model_path.as_deref().is_some_and(|path| {
+            snapshot.model_path.as_deref() != Some(path)
+        });
+        if expected != snapshot.active_mode || managed_changed || model_changed
+            || payload.expected_concurrent_vision.is_some_and(|v| v != snapshot.concurrent_vision) {
+            return Json(snapshot);
+        }
+    }
+    Json(switch_local_models(&payload.mode, checked))
 }
 
 #[derive(Debug, Deserialize)]
 struct LocalModelPathRequest {
     model_path: String,
+    expected_workspace: Option<String>,
 }
 
-fn persist_local_chat_model_path(raw: &str) -> ApiResult<LocalModelsStatusResponse> {
+fn persist_local_chat_model_path(
+    raw: &str,
+    expected_workspace: Option<&str>,
+) -> ApiResult<LocalModelsStatusResponse> {
     let normalized = validate_local_chat_model_path(raw)
         .map_err(|message| api_error(StatusCode::BAD_REQUEST, &message))?;
     mutate_workspace_config(|config| {
+        if let Some(expected) = expected_workspace {
+            bound_project_mutation_root(expected)?;
+        }
         config.model.local_chat_model_path = Some(normalized.clone());
         Ok(())
     })?;
@@ -6058,7 +6086,8 @@ fn persist_local_chat_model_path(raw: &str) -> ApiResult<LocalModelsStatusRespon
 async fn api_local_model_path_update(
     Json(payload): Json<LocalModelPathRequest>,
 ) -> ApiResult<Json<LocalModelsStatusResponse>> {
-    persist_local_chat_model_path(&payload.model_path).map(Json)
+    let data = persist_local_chat_model_path(&payload.model_path, payload.expected_workspace.as_deref())?;
+    Ok(Json(vision_control::verified(data).await))
 }
 
 #[cfg(windows)]
@@ -6097,7 +6126,15 @@ fn pick_local_chat_model_file() -> Result<Option<String>, String> {
     Err("当前平台暂不支持系统模型文件选择器".to_string())
 }
 
-async fn api_local_model_pick_file() -> ApiResult<Json<LocalModelsStatusResponse>> {
+#[derive(Deserialize)]
+struct LocalModelPickerQuery {
+    #[serde(default)]
+    preview: bool,
+}
+
+async fn api_local_model_pick_file(
+    Query(query): Query<LocalModelPickerQuery>,
+) -> ApiResult<Json<LocalModelsStatusResponse>> {
     let selected = tokio::task::spawn_blocking(pick_local_chat_model_file)
         .await
         .map_err(|error| {
@@ -6105,10 +6142,17 @@ async fn api_local_model_pick_file() -> ApiResult<Json<LocalModelsStatusResponse
             api_error(StatusCode::INTERNAL_SERVER_ERROR, &message)
         })?
         .map_err(|message| api_error(StatusCode::INTERNAL_SERVER_ERROR, &message))?;
-    match selected {
-        Some(path) => persist_local_chat_model_path(&path).map(Json),
-        None => Ok(Json(local_models_status_response("已取消选择模型文件"))),
+    // 独立面板只预览选择结果，点击「保存路径」才写配置。未带参数的旧调用保持原行为。
+    if query.preview {
+        let mut status = local_models_status_response("ok");
+        status.picked_path = selected;
+        return Ok(Json(vision_control::verified(status).await));
     }
+    let data = match selected {
+        Some(path) => persist_local_chat_model_path(&path, None)?,
+        None => local_models_status_response("已取消选择模型文件"),
+    };
+    Ok(Json(vision_control::verified(data).await))
 }
 
 fn subscribe_pet_events() -> broadcast::Receiver<PetStateSnapshot> {
@@ -6295,40 +6339,6 @@ async fn api_pet_state() -> Json<PetStateResponse> {
         desktop_pet_disabled: desktop_pet_disabled(),
         desktop_pet_exe: desktop_pet_executable().map(|path| path.display().to_string()),
     })
-}
-
-async fn api_showui_service() -> Json<ShowUiServiceResponse> {
-    Json(showui_service_status_with_message(
-        "ShowUI service status loaded.",
-    ))
-}
-
-async fn api_showui_service_update(
-    Json(payload): Json<ShowUiServiceRequest>,
-) -> ApiResult<Json<ShowUiServiceResponse>> {
-    let action = payload
-        .action
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_ascii_lowercase);
-    let response = match (payload.enabled, action.as_deref()) {
-        (Some(true), _) | (_, Some("start")) => start_showui_service(&showui_console_url()),
-        (Some(false), _) | (_, Some("stop")) => stop_showui_service(),
-        (_, Some("restart")) => {
-            let url = showui_console_url();
-            let _ = stop_showui_service();
-            start_showui_service(&url)
-        }
-        (None, None) => showui_service_status_with_message("ShowUI service status loaded."),
-        (_, Some(_)) => {
-            return Err(api_error(
-                StatusCode::BAD_REQUEST,
-                "action must be start, stop, or restart",
-            ));
-        }
-    };
-    Ok(Json(response))
 }
 
 async fn api_pet_event(Json(payload): Json<PetEventRequest>) -> ApiResult<Json<PetEventResponse>> {
@@ -9268,14 +9278,6 @@ fn config_pet_exe_path() -> Option<String> {
     read_config(|c| c.pet.exe_path.clone())
 }
 
-fn config_vision_model() -> Option<String> {
-    read_config(|c| c.vision.model.clone())
-}
-
-fn config_vision_base_url() -> Option<String> {
-    read_config(|c| c.vision.base_url.clone())
-}
-
 fn config_reasoning_model() -> Option<String> {
     read_config(|c| c.model.reasoning.clone())
 }
@@ -11463,7 +11465,26 @@ mod scheduler_align_tests {
 }
 
 async fn api_run_due_task_schedules() -> ApiResult<Json<TaskScheduleRunResponse>> {
-    let ran = run_due_task_schedules_once().await;
+    let ran = run_due_task_schedules_once(None).await;
+    Ok(Json(TaskScheduleRunResponse { ran }))
+}
+
+#[derive(Deserialize)]
+struct ReviewedSchedules {
+    workspace_id: String,
+    tasks: Vec<ConfigScheduledTask>,
+}
+
+impl ReviewedSchedules {
+    fn contains(&self, workspace: &str, task: &ConfigScheduledTask) -> bool {
+        self.workspace_id == workspace && self.tasks.contains(task)
+    }
+}
+
+async fn api_run_reviewed_schedules(
+    Json(review): Json<ReviewedSchedules>,
+) -> ApiResult<Json<TaskScheduleRunResponse>> {
+    let ran = run_due_task_schedules_once(Some(review)).await;
     Ok(Json(TaskScheduleRunResponse { ran }))
 }
 
@@ -11483,7 +11504,7 @@ struct ScheduledRunOutcome {
     content_update: Option<String>,
 }
 
-async fn run_due_task_schedules_once() -> Vec<TaskScheduleRunItem> {
+async fn run_due_task_schedules_once(review: Option<ReviewedSchedules>) -> Vec<TaskScheduleRunItem> {
     // pin 先冻结读取和领取区间；它只持短锁更新计数，不跨 await 持 MutexGuard。
     // reload 的排他标志与 pin 使用同一短锁，不存在读取工程后再切换的间隙。
     let _workspace_pin = match scheduled_jobs::pin_workspace() {
@@ -11496,6 +11517,8 @@ async fn run_due_task_schedules_once() -> Vec<TaskScheduleRunItem> {
     let (due_tasks, job_db) = read_config(|config| (
         config.scheduled_tasks.tasks.iter()
             .filter(|task| task.status == "scheduled" && task.run_at_ms <= now)
+            // 仅执行服务端仍存在且与确认时完全一致的配置。新到期项留给正常调度。
+            .filter(|task| review.as_ref().is_none_or(|list| list.contains(&workspace_id, task)))
             .cloned().collect::<Vec<_>>(),
         workspace_data_dir_for(&workspace, config).join("scheduled-jobs.sqlite3"),
     ));
@@ -11656,7 +11679,7 @@ fn spawn_scheduled_task_scheduler() {
         loop {
             ticker.tick().await;
             // 直接 await：内部跨 await 不持有 Mutex 锁；且投递即执行会调用 LLM，不能放 spawn_blocking。
-            let ran = run_due_task_schedules_once().await;
+            let ran = run_due_task_schedules_once(None).await;
             if !ran.is_empty() {
                 let ok = ran.iter().filter(|item| item.status == "executed").count();
                 info!(
@@ -11901,6 +11924,7 @@ fn task_schedule_list_response(tasks: Vec<ConfigScheduledTask>) -> TaskScheduleL
     let occurrences = task_schedule_current_occurrences(&tasks, now);
     TaskScheduleListResponse {
         generated_at: now,
+        workspace_id: workspace_identity(&active_workspace_path()),
         dev_open_permissions: dev_open_tool_permissions_enabled(),
         due_count,
         tasks,
@@ -14098,7 +14122,8 @@ async fn api_agents() -> Json<AgentRegistryResponse> {
     Json(response)
 }
 
-async fn api_understanding_agents() -> ApiResult<Json<UnderstandingAgentListResponse>> {
+async fn api_understanding_agents(headers: HeaderMap) -> ApiResult<Json<UnderstandingAgentListResponse>> {
+    let _scope = session_config_service::SessionConfigService::new(session_store(), &headers)?;
     let store = session_store()
         .lock()
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "会话存储锁已损坏"))?;
@@ -14248,39 +14273,29 @@ async fn api_config_vision_agent() -> ApiResult<Json<VisionAgentConfigResponse>>
 }
 
 async fn api_config_set_vision_agent(
-    Json(payload): Json<VisionAgentSetRequest>,
+    headers: HeaderMap, Json(payload): Json<VisionAgentSetRequest>,
 ) -> ApiResult<Json<VisionAgentConfigResponse>> {
     let session_id = payload.agent_id.trim();
-    diag!("[VISION-API] set_vision_agent: agent_id='{session_id}'");
-    if session_id.is_empty() {
-        let mut store = session_store()
-            .lock()
-            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "会话存储锁已损坏"))?;
-        store.state.active_vision_session_id = None;
-        store.save()?;
-        return Ok(Json(VisionAgentConfigResponse { session: None }));
-    }
-    let session = session_by_id(session_id)
-        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "指定视觉会话不存"))?;
-    let agent = {
-        let store = session_store().lock().map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "会话存储锁已损坏"))?;
-        store.find_session(session_id).map(|value| value.to_agent_session(false))
-            .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "指定视觉会话不存在"))?
-    };
-    if !multimodal_input::supports_images(&agent, &session_model_settings_for(session_id)) {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "指定会话未启用图片输入能力，请先在模型参数中设置支持图片直传",
-        ));
-    }
-    let mut store = session_store()
-        .lock()
+    let _scope = session_config_service::SessionConfigService::new(session_store(), &headers)?;
+    let mut store = session_store().lock()
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "会话存储锁已损坏"))?;
-    store.state.active_vision_session_id = Some(session_id.to_string());
-    store.save()?;
-    Ok(Json(VisionAgentConfigResponse {
-        session: Some(session),
-    }))
+    let session = if session_id.is_empty() {
+        None
+    } else {
+        let selected = store.find_session(session_id)
+            .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "指定视觉会话不存在"))?;
+        if !multimodal_input::session_supports_images(selected) {
+            return Err(api_error(StatusCode::BAD_REQUEST, "请选择已启用且支持图片直传的本地或 API 会话"));
+        }
+        Some(selected.summary(store.state.active_session_id.as_deref() == Some(session_id)))
+    };
+    let previous = store.state.active_vision_session_id.clone();
+    store.state.active_vision_session_id = session.as_ref().map(|_| session_id.to_string());
+    if let Err(error) = store.save() {
+        store.state.active_vision_session_id = previous;
+        return Err(error);
+    }
+    Ok(Json(VisionAgentConfigResponse { session }))
 }
 
 fn session_by_id(session_id: &str) -> Option<SessionSummaryDto> {
@@ -14531,32 +14546,25 @@ async fn api_get_session_model_settings(AxumPath(session_id): AxumPath<String>, 
         service.read(session_id)?;
     let defaults = api::model_token_limit(&agent.model);
     let effective = effective_model_limit_for_agent_snapshot(&agent, &parameters, local);
-    let plugin_tools = if agent_session_backend::AgentSessionBackend::for_provider(&agent.provider)
-        == agent_session_backend::AgentSessionBackend::DevinAcp {
-        plugin_runtime::definitions(&active_workspace_path(), &[])
-            .map(|tools| tools.into_iter().filter(|tool| devin_acp::host_tools::extension(&tool.name)).collect::<Vec<_>>())
-    } else { Ok(Vec::new()) };
+    let backend = session.backend_kind;
     Ok(Json(json!({
         "session": session,
         "configuration_revision": configuration_revision,
         "configuration_scope": service.configuration_scope(),
-        "available_plugin_tools": plugin_tools.as_ref().ok(),
-        "plugin_tools_error": plugin_tools.as_ref().err(),
-        "backend_kind": agent_session_backend::AgentSessionBackend::for_provider(&agent.provider),
-        "agent_execution_ready": agent_session_backend::AgentSessionBackend::for_provider(&agent.provider) == agent_session_backend::AgentSessionBackend::LlmHttp,
+        "backend_kind": backend,
+        "agent_execution_ready": backend == agent_session_backend::AgentSessionBackend::LlmHttp,
         "model_selection": {"requested": agent.model, "effective": null, "resolved_model": null},
         "protocol": model_settings_protocol(&agent, &parameters),
         "base_url": model_settings_base_url(&agent, &parameters),
         "endpoint": parameters.endpoint.as_ref().or(agent.endpoint.as_ref()),
-        "default_context_window": if agent_session_backend::AgentSessionBackend::for_provider(&agent.provider) == agent_session_backend::AgentSessionBackend::LlmHttp { Some(defaults.context_tokens) } else { None },
-        "default_max_output_tokens": if agent_session_backend::AgentSessionBackend::for_provider(&agent.provider) == agent_session_backend::AgentSessionBackend::LlmHttp { Some(defaults.max_output_tokens) } else { None },
-        "effective_context_window": if agent_session_backend::AgentSessionBackend::for_provider(&agent.provider) == agent_session_backend::AgentSessionBackend::LlmHttp { Some(effective.0) } else { None },
-        "effective_max_output_tokens": if agent_session_backend::AgentSessionBackend::for_provider(&agent.provider) == agent_session_backend::AgentSessionBackend::LlmHttp { Some(request_max_tokens_for_limit(effective)) } else { None },
-        "effective_supports_multimodal": if matches!(agent_session_backend::AgentSessionBackend::for_provider(&agent.provider), agent_session_backend::AgentSessionBackend::LlmHttp | agent_session_backend::AgentSessionBackend::DevinAcp) { Some(multimodal_input::supports_images(&agent, &parameters)) } else { None },
-        "image_input_strategy": match agent_session_backend::AgentSessionBackend::for_provider(&agent.provider) {
-            agent_session_backend::AgentSessionBackend::DevinAcp if multimodal_input::supports_images(&agent, &parameters) => "native-acp",
+        "default_context_window": if backend == agent_session_backend::AgentSessionBackend::LlmHttp { Some(defaults.context_tokens) } else { None },
+        "default_max_output_tokens": if backend == agent_session_backend::AgentSessionBackend::LlmHttp { Some(defaults.max_output_tokens) } else { None },
+        "effective_context_window": if backend == agent_session_backend::AgentSessionBackend::LlmHttp { Some(effective.0) } else { None },
+        "effective_max_output_tokens": if backend == agent_session_backend::AgentSessionBackend::LlmHttp { Some(request_max_tokens_for_limit(effective)) } else { None },
+        "effective_supports_multimodal": if backend == agent_session_backend::AgentSessionBackend::LlmHttp { Some(multimodal_input::supports_images(&agent, &parameters)) } else { None },
+        "image_input_strategy": match backend {
             agent_session_backend::AgentSessionBackend::LlmHttp if multimodal_input::supports_images(&agent, &parameters) => "native",
-            agent_session_backend::AgentSessionBackend::LlmHttp | agent_session_backend::AgentSessionBackend::DevinAcp => "vision-description",
+            agent_session_backend::AgentSessionBackend::LlmHttp => "vision-description",
             _ => "unverified"
         },
         "parameters": parameters
@@ -18131,15 +18139,21 @@ async fn api_activate_chat_room(
     Ok(Json(ChatRoomMutationResponse { room }))
 }
 
+#[derive(Deserialize)]
+struct ChatRoomDeletionQuery {
+    revision: Option<String>,
+}
+
 async fn api_delete_chat_room(
     AxumPath(room_id): AxumPath<String>,
+    Query(query): Query<ChatRoomDeletionQuery>,
 ) -> ApiResult<Json<ChatRoomDeleteResponse>> {
     let _pin = workspace_activity::pin_workspace()
         .map_err(|error| api_error(StatusCode::CONFLICT, &error))?;
     let mut store = session_store()
         .lock()
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "会话存储锁已损坏"))?;
-    let report = store.delete_chat_room(&room_id)?;
+    let report = store.delete_chat_room(&room_id, query.revision.as_deref())?;
     let response = ChatRoomDeleteResponse {
         report,
         rooms: store.chat_room_list_response(),
@@ -18159,10 +18173,25 @@ async fn api_chat_room_impact(
 
 fn chat_room_impact_sqlite(room_id: &str) -> ApiResult<ChatRoomImpactResponse> {
     let path = default_session_sqlite_path();
+    chat_room_impact_at(&path, room_id)
+}
+
+fn chat_room_impact_at(path: &Path, room_id: &str) -> ApiResult<ChatRoomImpactResponse> {
     if !path.exists() {
         return Err(api_error(StatusCode::NOT_FOUND, "聊天室不存在"));
     }
-    let connection = open_session_connection(&path).map_err(sqlite_api_error)?;
+    let mut connection = open_session_connection(path).map_err(sqlite_api_error)?;
+    let tx = connection.transaction().map_err(sqlite_api_error)?;
+    chat_room_impact_snapshot(&tx, path, room_id)
+}
+
+// 在同一 SQLite 快照内计算影响范围。清空时在删除事务中再比一次，避免清掉确认期间新增的内容。
+fn chat_room_impact_snapshot(
+    connection: &rusqlite::Connection,
+    path: &Path,
+    room_id: &str,
+) -> ApiResult<ChatRoomImpactResponse> {
+    use std::hash::{Hash, Hasher};
     let room_name: Option<String> = connection
         .query_row(
             "SELECT name FROM chat_rooms WHERE id=?1",
@@ -18174,13 +18203,42 @@ fn chat_room_impact_sqlite(room_id: &str) -> ApiResult<ChatRoomImpactResponse> {
     let Some(room_name) = room_name else {
         return Err(api_error(StatusCode::NOT_FOUND, "聊天室不存在"));
     };
-    let affected_messages: i64 = connection
-        .query_row(
-            "SELECT COUNT(*) FROM chat_room_messages WHERE room_id=?1",
-            params![room_id],
-            |row| row.get(0),
-        )
-        .map_err(sqlite_api_error)?;
+    let mut revision = DefaultHasher::new();
+    (path, room_id, &room_name).hash(&mut revision);
+    let mut affected_messages = 0;
+    let mut attachment_names = HashSet::new();
+    let mut messages = connection.prepare(
+        "SELECT id, content, attachments_json, created_at FROM chat_room_messages WHERE room_id=?1 ORDER BY id"
+    ).map_err(sqlite_api_error)?;
+    let mut rows = messages.query(params![room_id]).map_err(sqlite_api_error)?;
+    while let Some(row) = rows.next().map_err(sqlite_api_error)? {
+        let id: String = row.get(0).map_err(sqlite_api_error)?;
+        let content: String = row.get(1).map_err(sqlite_api_error)?;
+        let attachments: String = row.get(2).map_err(sqlite_api_error)?;
+        let created: i64 = row.get(3).map_err(sqlite_api_error)?;
+        (id, content, &attachments, created).hash(&mut revision);
+        affected_messages += 1;
+        let files = serde_json::from_str::<Vec<ChatAttachmentDto>>(&attachments)
+            .map_err(|_| api_error(StatusCode::CONFLICT, "无法核对附件，请刷新后重试"))?;
+        for attachment in files {
+            if let Some(name) = attachment_file_name_from_url(&attachment.url) {
+                attachment_names.insert(name);
+            }
+        }
+    }
+    let mut affected_todos = 0;
+    let mut todos = connection.prepare(
+        "SELECT session_id, revision, todos_json FROM chat_room_todos WHERE room_id=?1 ORDER BY session_id"
+    ).map_err(sqlite_api_error)?;
+    let mut rows = todos.query(params![room_id]).map_err(sqlite_api_error)?;
+    while let Some(row) = rows.next().map_err(sqlite_api_error)? {
+        let session: String = row.get(0).map_err(sqlite_api_error)?;
+        let version: i64 = row.get(1).map_err(sqlite_api_error)?;
+        let items: String = row.get(2).map_err(sqlite_api_error)?;
+        (session, version, &items).hash(&mut revision);
+        affected_todos += serde_json::from_str::<Vec<JsonValue>>(&items)
+            .map_err(|_| api_error(StatusCode::CONFLICT, "无法核对本聊待办，请刷新后重试"))?.len();
+    }
     let affected_beads: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM memory_beads WHERE origin_table='chat_room_messages'
@@ -18189,19 +18247,15 @@ fn chat_room_impact_sqlite(room_id: &str) -> ApiResult<ChatRoomImpactResponse> {
             |row| row.get(0),
         )
         .map_err(sqlite_api_error)?;
-    drop(connection);
-    let persisted_messages = history_persistence::messages(&path, true, room_id)?;
-    let affected_attachments = persisted_messages
-        .iter()
-        .flat_map(|message| message.attachments.iter())
-        .filter(|attachment| attachment_file_name_from_url(&attachment.url).is_some())
-        .count();
+    affected_beads.hash(&mut revision);
     Ok(ChatRoomImpactResponse {
         room_id: room_id.to_string(),
         room_name,
-        affected_messages: affected_messages as usize,
+        affected_messages,
         affected_beads: affected_beads as usize,
-        affected_attachments,
+        affected_attachments: attachment_names.len(),
+        affected_todos,
+        clear_revision: format!("{:016x}", revision.finish()),
     })
 }
 
@@ -18260,14 +18314,17 @@ async fn api_chat_room_todos(
     Ok(Json(json!({ "room_id": room_id, "sessions": sessions })))
 }
 
-/// DELETE /api/chat/rooms/{room_id}/messages —— 清空聊天室全部消息（/clear 命令）。
+/// DELETE /api/chat/rooms/{room_id}/messages —— 控制台提交预览版本。兼容原有无参数调用。
 async fn api_clear_chat_room_messages(
     AxumPath(room_id): AxumPath<String>,
+    Query(query): Query<ChatRoomDeletionQuery>,
 ) -> ApiResult<Json<MessageDeleteResponse>> {
+    let _workspace_pin = workspace_activity::pin_workspace()
+        .map_err(|message| api_error(StatusCode::CONFLICT, &message))?;
     let mut store = session_store()
         .lock()
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "会话存储锁已损坏"))?;
-    let report = store.clear_chat_room_messages(&room_id)?;
+    let report = store.clear_chat_room_messages(&room_id, query.revision.as_deref())?;
     Ok(Json(MessageDeleteResponse { report }))
 }
 
@@ -18481,13 +18538,6 @@ async fn api_run_interrupt(
             }
     })?;
     signal_runtime_run_after_interrupt(&path, &response);
-    let stopped = devin_acp::chat::stop_drained_attempts(&path, run_id)
-        .map_err(|reason| api_error(StatusCode::CONFLICT, &reason))?;
-    if stopped > 0 {
-        append_runtime_run_event(&path, run_id, "devin.context_stop_requested",
-            json!({"drained_attempts":stopped,"remote_cancel_confirmed":false}))
-            .map_err(sqlite_api_error)?;
-    }
     Ok(Json(response))
 }
 
@@ -20005,9 +20055,9 @@ async fn run_prepared_chat_dispatch_inner(
         &result.targets,
         messages.clone(),
     )?;
-    // 宿主失败提示不是远端自己的输出，下一轮仍须作为新增历史回送。
+    // 仅记录成功回复的归属，避免失败提示关联到已完成的运行。
     if !execution_failed {
-        devin_acp::context::record_replies(parent.as_ref(), &result.chat_room_id, &auto_handoff_candidates);
+        chat_reply_history::record_replies(parent.as_ref(), &result.chat_room_id, &auto_handoff_candidates);
         memory_facts::tool_outputs(parent.as_ref(), &result, &messages);
     }
     let auto_handoffs =
@@ -20651,7 +20701,7 @@ async fn api_chat_send_stream(
                             stream_failed = true;
                             diagnostic_note = Some("模型已结束，但未返回可显示的回答或工具调用".to_string());
                         }
-                        // ACP 尚无已确认的 token 容量；不生成虚假的占用率或自动压缩远端会话。
+                        // 订阅未报告容量时不生成占用率。
                         if agent_session_backend::AgentSessionBackend::for_provider(&agent.provider)==agent_session_backend::AgentSessionBackend::LlmHttp {
                             stream_context_assembly = Some(assembly);
                         }
@@ -20925,16 +20975,8 @@ async fn api_chat_send_stream(
                 &tool_result_summaries,
                 &mut diagnostic_note,
             );
-            let acp_settlement = if agent_session_backend::AgentSessionBackend::for_provider(&agent.provider)
-                == agent_session_backend::AgentSessionBackend::DevinAcp {
-                parent.as_ref().and_then(|context| match chat_tool_history::acp_computer_use_settlement(context) {
-                    Ok(value) => value,
-                    Err(error) => { diag!("[ACP-TOOLS] 本轮 CU 收尾台账读取失败：{error}"); None }
-                })
-            } else { None };
-            if acp_settlement == Some(false) { terminal_status = ChatTurnStatus::Failed; }
             if let Some(notice) = chat_tool_history::unexecuted_computer_use_notice(
-                &result.user_content, !tool_result_summaries.is_empty() || acp_settlement.is_some(),
+                &result.user_content, !tool_result_summaries.is_empty(),
             ).filter(|_| !streamed_tool_calls_dispatched) {
                 // 流式正文只是模型自述；收尾时用真实派发事实校正，不额外请求模型或补发工具。
                 assistant_message.content = format!("{notice}\n\n{}", assistant_message.content);
@@ -21086,7 +21128,7 @@ async fn api_chat_send_stream(
             break 'chat_turn;
         }
         if terminal_status == ChatTurnStatus::Completed {
-            devin_acp::context::record_replies(parent.as_ref(), &result.chat_room_id, &auto_handoff_candidates);
+            chat_reply_history::record_replies(parent.as_ref(), &result.chat_room_id, &auto_handoff_candidates);
             memory_facts::tool_outputs(parent.as_ref(), &result, &messages);
         }
         if cancellation.is_requested() {
@@ -21959,28 +22001,26 @@ fn prepare_chat_dispatch_checked(payload: SendMessageRequest) -> ApiResult<Prepa
         ));
     }
 
-    // Devin 保持单目标；图片沿用统一多模态路由，群发与远程委派仍独立限制。
-    let devin_text = targets.iter().any(|target| agent_session_backend::AgentSessionBackend::for_provider(&target.provider)
-        != agent_session_backend::AgentSessionBackend::LlmHttp);
-    if devin_text && !real_llm_enabled() {
-        return Err(api_error(StatusCode::SERVICE_UNAVAILABLE,"真实模型尚未启用；未创建 Devin 模拟回复。"));
+    use agent_session_backend::AgentSessionBackend as Backend;
+    let subscription = targets.iter().any(|target| Backend::for_provider(&target.provider) == Backend::OpenaiSubscription);
+    if subscription && !real_llm_enabled() {
+        return Err(api_error(StatusCode::SERVICE_UNAVAILABLE, "尚未启用真实模型，无法使用订阅会话。"));
     }
-    if devin_text && targets.len()!=1 {
-        return Err(api_error(StatusCode::BAD_REQUEST,"Devin 当前仅支持单个 Agent 的聊天室会话，群发尚未开放。"));
+    if subscription && targets.len() != 1 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "订阅会话仅支持单独发送，请选择一个会话。"));
     }
     for target in &targets {
-        if matches!(agent_session_backend::AgentSessionBackend::for_provider(&target.provider),agent_session_backend::AgentSessionBackend::DevinAcp | agent_session_backend::AgentSessionBackend::OpenaiSubscription) {
-            if !devin_acp::chat::valid_model_id(&target.model) {
-                return Err(api_error(StatusCode::BAD_REQUEST,"请选择 Devin 账号目录中的精确模型。"));
+        match Backend::for_provider(&target.provider) {
+            Backend::OpenaiSubscription if !openai_subscription::valid_model_id(&target.model) => {
+                return Err(api_error(StatusCode::BAD_REQUEST, "请选择订阅账号可用的模型。"));
             }
-        } else {
-            agent_session_backend::AgentSessionBackend::for_provider(&target.provider).require_http()
-                .map_err(|error| api_error(StatusCode::SERVICE_UNAVAILABLE, &error.to_string()))?;
+            Backend::Retired => return Err(api_error(StatusCode::BAD_REQUEST, "会话接入方式已停用，请重新配置。")),
+            _ => {}
         }
     }
     let attachment_count = payload.attachments.as_ref().map_or(0, Vec::len);
     let mut attachments = payload.attachments.unwrap_or_default();
-    attachment_text::freeze(&mut attachments, &attachment_store_dir(), devin_text)?;
+    attachment_text::freeze(&mut attachments, &attachment_store_dir(), subscription)?;
     let image_urls = encode_attachment_images(&attachments)?;
     let semantic_action = semantic_action_from_intent(text);
     let calls_vision =
@@ -22002,7 +22042,7 @@ fn prepare_chat_dispatch_checked(payload: SendMessageRequest) -> ApiResult<Prepa
             && room_tools
             && (semantic_action.as_deref() != Some("computer_use") || room_computer_use);
     }
-    if devin_text {
+    if subscription {
         let room_enabled=chat_room_capabilities_sqlite(&db_path,&chat_room_id).map_err(sqlite_api_error)?.0;
         if !room_enabled {return Err(api_error(StatusCode::FORBIDDEN,"当前聊天室的真实模型调用已关闭。"));}
     }
@@ -22049,7 +22089,7 @@ fn prepare_chat_dispatch_checked(payload: SendMessageRequest) -> ApiResult<Prepa
         }
     }
     let user_content = attachment_text::append(&visible_user_content, &attachments);
-    let goal_trigger = if devin_text { None } else { prepare_goal_trigger_for_dispatch(
+    let goal_trigger = if subscription { None } else { prepare_goal_trigger_for_dispatch(
         text,
         targets.first().copied(),
         &selectable_agents,
@@ -23394,12 +23434,7 @@ async fn local_vlm_locate_attempt(
             &format!("local VLM endpoint is not reachable: {base_url}"),
         );
     }
-    let model = config
-        .local_vlm
-        .model
-        .clone()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(authoritative_local_vision_model);
+    let model = vision_control::model(config);
     let api_key = authoritative_local_vision_api_key();
     let health_url = local_vlm_health_url(&base_url);
     let models_url = local_vlm_models_url(&base_url);
@@ -24085,16 +24120,8 @@ fn local_vlm_backend_status_json(
 
 async fn api_vision_locate_backends() -> Json<serde_json::Value> {
     let config = active_vision_router_config();
-    let local_base_url = config
-        .local_vlm
-        .base_url
-        .clone()
-        .unwrap_or_else(authoritative_local_vision_base_url);
-    let local_model = config
-        .local_vlm
-        .model
-        .clone()
-        .unwrap_or_else(authoritative_local_vision_model);
+    let local_base_url = configured_local_vlm_base_url(&config);
+    let local_model = vision_control::model(&config);
     let local_health_url = local_vlm_health_url(&local_base_url);
     let local_models_url = local_vlm_models_url(&local_base_url);
     let local_model_path = configured_local_vlm_model_path(&local_model);
@@ -24181,12 +24208,9 @@ async fn probe_detection_service(base_url: Option<&str>) -> bool {
         Ok(client) => client,
         Err(_) => return false,
     };
-    client
-        .get(health_url)
-        .send()
-        .await
-        .map(|response| response.status().is_success())
-        .unwrap_or(false)
+    let Ok(response) = client.get(health_url).send().await else { return false };
+    if !response.status().is_success() { return false; }
+    response.json::<JsonValue>().await.is_ok_and(|body| body["ok"].as_bool() == Some(true))
 }
 
 fn detection_health_cache() -> &'static Mutex<DetectionHealthSnapshot> {
@@ -25140,13 +25164,13 @@ async fn run_vision_find_target(
                         .model
                         .clone()
                         .filter(|value| !value.trim().is_empty())
-                        .unwrap_or_else(|| default_local_vision_model().to_string()),
+                        .unwrap_or_else(|| vision_control::model(&active_vision_router_config())),
                     base_url: Some(
                         payload
                             .base_url
                             .clone()
                             .filter(|value| !value.trim().is_empty())
-                            .unwrap_or_else(|| default_local_vision_base_url().to_string()),
+                            .unwrap_or_else(|| configured_local_vlm_base_url(&active_vision_router_config())),
                     ),
                     request_id: None,
                     total_tokens: None,
@@ -25234,13 +25258,13 @@ async fn run_vision_describe_screen(
                         .model
                         .clone()
                         .filter(|value| !value.trim().is_empty())
-                        .unwrap_or_else(|| default_local_vision_model().to_string()),
+                        .unwrap_or_else(|| vision_control::model(&active_vision_router_config())),
                     base_url: Some(
                         payload
                             .base_url
                             .clone()
                             .filter(|value| !value.trim().is_empty())
-                            .unwrap_or_else(|| default_local_vision_base_url().to_string()),
+                            .unwrap_or_else(|| configured_local_vlm_base_url(&active_vision_router_config())),
                     ),
                     request_id: None,
                     total_tokens: None,
@@ -25447,18 +25471,12 @@ async fn run_vision_grounding_model(
         .base_url
         .clone()
         .filter(|value| !value.trim().is_empty())
-        .or_else(config_vision_base_url)
-        .or_else(|| read_config(|c| c.vision.local_base_url.clone()))
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| default_local_vision_base_url().to_string());
+        .unwrap_or_else(|| configured_local_vlm_base_url(&active_vision_router_config()));
     let model = payload
         .model
         .clone()
         .filter(|value| !value.trim().is_empty())
-        .or_else(config_vision_model)
-        .or_else(|| read_config(|c| c.vision.local_model.clone()))
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| default_local_vision_model().to_string());
+        .unwrap_or_else(|| vision_control::model(&active_vision_router_config()));
     let api_key = payload
         .api_key
         .clone()
@@ -25533,19 +25551,13 @@ async fn run_vision_describe_screen_model(
         .clone()
         .filter(|value| !value.trim().is_empty())
         .or_else(|| session_config.base_url.clone())
-        .or_else(config_vision_base_url)
-        .or_else(|| read_config(|c| c.vision.local_base_url.clone()))
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| default_local_vision_base_url().to_string());
+        .unwrap_or_else(|| configured_local_vlm_base_url(&active_vision_router_config()));
     let model = payload
         .model
         .clone()
         .filter(|value| !value.trim().is_empty())
         .or_else(|| session_config.model.clone())
-        .or_else(config_vision_model)
-        .or_else(|| read_config(|c| c.vision.local_model.clone()))
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| default_local_vision_model().to_string());
+        .unwrap_or_else(|| vision_control::model(&active_vision_router_config()));
     let api_key = payload
         .api_key
         .clone()
@@ -28059,7 +28071,6 @@ fn semantic_embedder_config() -> (String, String, String) {
 
 /// 嵌入端点熔断：一次失败后 60s 内不再发起 HTTP，直接用 hash 词袋——
 /// 端点长期不可达时避免每轮都付出超时代价；端点恢复后自动重试。
-static EMBED_DEAD_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const EMBED_BREAKER_MS: u64 = 60_000;
 
 /// 嵌入文本：真实 /v1/embeddings 成功用之，失败回退 `runtime::hash_embed`（保证不失败）。
@@ -28068,17 +28079,16 @@ async fn embed_memory_texts(texts: &[String]) -> (String, Vec<Vec<f32>>) {
     if texts.is_empty() {
         return (String::new(), Vec::new());
     }
-    let now = unix_timestamp_millis();
-    let breaker_open =
-        now < EMBED_DEAD_UNTIL_MS.load(std::sync::atomic::Ordering::Relaxed);
-    if !breaker_open {
-        let (base_url, api_key, model) = semantic_embedder_config();
+    let (base_url, api_key, model) = semantic_embedder_config();
+    let target = semantic_status::Target::new(&base_url, &model);
+    if semantic_memory_enabled() && !target.cooling_down() {
         if let Ok(vectors) = api::embed_texts(&base_url, &api_key, &model, texts).await {
-            if vectors.len() == texts.len() {
+            if semantic_status::valid_batch(&vectors, texts.len()) {
+                target.record(true);
                 return (model, vectors);
             }
         }
-        EMBED_DEAD_UNTIL_MS.store(now + EMBED_BREAKER_MS, std::sync::atomic::Ordering::Relaxed);
+        target.record(false);
     }
     diag!("[SEMANTIC] /v1/embeddings 不可用，回退 hash 词袋嵌入");
     let vectors = texts
@@ -28464,9 +28474,9 @@ async fn agent_chat_response_within_root(
     parent: Option<&FrozenParentContext>,
 ) -> AgentModelResponse {
     // 普通发送与流式发送共用会话协议；HTTP 限制仅适用于后续 HTTP 工具循环。
-    if matches!(agent_session_backend::AgentSessionBackend::for_provider(&agent.provider),
-        agent_session_backend::AgentSessionBackend::DevinAcp | agent_session_backend::AgentSessionBackend::OpenaiSubscription) {
-        return devin_acp::chat::response(agent,prompt,image_urls,context_history,collaboration_roster,chat_room_id,parent).await;
+    if agent_session_backend::AgentSessionBackend::for_provider(&agent.provider)
+        == agent_session_backend::AgentSessionBackend::OpenaiSubscription {
+        return openai_subscription::response(agent, prompt, image_urls, context_history, collaboration_roster, chat_room_id, parent).await;
     }
     if let Err(error) = agent_session_backend::AgentSessionBackend::for_provider(&agent.provider).require_http() {
         return AgentModelResponse {
@@ -28670,7 +28680,7 @@ fn authoritative_local_vision_base_url() -> String {
             .or_else(|| c.vision.base_url.clone())
             .filter(|v| !v.is_empty())
     })
-    .unwrap_or_else(|| "http://127.0.0.1:8000/v1".to_string())
+    .unwrap_or_else(|| default_local_vision_base_url().to_string())
 }
 
 fn authoritative_local_vision_model() -> String {
@@ -28681,7 +28691,7 @@ fn authoritative_local_vision_model() -> String {
             .or_else(|| c.vision.model.clone())
             .filter(|v| !v.is_empty())
     })
-    .unwrap_or_else(|| "qwen2.5-vl-3b".to_string())
+    .unwrap_or_else(|| default_local_vision_model().to_string())
 }
 
 fn authoritative_local_vision_api_key() -> Option<String> {
@@ -29671,11 +29681,10 @@ fn build_agent_system_prompt(agent: &AgentSessionDto) -> String {
         agent.provider,
         display_model_label(agent),
         local_model_identity_instruction(agent),
-        agent_session_backend::tool_guidance(agent)
-            .unwrap_or_else(|| agent_tool_usage_instruction(agent_computer_use_prompt_enabled(agent))),
+        agent_tool_usage_instruction(agent_computer_use_prompt_enabled(agent)),
         render_prompt_memory_context(&beads)
     );
-    if let Some(skill) = skill_catalog::guidance(&active_workspace_path(), &agent.id) {
+    if let Some(skill) = skill_catalog::model_guidance(&agent.id, &session_model_settings_for(&agent.id)) {
         prompt.push_str(&skill);
     }
     prompt
@@ -29691,11 +29700,10 @@ fn build_agent_system_prompt_with_beads(
         agent.provider,
         display_model_label(agent),
         local_model_identity_instruction(agent),
-        agent_session_backend::tool_guidance(agent)
-            .unwrap_or_else(|| agent_tool_usage_instruction(agent_computer_use_prompt_enabled(agent))),
+        agent_tool_usage_instruction(agent_computer_use_prompt_enabled(agent)),
         render_prompt_memory_context(beads)
     );
-    if let Some(skill) = skill_catalog::guidance(&active_workspace_path(), &agent.id) {
+    if let Some(skill) = skill_catalog::model_guidance(&agent.id, &session_model_settings_for(&agent.id)) {
         prompt.push_str(&skill);
     }
     prompt
@@ -30145,9 +30153,7 @@ fn build_context_with_parent(
         if is_goal_temporary_persisted_message(message) {
             continue;
         }
-        // live-*/assistant-partial 行是回合内瞬时 UI 投影，finish_live_turn /
-        // sweep_orphan_room_live_messages 可在装配与 ACP context::prepare 核对之间合法删除；
-        // 选入历史会让持久化核对把瞬时行误判成历史删除并整轮 not_sent（292 轮实测）。
+        // 未完成的流式投影不属于持久化聊天历史。
         if message.kind == "assistant-partial" {
             continue;
         }
@@ -30761,7 +30767,7 @@ fn context_build_options_for_agent_with_floor_and_room(
             usable_context.saturating_mul(policy.memory_budget_percent) / 100;
     }
     options.history_floor_millis = history_floor_millis;
-    // M1：fold_enabled + HTTP 后端 + 房间作用域才加载 FoldBlock；ACP/订阅/无房间路径
+    // M1：fold_enabled + HTTP 后端 + 房间作用域才加载 FoldBlock；订阅/无房间路径
     // 保持空块集，行为与启用前一致。库打开失败返回空，不阻断装配。
     if policy.fold_enabled
         && options.chat_room_id.is_some()
@@ -31485,9 +31491,6 @@ fn map_input_point_to_capture(
 }
 
 fn real_model_error_hint(agent: &AgentSessionDto, error: &api::ApiError) -> String {
-    if agent_session_backend::AgentSessionBackend::for_provider(&agent.provider)==agent_session_backend::AgentSessionBackend::DevinAcp {
-        return format!("Devin ACP 会话未完成：{error}。本轮未自动重试。");
-    }
     let diagnostics = agent_diagnostics(agent);
     match error {
         api::ApiError::MissingCredentials { .. } => format!(
@@ -31522,10 +31525,6 @@ fn real_model_error_hint(agent: &AgentSessionDto, error: &api::ApiError) -> Stri
 }
 
 fn agent_diagnostics(agent: &AgentSessionDto) -> AgentDiagnosticsResponse {
-    if agent_session_backend::AgentSessionBackend::for_provider(&agent.provider)
-        == agent_session_backend::AgentSessionBackend::DevinAcp {
-        return devin_acp::diagnostics::for_agent(&agent.id, &agent.provider, &agent.model);
-    }
     build_agent_diagnostics(
         agent.id.clone(),
         agent.provider.clone(),
@@ -31539,10 +31538,6 @@ fn agent_diagnostics(agent: &AgentSessionDto) -> AgentDiagnosticsResponse {
 }
 
 fn agent_diagnostics_for_session(session: &PersistedSession) -> AgentDiagnosticsResponse {
-    if agent_session_backend::AgentSessionBackend::for_provider(&session.provider)
-        == agent_session_backend::AgentSessionBackend::DevinAcp {
-        return devin_acp::diagnostics::for_agent(&session.id, &session.provider, &session.model);
-    }
     build_agent_diagnostics(
         session.id.clone(),
         session.provider.clone(),
@@ -32471,7 +32466,7 @@ fn llm_health_check(agents: &[AgentHealthDto]) -> DiagnosticsCheck {
 fn llm_repair_suggestions(agents: &[AgentHealthDto]) -> Vec<DiagnosticsSuggestion> {
     let mut suggestions = Vec::new();
     for agent in agents {
-        if !agent.api_key_present && agent.provider_kind != "devin_acp" {
+        if !agent.api_key_present {
             let key_hint = if agent.env_keys.is_empty() {
                 "session API key reference".to_string()
             } else {
@@ -32514,7 +32509,7 @@ fn llm_repair_suggestions(agents: &[AgentHealthDto]) -> Vec<DiagnosticsSuggestio
             }
         }
         if let Some(issue) = agent.provider_issue.as_deref() {
-            if (agent.api_key_present || agent.provider_kind == "devin_acp")
+            if agent.api_key_present
                 && agent.provider_match && agent.base_url_matches_default {
                 suggestions.push(DiagnosticsSuggestion {
                     check_id: format!("llm.providers.{}.provider_issue", agent.agent_id),
@@ -32532,10 +32527,7 @@ fn llm_repair_suggestions(agents: &[AgentHealthDto]) -> Vec<DiagnosticsSuggestio
 }
 
 fn vision_health_check(latest_capture: &CaptureMetadata) -> DiagnosticsCheck {
-    let base_url = config_vision_base_url()
-        .or_else(|| read_config(|c| c.vision.local_base_url.clone()))
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| default_local_vision_base_url().to_string());
+    let base_url = configured_local_vlm_base_url(&active_vision_router_config());
     let local_vlm_fix_hint = format!(
         "If local VLM grounding is unavailable, run `{}` from the repo root.",
         local_vlm_resource_launcher_hint()
@@ -33553,17 +33545,7 @@ async fn stream_agent_model(
     chat_room_id: Option<&str>,
     run_id: Option<&str>,
     parent: Option<&FrozenParentContext>,
-) -> Result<(devin_acp::chat::ModelStream, ContextAssembly, Option<request_binding::SentRequest>), api::ApiError> {
-    if agent_session_backend::AgentSessionBackend::for_provider(&agent.provider)==agent_session_backend::AgentSessionBackend::DevinAcp {
-        devin_acp::chat::validate_input_scope(agent, parent)?;
-        let image_input = multimodal_input::prepare(agent, prompt, image_urls, chat_room_id, Some(turn_id), run_id).await?;
-        let mut assembly=build_context_with_parent(agent,context_history,&image_input.prompt,&image_input.image_urls,
-            context_build_options_for_agent_with_floor_and_room(agent,session_context_reset_floor(&agent.id),chat_room_id),collaboration_roster,parent);
-        image_input.verify_assembly(&assembly)?;
-        assembly.turn_id=Some(turn_id.into());
-        let stream=devin_acp::chat::start(agent,&assembly,parent).await?;
-        return Ok((stream,assembly,None));
-    }
+) -> Result<(agent_session_backend::ModelStream, ContextAssembly, Option<request_binding::SentRequest>), api::ApiError> {
     if agent_session_backend::AgentSessionBackend::for_provider(&agent.provider)==agent_session_backend::AgentSessionBackend::OpenaiSubscription {
         if !image_urls.is_empty() {return Err(api::ApiError::UnsupportedCapability{capability:"OpenAI 订阅适配器当前仅开放文本，尚未发送本轮图片。".into()});}
         let mut assembly=build_context_with_parent(agent,context_history,prompt,&[],context_build_options_for_agent_with_floor_and_room(agent,session_context_reset_floor(&agent.id),chat_room_id),collaboration_roster,parent);
@@ -33600,7 +33582,7 @@ async fn stream_agent_model(
     let (provider, receipt) = request_usage::observe_bound_in_workspace_with_run(provider, &agent.id,
         chat_room_id, Some(turn_id), None, "chat", None, run_id, tool_invocation_identity::current().as_deref())?;
     let stream = provider.stream_message(&request).await?;
-    Ok((devin_acp::chat::ModelStream::Http(stream), assembly, Some(receipt.sent(request)?)))
+    Ok((agent_session_backend::ModelStream::Http(stream), assembly, Some(receipt.sent(request)?)))
 }
 
 fn provider_client_for_agent(agent: &AgentSessionDto) -> Result<ProviderClient, api::ApiError> {
@@ -35624,7 +35606,7 @@ fn llm_tool_definitions_for_session(
     let mode = settings.llm_tool_exposure.as_deref()
         .map(normalize_llm_tool_exposure).unwrap_or_else(llm_tool_exposure_mode);
     if tools_enabled && mode != "dispatch-only" {
-        if skill_catalog::guidance(&active_workspace_path(), session_id).is_some() {
+        if skill_catalog::model_guidance(session_id, &settings).is_some() {
             defs.push(skill_catalog::definition());
         }
         // TodoWrite 仅在有聊天室归属且未被会话 allowlist 排除时开放（宿主执行）。
@@ -35711,9 +35693,9 @@ fn llm_tool_definitions_with_settings(
         if spec.name == "ToolSearch" {
             continue;
         }
-        // TodoWrite 由宿主定义接管（chat_todos::definition），这里始终跳过 mvp 版，
-        // 避免与宿主版重复或把文件存储语义泄漏给聊天会话。
-        if spec.name == "TodoWrite" {
+        // 会话由宿主接管 Skill(id) 和 TodoWrite。通用 Skill(skill) 的参数不兼容，
+        // 也不能在未启用目录技能时让会话看见同名入口。
+        if spec.name == "TodoWrite" || (settings.is_some() && spec.name == "Skill") {
             continue;
         }
         if mode == "whitelist" && !allowlist.contains(spec.name) {
@@ -37579,9 +37561,6 @@ fn execute_runtime_tool_blocking_with_executor(
     scheduled_grant: Option<Arc<scheduled_execution::ScheduledExecutionGrant>>,
     exec: &dyn ToolInvocationExecutor,
 ) -> ToolOutcome {
-    if let Some(policy) = devin_acp::bridge::worker_policy() {
-        if let Some(outcome) = policy.gate(&invoke, &workspace_root) { return outcome; }
-    }
     let dev_open = dev_open_tool_permissions_enabled();
     if dev_open {
         invoke.user_authorized = true;
@@ -38547,14 +38526,9 @@ async fn visual_ground_safe_click_point(
     target_number: u16,
     window: SafeClickWindow,
 ) -> Result<SafeClickVisionResult, String> {
-    let base_url = config_vision_base_url()
-        .or_else(|| read_config(|c| c.vision.local_base_url.clone()))
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| default_local_vision_base_url().to_string());
-    let model = config_vision_model()
-        .or_else(|| read_config(|c| c.vision.local_model.clone()))
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| default_local_vision_model().to_string());
+    let cfg = active_vision_router_config();
+    let base_url = configured_local_vlm_base_url(&cfg);
+    let model = vision_control::model(&cfg);
     let api_key = authoritative_local_vision_api_key().unwrap_or_default();
     ensure_local_vlm_ready(&base_url, &model, Some(&api_key)).await?;
     let backend = LocalOpenAiVisionBackend::new(base_url, model)
@@ -42174,15 +42148,16 @@ impl SessionStore {
     ///
     /// `chat_room_messages.room_id` 外键负责消息级联，`trg_room_msg_cascade_beads`
     /// 负责衍生 bead 回收；`attachment_refs` 先按待删消息摘除，再对无引用文件"GC。
-    fn delete_chat_room(&mut self, room_id: &str) -> ApiResult<CascadeDeleteReport> {
+    fn delete_chat_room(&mut self, room_id: &str, revision: Option<&str>) -> ApiResult<CascadeDeleteReport> {
         let attachment_dir = attachment_store_dir();
-        self.delete_chat_room_with_attachment_dir(room_id, &attachment_dir)
+        self.delete_chat_room_with_attachment_dir(room_id, &attachment_dir, revision)
     }
 
     fn delete_chat_room_with_attachment_dir(
         &mut self,
         room_id: &str,
         attachment_dir: &Path,
+        revision: Option<&str>,
     ) -> ApiResult<CascadeDeleteReport> {
         // 系统室不可删除：承载 poll 定时任务投递与 Goal 阶段镜像。
         if is_scheduled_task_system_room(room_id) {
@@ -42237,6 +42212,7 @@ impl SessionStore {
             &message_ids,
             next_active_room_id,
             attachment_dir,
+            revision,
         )?;
         self.sync_state_after_sql_delete()?;
 
@@ -42306,15 +42282,16 @@ impl SessionStore {
     }
 
     /// /clear 命令：清空聊天室全部消息，连带删除衍生 beads 与附件引用；房间本身保留。
-    fn clear_chat_room_messages(&mut self, room_id: &str) -> ApiResult<CascadeDeleteReport> {
+    fn clear_chat_room_messages(&mut self, room_id: &str, revision: Option<&str>) -> ApiResult<CascadeDeleteReport> {
         let attachment_dir = attachment_store_dir();
-        self.clear_chat_room_messages_with_attachment_dir(room_id, &attachment_dir)
+        self.clear_chat_room_messages_with_attachment_dir(room_id, &attachment_dir, revision)
     }
 
     fn clear_chat_room_messages_with_attachment_dir(
         &mut self,
         room_id: &str,
         attachment_dir: &Path,
+        revision: Option<&str>,
     ) -> ApiResult<CascadeDeleteReport> {
         self.save()?;
         if !self
@@ -42345,7 +42322,7 @@ impl SessionStore {
             })
             .sum();
         let deleted_attachments =
-            clear_chat_room_messages_sqlite(&self.path, room_id, attachment_dir)?;
+            clear_chat_room_messages_sqlite(&self.path, room_id, attachment_dir, revision)?;
         self.sync_state_after_sql_delete()?;
         Ok(CascadeDeleteReport {
             target_kind: "chat-room-messages".to_string(),
@@ -42412,40 +42389,7 @@ impl SessionStore {
 
     /// REQ-WEB-SESSION-007：预览删除聊天室的影响范围，供前端确认弹窗使用。
     fn chat_room_impact(&self, room_id: &str) -> ApiResult<ChatRoomImpactResponse> {
-        let Some(room) = self.state.chat_rooms.iter().find(|r| r.id == room_id) else {
-            return Err(api_error(StatusCode::NOT_FOUND, "聊天室不存在"));
-        };
-        let message_ids = history_persistence::message_ids(&self.path, true, room_id)?;
-        let affected_messages = message_ids.len();
-        let persisted_messages = history_persistence::messages(&self.path, true, room_id)?;
-        let affected_attachments = persisted_messages.iter()
-            .flat_map(|message| message.attachments.iter())
-            .filter(|attachment| attachment_file_name_from_url(&attachment.url).is_some())
-            .count();
-        let affected_beads: usize = self
-            .state
-            .sessions
-            .iter()
-            .map(|session| {
-                session
-                    .memory_beads
-                    .iter()
-                    .filter(|b| {
-                        b.origin_table.as_deref() == Some("chat_room_messages")
-                            && b.origin_message_id
-                                .as_deref()
-                                .is_some_and(|id| message_ids.contains(id))
-                    })
-                    .count()
-            })
-            .sum();
-        Ok(ChatRoomImpactResponse {
-            room_id: room.id.clone(),
-            room_name: room.name.clone(),
-            affected_messages,
-            affected_beads,
-            affected_attachments,
-        })
+        chat_room_impact_at(&self.path, room_id)
     }
 
     fn chat_room_messages(
@@ -42555,9 +42499,15 @@ impl SessionStore {
         self.state.active_session_id=Some(session.id.clone());let summary=session.summary(true);
         self.state.sessions.push(session);self.save()?;Ok(summary)
     }
+    fn at_session_limit(&self) -> bool {
+        // 保留停用会话的原始消息，不挤占当前可配置的会话名额。
+        self.state.sessions.len() >= MAX_USER_SESSIONS
+            && self.state.sessions.iter().filter(|s| !s.is_retired()).count() >= MAX_USER_SESSIONS
+    }
+
     fn prepare_new_session(&self, payload: UpsertSessionRequest) -> ApiResult<PersistedSession> {
         validate_reasoning_effort(payload.reasoning_effort.as_deref())?;
-        if self.state.sessions.len() >= MAX_USER_SESSIONS {
+        if self.at_session_limit() {
             return Err(api_error(
                 StatusCode::BAD_REQUEST,
                 "最多只能保留 10 个自定义会话，请先删除不再使用的会话",
@@ -42570,7 +42520,7 @@ impl SessionStore {
         agent_session_backend::validate_session_input(&payload, &provider)?;
         if agent_session_backend::AgentSessionBackend::for_provider(&provider) != agent_session_backend::AgentSessionBackend::LlmHttp
             && payload.model.as_deref().is_none_or(|value| value.trim().is_empty()) {
-            return Err(api_error(StatusCode::BAD_REQUEST, "请输入 Devin CLI 账号实际可用的模型 ID。"));
+            return Err(api_error(StatusCode::BAD_REQUEST, "请选择订阅账号可用的模型。"));
         }
         let (base_url, endpoint) = custom_provider_urls(
             &provider,
@@ -42641,6 +42591,9 @@ impl SessionStore {
             .or_else(|| self.state.sessions.first())
             .cloned()
             .unwrap_or_else(seed_session);
+        if template.is_retired() {
+            return Err(api_error(StatusCode::BAD_REQUEST, "当前会话已停用，请先选择可用的模型会话再创建角色。"));
+        }
         let mut created = Vec::new();
         for role in normalized_roles {
             let session_id = format!("goal-{role}");
@@ -42652,7 +42605,7 @@ impl SessionStore {
             {
                 continue;
             }
-            if self.state.sessions.len() >= MAX_USER_SESSIONS {
+            if self.at_session_limit() {
                 return Err(api_error(
                     StatusCode::BAD_REQUEST,
                     "Goal role session bootstrap exceeds session capacity; delete unused sessions or bootstrap fewer roles.",
@@ -42867,7 +42820,10 @@ impl SessionStore {
         session_id: &str,
         payload: SessionForkRequest,
     ) -> ApiResult<SessionForkResponse> {
-        if self.state.sessions.len() >= MAX_USER_SESSIONS {
+        if self.find_session(session_id).is_some_and(PersistedSession::is_retired) {
+            return Err(api_error(StatusCode::BAD_REQUEST, "已停用的会话仅保留历史，无法分叉。请新建模型会话。"));
+        }
+        if self.at_session_limit() {
             return Err(api_error(
                 StatusCode::BAD_REQUEST,
                 "最多只能保留 10 个自定义会话，请先删除不再使用的会话",
@@ -51847,16 +51803,32 @@ fn gc_unreferenced_attachment_files(
     Ok(unpublished_deleted)
 }
 
+fn verify_chat_room_deletion(
+    tx: &rusqlite::Transaction<'_>,
+    path: &Path,
+    room_id: &str,
+    revision: Option<&str>,
+) -> ApiResult<()> {
+    if let Some(reviewed) = revision {
+        if chat_room_impact_snapshot(tx, path, room_id)?.clear_revision != reviewed {
+            return Err(api_error(StatusCode::CONFLICT, "聊天室内容已有变化，请重新核对后再删除"));
+        }
+    }
+    Ok(())
+}
+
 fn delete_chat_room_sqlite(
     path: &Path,
     room_id: &str,
     message_ids: &std::collections::BTreeSet<String>,
     next_active_room_id: Option<&str>,
     attachment_dir: &Path,
+    revision: Option<&str>,
 ) -> ApiResult<usize> {
     let mut connection = open_session_connection(path).map_err(sqlite_api_error)?;
     initialize_session_schema(&connection).map_err(sqlite_api_error)?;
     let tx = connection.transaction().map_err(sqlite_api_error)?;
+    verify_chat_room_deletion(&tx, path, room_id, revision)?;
     let attachment_file_names =
         attachment_file_names_for_message_ids(&tx, "chat_room_messages", message_ids)
             .map_err(sqlite_api_error)?;
@@ -51922,15 +51894,17 @@ fn delete_chat_room_message_sqlite(
     gc_unreferenced_attachment_files(&connection, attachment_dir, attachment_file_names)
 }
 
-/// /clear：删除指定聊天室的全部消息 + 附件引用，房间与其它表不受影响。
+/// /clear 同一事务清理消息、引用、衍生记忆、折叠记录和本聊待办，保留房间。
 fn clear_chat_room_messages_sqlite(
     path: &Path,
     room_id: &str,
     attachment_dir: &Path,
+    revision: Option<&str>,
 ) -> ApiResult<usize> {
     let mut connection = open_session_connection(path).map_err(sqlite_api_error)?;
     initialize_session_schema(&connection).map_err(sqlite_api_error)?;
     let tx = connection.transaction().map_err(sqlite_api_error)?;
+    verify_chat_room_deletion(&tx, path, room_id, revision)?;
     let ids: std::collections::BTreeSet<String> = {
         let mut statement = tx
             .prepare("SELECT id FROM chat_room_messages WHERE room_id=?1")
@@ -53697,9 +53671,12 @@ impl Serialize for AgentSessionDto {
             &self.model,
             Some(&self.reasoning_effort),
         );
-        let resolution_dto = if agent_session_backend::AgentSessionBackend::for_provider(&self.provider)==agent_session_backend::AgentSessionBackend::DevinAcp {
-            devin_acp::chat::reasoning_resolution(&self.model, &self.reasoning_effort)
-        } else if agent_session_backend::AgentSessionBackend::for_provider(&self.provider)==agent_session_backend::AgentSessionBackend::OpenaiSubscription {openai_subscription::reasoning(&self.model,&self.reasoning_effort)} else { ReasoningResolutionDto::from(&resolution) };
+        let resolution_dto = if agent_session_backend::AgentSessionBackend::for_provider(&self.provider)
+            == agent_session_backend::AgentSessionBackend::OpenaiSubscription {
+            openai_subscription::reasoning(&self.model, &self.reasoning_effort)
+        } else {
+            ReasoningResolutionDto::from(&resolution)
+        };
         let mut state = serializer.serialize_struct("AgentSessionDto", 18)?;
         state.serialize_field("id", &self.id)?;
         state.serialize_field("name", &self.name)?;
@@ -53713,11 +53690,7 @@ impl Serialize for AgentSessionDto {
         state.serialize_field("endpoint", &self.endpoint)?;
         state.serialize_field("reasoning_effort", &resolution_dto.requested)?;
         state.serialize_field("reasoning_resolution", &resolution_dto)?;
-        let key_status = if agent_session_backend::AgentSessionBackend::for_provider(&self.provider)
-            == agent_session_backend::AgentSessionBackend::DevinAcp {
-            devin_acp::diagnostics::key_label()
-        } else { self.api_key_status.clone() };
-        state.serialize_field("api_key_status", &key_status)?;
+        state.serialize_field("api_key_status", &self.api_key_status)?;
         state.serialize_field("selectable", &self.selectable)?;
         state.serialize_field("enabled", &self.enabled)?;
         state.serialize_field("system", &self.system)?;
@@ -53984,16 +53957,22 @@ struct PersistedSession {
 }
 
 impl PersistedSession {
+    fn is_retired(&self) -> bool {
+        use agent_session_backend::AgentSessionBackend as Backend;
+        Backend::for_saved(&self.provider, &session_model_settings_for(&self.id)) == Backend::Retired
+    }
+
     fn summary(&self, active: bool) -> SessionSummaryDto {
         self.summary_with_model_settings(active, session_model_settings_for(&self.id))
     }
 
     // 统一配置响应使用捕获的连接参数，不在DTO转换期间重读可变参数。
     fn summary_with_model_settings(&self, active: bool, settings: SessionModelLimitOverride) -> SessionSummaryDto {
+        let backend_kind = agent_session_backend::AgentSessionBackend::for_saved(&self.provider, &settings);
         let base_url = settings.base_url.or_else(|| self.base_url.clone());
         let endpoint = settings.endpoint.or_else(|| self.endpoint.clone());
         SessionSummaryDto {
-            backend_kind: agent_session_backend::AgentSessionBackend::for_provider(&self.provider),
+            backend_kind,
             id: self.id.clone(),
             name: self.name.clone(),
             display_name: session_display_name_for(
@@ -54017,14 +53996,15 @@ impl PersistedSession {
             .requested
             .as_str()
             .to_string(),
-            reasoning_resolution: if agent_session_backend::AgentSessionBackend::for_provider(&self.provider)==agent_session_backend::AgentSessionBackend::DevinAcp {
-                devin_acp::chat::reasoning_resolution(&self.model, &self.reasoning_effort)
-            } else if agent_session_backend::AgentSessionBackend::for_provider(&self.provider)==agent_session_backend::AgentSessionBackend::OpenaiSubscription {openai_subscription::reasoning(&self.model,&self.reasoning_effort)} else { ReasoningResolutionDto::from(&reasoning_resolution_for_session(
+            reasoning_resolution: if agent_session_backend::AgentSessionBackend::for_provider(&self.provider)
+                == agent_session_backend::AgentSessionBackend::OpenaiSubscription {
+                openai_subscription::reasoning(&self.model, &self.reasoning_effort)
+            } else { ReasoningResolutionDto::from(&reasoning_resolution_for_session(
                 &self.provider,
                 &self.model,
                 Some(&self.reasoning_effort),
             )) },
-            api_key_status: if agent_session_backend::AgentSessionBackend::for_provider(&self.provider) == agent_session_backend::AgentSessionBackend::DevinAcp { devin_acp::diagnostics::key_label() } else { api_key_configuration_status(&self.api_key_ref) },
+            api_key_status: api_key_configuration_status(&self.api_key_ref),
             memory_mode: memory_mode_for_session(&self.id),
             active,
             updated_at: self.updated_at,
@@ -54036,6 +54016,8 @@ impl PersistedSession {
     }
 
     fn to_agent_session_with_model_settings(&self, settings: SessionModelLimitOverride) -> AgentSessionDto {
+        use agent_session_backend::AgentSessionBackend as Backend;
+        let available = Backend::for_saved(&self.provider, &settings) != Backend::Retired;
         let base_url = settings.base_url.or_else(|| self.base_url.clone());
         let endpoint = settings.endpoint.or_else(|| self.endpoint.clone());
         AgentSessionDto {
@@ -54058,8 +54040,8 @@ impl PersistedSession {
             // 给出 canonical requested 与 legacy_fallback 证据。
             reasoning_effort: self.reasoning_effort.clone(),
             api_key_status: api_key_configuration_status(&self.api_key_ref),
-            selectable: true,
-            enabled: true,
+            selectable: available,
+            enabled: available,
             system: false,
             default_timeout_ms: 20_000,
             memory_beads: self.default_memory_beads(),
@@ -55264,6 +55246,8 @@ struct ChatRoomImpactResponse {
     affected_messages: usize,
     affected_beads: usize,
     affected_attachments: usize,
+    affected_todos: usize,
+    clear_revision: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -55729,6 +55713,7 @@ struct TaskScheduleCreateRequest {
 #[derive(Debug, Serialize)]
 struct TaskScheduleListResponse {
     generated_at: u64,
+    workspace_id: String,
     dev_open_permissions: bool,
     due_count: usize,
     tasks: Vec<ConfigScheduledTask>,
@@ -60512,10 +60497,8 @@ async fn api_computer_use_browser_health() -> Json<browser_bridge::BrowserBridge
 }
 
 async fn api_computer_use_capabilities() -> Json<ComputerUseCapabilitiesResponse> {
-    let showui_service = showui_service_status_with_message("ShowUI capability probe completed.");
-    let showui_port_reachable = local_port_listening(LOCAL_SHOWUI_PORT);
-    let showui_available =
-        showui_port_reachable && showui_service.enabled && !showui_service.disabled;
+    let router_config = active_vision_router_config();
+    let showui_available = vision_control::grounding_ready(&router_config).await;
     let browser_health = browser_bridge::health();
     let desktop_available = cfg!(windows);
     let desktop_status = if desktop_available {
@@ -60533,10 +60516,12 @@ async fn api_computer_use_capabilities() -> Json<ComputerUseCapabilitiesResponse
     } else {
         "skipped"
     };
-    let router_config = active_vision_router_config();
     let local_vlm_base_url = configured_local_vlm_base_url(&router_config);
-    let local_vlm_available =
-        router_config.local_vlm.enabled && local_vision_endpoint_reachable(&local_vlm_base_url);
+    let local_vlm_available = if vision_control::standard_grounding(&router_config) {
+        showui_available
+    } else {
+        router_config.local_vlm.enabled && local_vision_endpoint_reachable(&local_vlm_base_url)
+    };
     let remote_vlm_configured = router_config.remote_vlm.enabled
         && router_config.remote_vlm.providers.iter().any(|provider| {
             provider
@@ -60662,12 +60647,9 @@ async fn api_computer_use_capabilities() -> Json<ComputerUseCapabilitiesResponse
             available: showui_available,
             requires_model: true,
             reason: if showui_available {
-                "ShowUI 本地服务端口可达".to_string()
+                "ShowUI 健康检查和模型验证通过".to_string()
             } else {
-                format!(
-                    "ShowUI 服务不可用（port_reachable={}, service_running={}）",
-                    showui_port_reachable, showui_service.running
-                )
+                "ShowUI 定位尚未就绪，请在设置的视觉工具中检查模型及服务。".to_string()
             },
         },
         observations,
@@ -70219,6 +70201,46 @@ attach: last_assistant
     }
 
     #[test]
+    fn chat_room_delete_rejects_new_messages_edits_and_another_workspace() {
+        let temp = tempfile::tempdir().expect("临时工程");
+        let first = temp.path().join("a.sqlite3");
+        let other = temp.path().join("b.sqlite3");
+        for path in [&first, &other] {
+            let connection = super::open_session_connection(path).unwrap();
+            super::initialize_session_schema(&connection).unwrap();
+            connection.execute_batch(
+                "INSERT INTO chat_rooms (id,name,created_at,updated_at) VALUES ('r1','讨论',1,1);
+                 INSERT INTO chat_room_messages
+                     (room_id,id,author,role,target,content,kind,attachments_json,created_at)
+                     VALUES ('r1','m1','用户','user','a','初稿','text','[]',1);",
+            ).unwrap();
+        }
+        let preview = super::chat_room_impact_at(&first, "r1").unwrap();
+        let reviewed = Some(preview.clear_revision.as_str());
+        let conflict = axum::http::StatusCode::CONFLICT;
+        // 另一个工程的同名房间、相同消息，仍然不能沿用原来的删除确认。
+        let result = super::clear_chat_room_messages_sqlite(&other, "r1", temp.path(), reviewed);
+        assert_eq!(result.unwrap_err().0, conflict);
+        let connection = super::open_session_connection(&first).unwrap();
+        connection.execute("UPDATE chat_room_messages SET content='修订稿' WHERE id='m1'", []).unwrap();
+        let result = super::clear_chat_room_messages_sqlite(&first, "r1", temp.path(), reviewed);
+        assert_eq!(result.unwrap_err().0, conflict);
+        let updated = super::chat_room_impact_at(&first, "r1").unwrap();
+        assert_eq!(updated.affected_messages, 1);
+        connection.execute(
+            "INSERT INTO chat_room_messages
+                (room_id,id,author,role,target,content,kind,attachments_json,created_at)
+                VALUES ('r1','m2','助手','assistant','a','新回复','text','[]',2)", [],
+        ).unwrap();
+        let result = super::delete_chat_room_sqlite(
+            &first, "r1", &Default::default(), None, temp.path(), Some(&updated.clear_revision),
+        );
+        assert_eq!(result.unwrap_err().0, conflict);
+        assert_eq!(super::chat_room_impact_at(&first, "r1").unwrap().affected_messages, 2);
+        assert_eq!(super::chat_room_impact_at(&other, "r1").unwrap().affected_messages, 1);
+    }
+
+    #[test]
     fn cascade_delete_chat_room_removes_messages_and_derived_beads() {
         // REQ-WEB-SESSION-007 TDD：删 room 应连带删 room 消息 + "room 消息。
         // origin 的衍"beads；不应影响其"room 或其它来源的 beads（例"pin）。
@@ -70317,8 +70339,11 @@ attach: last_assistant
         assert_eq!(impact.affected_messages, 1);
         assert_eq!(impact.affected_beads, 1, "only the msg-a1-derived bead");
 
+        let conflict = store.delete_chat_room("room-a", Some("obsolete")).unwrap_err();
+        assert_eq!(conflict.0, axum::http::StatusCode::CONFLICT);
+        assert_eq!(store.state.chat_rooms.len(), 2);
         let report = store
-            .delete_chat_room("room-a")
+            .delete_chat_room("room-a", Some(&impact.clear_revision))
             .expect("cascade delete room-a");
         assert_eq!(report.deleted_rooms, 1);
         assert_eq!(report.deleted_messages, 1);
@@ -70448,7 +70473,7 @@ attach: last_assistant
         };
 
         let report = store
-            .delete_chat_room_with_attachment_dir("room-a", &attachment_dir)
+            .delete_chat_room_with_attachment_dir("room-a", &attachment_dir, None)
             .expect("delete room-a");
         assert_eq!(report.deleted_messages, 1);
         assert_eq!(report.deleted_beads, 1);
@@ -70625,9 +70650,33 @@ attach: last_assistant
             },
         };
 
+        store.save().expect("保存清空前的快照");
+        let preview = store.chat_room_impact("room-a").expect("核对删除范围");
+        assert_eq!(preview.affected_messages, 2);
+        assert_eq!(preview.affected_todos, 0);
+        assert_eq!(preview.affected_beads, 1);
+        assert_eq!(preview.affected_attachments, 2);
+        // 在预览与确认之间新增待办，旧确认不能清掉未展示的内容。
+        let insert_todo = super::open_session_connection(&db_path).expect("open sqlite");
+        insert_todo.execute(
+            "INSERT INTO chat_room_todos (room_id, session_id, todos_json, source, revision, updated_at)
+             VALUES ('room-a', 's1', ?1, 'manual', 1, 10)",
+            [r#"[{"status":"pending","content":"验收"}]"#],
+        ).expect("插入新待办");
+        drop(insert_todo);
+        let stale = store.clear_chat_room_messages_with_attachment_dir(
+            "room-a", &attachment_dir, Some(&preview.clear_revision),
+        );
+        assert_eq!(stale.unwrap_err().0, axum::http::StatusCode::CONFLICT);
+        assert!(unique_file.exists() && shared_file.exists());
+        let updated = store.chat_room_impact("room-a").expect("重新核对");
+        assert_ne!(updated.clear_revision, preview.clear_revision);
+        assert_eq!(updated.affected_messages, 2);
+        assert_eq!(updated.affected_todos, 1);
         let report = store
-            .clear_chat_room_messages_with_attachment_dir("room-a", &attachment_dir)
+            .clear_chat_room_messages_with_attachment_dir("room-a", &attachment_dir, Some(&updated.clear_revision))
             .expect("clear room-a messages");
+        assert_eq!(store.chat_room_impact("room-a").unwrap().affected_todos, 0);
         assert_eq!(report.deleted_messages, 2);
         assert_eq!(report.deleted_beads, 1);
         assert_eq!(report.deleted_rooms, 0);
@@ -70782,7 +70831,7 @@ attach: last_assistant
             },
         };
         let err = store
-            .delete_chat_room("ghost")
+            .delete_chat_room("ghost", None)
             .expect_err("missing chat room must 404");
         assert_eq!(err.0, axum::http::StatusCode::NOT_FOUND);
     }
@@ -71056,48 +71105,6 @@ attach: last_assistant
         let grant = super::session_grant_view_for("ws-ha01", Some(&agent.id), "write_file");
         assert!(!grant.session_authorized);
         assert!(!grant.session_confirmed_twice);
-    }
-
-    #[test]
-    fn devin_tool_guidance_respects_computer_use_capability() {
-        let _guard = config_test_guard();
-        let mut agent = context_test_agent();
-        agent.id = "ha01-devin-fixture".to_string();
-        agent.provider = "devin".to_string();
-        let mut config = super::WorkspaceConfig::default();
-        config.computer_use.enabled = true;
-        config.session_model_limits.insert(
-            agent.id.clone(),
-            super::SessionModelLimitOverride {
-                computer_use_enabled: Some(false),
-                ..Default::default()
-            },
-        );
-        let previous = std::mem::replace(
-            &mut *super::workspace_config().lock().expect("workspace config"),
-            config,
-        );
-
-        let without = super::agent_session_backend::tool_guidance(&agent).expect("devin guidance");
-        assert!(!without.contains("computer_use_perform"));
-        assert!(!without.contains("Computer or browser operation"));
-
-        super::workspace_config()
-            .lock()
-            .expect("workspace config")
-            .session_model_limits
-            .insert(
-                agent.id.clone(),
-                super::SessionModelLimitOverride {
-                    computer_use_enabled: Some(true),
-                    ..Default::default()
-                },
-            );
-        let with = super::agent_session_backend::tool_guidance(&agent).expect("devin guidance");
-        assert_eq!(with.matches("computer_use_perform").count(), 1);
-        assert!(with.contains("Computer or browser operation"));
-
-        *super::workspace_config().lock().expect("workspace config") = previous;
     }
 
     #[test]
@@ -78558,6 +78565,16 @@ attach: last_assistant
     }
 
     #[test]
+    fn local_service_stop_controls_are_independent() {
+        use super::{local_stop_roles, LocalServiceRole::{Chat, Showui, Uidetr}};
+        assert_eq!(local_stop_roles("stop-chat"), &[Chat]);
+        assert_eq!(local_stop_roles("stop-vision"), &[Uidetr, Showui]);
+        assert_eq!(local_stop_roles("off"), &[Chat, Uidetr, Showui]);
+        assert!(local_stop_roles("chat").is_empty());
+        assert!(local_stop_roles("unknown").is_empty());
+    }
+
+    #[test]
     fn mark_beads_superseded_writes_and_is_idempotent() {
         // D 巩固：标记 superseded 写入 memory_meta；重复标记不产生重复行（幂等）。
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -80704,7 +80721,7 @@ attach: last_assistant
         }
         // 已启用真实HTTP时，接纳快照失败必须在任何网络/工具调用前拒绝，不能静默降级。
         super::workspace_config().lock().unwrap().session_model_limits.entry("target-text".into())
-            .or_default().backend_kind = Some(super::agent_session_backend::AgentSessionBackend::DevinAcp);
+            .or_default().backend_kind = Some(super::agent_session_backend::AgentSessionBackend::OpenaiSubscription);
         for streamed in [false, true] {
             let payload = serde_json::from_value(serde_json::json!({"target_agent_ids":["target-text"],
                 "session_id":"target-text","chat_room_id":"shared-route-room-false","text":format!("拒绝快照失败-{streamed}")})).unwrap();
@@ -83958,7 +83975,11 @@ attach: last_assistant
             .nth(1)
             .and_then(|tail| tail.split("</nav>").next())
             .expect("快捷栏必须存在");
-        let fixed_dock = dock.split("<details").next().unwrap_or(dock);
+        let fixed_dock = [
+            dock.split("<details").next().unwrap_or(""),
+            dock.split("</details>").nth(1).unwrap_or(""),
+        ].concat();
+        assert!(fixed_dock.contains("data-window-target=\"project\""), "文件应能直接打开");
         assert!(
             fixed_dock.contains("data-window-target=\"settings\""),
             "设置必须位于固定快捷栏，不能只藏在更多菜单中"
@@ -84127,8 +84148,10 @@ attach: last_assistant
     fn web_frontend_chat_room_renders_visible_communication_bay_skin() {
         assert!(!WEB_INDEX_HTML.contains("<span>通信舱 / Communication Bay</span>"));
         assert!(WEB_INDEX_HTML.contains("data-bind=\"chat.current\""));
-        assert!(WEB_APP_JS.contains("function defaultIconUrlForSession(session)"));
-        assert!(WEB_APP_JS.contains("img.src = avatarPath ? avatarUrl(avatarPath) : defaultIconUrlForSession(session || member);"));
+        assert!(WEB_APP_JS.contains("function chatMemberAvatar(member)"));
+        assert!(WEB_APP_JS.contains("avatarForSession(sessionById(member.id) || member)"));
+        assert!(WEB_APP_JS.contains("chip.append(chatMemberAvatar(member))"));
+        assert!(WEB_APP_JS.contains("path === CoolzhuBrandAvatars.fallback"));
         assert!(
             WEB_STYLES_CSS.contains(".chat-workbench-window .chat-roster-chip.chip-channel::after")
         );
@@ -84331,8 +84354,8 @@ attach: last_assistant
         for token in [
             "icon.src = \"./assets/icons-wuxia/branch.svg\";",
             "icon.setAttribute(\"aria-hidden\", \"true\");",
-            "暂无可转交 Agent",
-            "启动或连接 Agent 后可在此转交",
+            "暂无可发送的会话",
+            "请先在模型设置中创建或启用会话。",
             "chat-roster-empty-copy",
         ] {
             assert!(roster_source.contains(token), "协作空态契约缺失：{token}");
@@ -84432,11 +84455,28 @@ attach: last_assistant
             "wuxiaIconElement(\"stop\"",
             "setWuxiaIconOnly(button, \"delete\"",
             "setWuxiaIconOnly(remove, \"stop\"",
-            "setWuxiaIconOnly(clear, \"stop\"",
             "setWuxiaIconOnly(close, \"stop\"",
         ] {
             assert!(WEB_APP_JS.contains(call), "动态武侠图标调用缺少覆盖：{call}");
         }
+        // 选择消息后直接展示三项操作，取消选择不应与移除附件或停止回复共用图标。
+        let references = WEB_APP_JS
+            .split_once("function renderComposerReferences()")
+            .and_then(|(_, tail)| tail.split_once("\nfunction "))
+            .map(|(body, _)| body)
+            .expect("缺少输入区的已选消息操作");
+        for (action, label) in [("reply", "引用回复"), ("handoff", "转交"), ("clear", "取消选择")] {
+            let start = format!("<button type=\"button\" data-reference-{action}");
+            let button = references.split_once(start.as_str())
+                .and_then(|(_, tail)| tail.split_once("</button>"))
+                .map(|(button, _)| button)
+                .unwrap_or_else(|| panic!("缺少消息操作按钮：{action}"));
+            assert_eq!(button.split_once('>').map(|(_, text)| text), Some(label));
+            if action == "handoff" {
+                assert!(button.contains("aria-haspopup=\"dialog\""));
+            }
+        }
+        assert!(!references.contains("setWuxiaIconOnly("));
         let icon_function_end = icon_function_start
             + WEB_APP_JS[icon_function_start..]
                 .find("function setWuxiaIconOnly")
@@ -85637,7 +85677,7 @@ attach: last_assistant
         }
 
         let send_start = WEB_APP_JS
-            .find("async function sendMessage({ replaceActive = false } = {})")
+            .find("async function sendMessage({ replaceActive = false, transcript = null } = {})")
             .expect("聊天室发送函数必须存在");
         let send_end = send_start
             + WEB_APP_JS[send_start..]
@@ -85900,9 +85940,9 @@ attach: last_assistant
             );
         }
         assert!(WEB_INDEX_HTML.contains("本地模型服务"));
-        assert!(WEB_INDEX_HTML.contains("视觉（UI-DETR/ShowUI）・本地文本推理"));
+        assert!(WEB_INDEX_HTML.contains("coolzhu-model · 本地文本推理"));
         assert!(!WEB_INDEX_HTML.contains("对话（Gemma）"));
-        assert!(WEB_APP_JS.contains("[\"chat\", \"本地文本推理\"]"));
+        assert!(WEB_APP_JS.contains("field(\"chat-info\").textContent = \"本地文本推理\""));
         assert!(WEB_APP_JS.contains("data-role=\"local-model-path\""));
         assert!(WEB_APP_JS.contains("/api/local-models/model-path"));
         assert!(WEB_APP_JS.contains("/api/local-models/pick-model-file"));
@@ -85976,7 +86016,7 @@ attach: last_assistant
             .find("async function openSelectedSession()")
             .expect("会话切换函数必须存在");
         let room_open_start = WEB_APP_JS
-            .find("async function openSelectedChatRoom()")
+            .find("async function openSelectedChatRoom(room)")
             .expect("聊天室切换函数必须存在");
         assert!(WEB_APP_JS[session_open_start..room_open_start]
             .contains("clearStaleApprovalForActiveScope();"));
@@ -87250,6 +87290,31 @@ attach: last_assistant
     }
 
     #[test]
+    fn web_frontend_schedule_review_excludes_new_or_modified_tasks() {
+        let task: super::ConfigScheduledTask = serde_json::from_str(
+            r#"{"id":"morning","target_session_id":"a","content":"check","run_at_ms":100}"#,
+        ).unwrap();
+        let review = super::ReviewedSchedules {
+            workspace_id: "current".into(),
+            tasks: vec![task.clone()],
+        };
+        assert!(review.contains("current", &task));
+        assert!(!review.contains("other", &task));
+        let mut changed = task.clone();
+        changed.permissions.push("full-access".into());
+        assert!(!review.contains("current", &changed));
+        changed = task.clone();
+        changed.chat_room_id = Some("another-room".into());
+        assert!(!review.contains("current", &changed));
+        changed = task.clone();
+        changed.run_at_ms += 1;
+        assert!(!review.contains("current", &changed));
+        changed = task;
+        changed.id = "new".into();
+        assert!(!review.contains("current", &changed));
+    }
+
+    #[test]
     fn web_frontend_task_authorization_window_is_slim_and_has_schedules() {
         assert!(WEB_INDEX_HTML.contains("data-role=\"task-schedule-section\""));
         assert!(WEB_INDEX_HTML.contains("data-role=\"task-schedule-session\""));
@@ -87393,8 +87458,7 @@ attach: last_assistant
     }
 
     #[test]
-    fn web_frontend_overview_card_can_toggle_showui_service() {
-        // Phase 7 T1：ShowUI 服务开关从 Agent 总览卡头部迁到「视觉实验」窗口 vision-command-rail 顶部；
+    fn web_frontend_routes_vision_controls_without_toggling_desktop_pet() {
         // 总览头部原位置改放当前工作区名展示（点击复制路径）。
         let top_region_start = WEB_INDEX_HTML
             .find("<section class=\"layout-top-region\"")
@@ -87407,7 +87471,7 @@ attach: last_assistant
         assert!(!overview_header.contains("data-role=\"showui-service-control\""));
         assert!(overview_header.contains("data-role=\"overview-workspace-name\""));
         assert!(overview_header.contains("data-role=\"overview-workspace-label\""));
-        // ShowUI 开关现位于视觉实验窗口操作列（vision-command-rail）顶部
+        // 视觉实验只保留管理入口，启停操作统一经过本地服务保护。
         let vision_rail = WEB_INDEX_HTML
             .find("class=\"vision-command-rail\"")
             .expect("vision command rail exists");
@@ -87416,33 +87480,20 @@ attach: last_assistant
             .expect("showui service control exists");
         assert!(vision_rail < showui_control);
         assert!(WEB_INDEX_HTML.contains("vision-showui-service-control"));
-        assert!(WEB_INDEX_HTML.contains("data-role=\"showui-service-toggle\""));
-        assert!(WEB_INDEX_HTML.contains("data-action=\"showui-service-toggle\""));
-        assert!(WEB_INDEX_HTML.contains("showui.serviceStatus"));
-        assert!(WEB_APP_JS.contains("/api/showui/service"));
-        assert!(WEB_APP_JS.contains("function refreshShowUiServiceStatus"));
-        assert!(WEB_APP_JS.contains("function toggleShowUiService"));
-        assert!(WEB_APP_JS.contains("const showUiServiceActive ="));
-        assert!(WEB_APP_JS.contains("available: status.available == null"));
-        assert!(WEB_APP_JS.contains("showUiServiceStatus.running && showUiServiceStatus.available"));
-        assert!(
-            WEB_APP_JS.contains("button.dataset.label = showUiServiceActive ? \"停止\" : \"启动\"")
-        );
-        assert!(WEB_APP_JS.contains("ShowUI 已停止"));
-        assert!(WEB_APP_JS.contains("ShowUI 外壳运行中，后端不可用"));
+        assert!(WEB_INDEX_HTML.contains("data-action=\"open-vision-tools\""));
+        assert!(!WEB_APP_JS.contains("/api/showui/service"));
+        assert!(WEB_APP_JS.contains("/api/local-models/switch"));
+        assert!(WEB_INDEX_HTML.contains("data-lm-toggle=\"showui\""));
+        assert!(WEB_INDEX_HTML.contains("data-lm-toggle=\"uidetr\""));
         // 工作区名展示：复用 /api/system/info 的 workspace，点击复制完整路径
         assert!(WEB_APP_JS.contains("function setOverviewWorkspaceName"));
         assert!(WEB_APP_JS.contains("function copyOverviewWorkspacePath"));
         assert!(WEB_STYLES_CSS.contains(".vision-showui-service-control"));
         assert!(WEB_STYLES_CSS.contains(".overview-workspace-name"));
-        assert!(WEB_STYLES_CSS.contains(".showui-service-toggle"));
-        assert!(WEB_MAIN_RS.contains("/api/showui/service"));
-        assert!(WEB_MAIN_RS.contains("ShowUiServiceRequest"));
+        assert!(!WEB_MAIN_RS.contains(&["get(api_showui_", "service)"].concat()));
         assert!(WEB_MAIN_RS.contains("start_showui_service"));
-        assert!(WEB_MAIN_RS.contains("stop_showui_service"));
         assert!(WEB_MAIN_RS.contains("terminate_showui_service_process"));
         assert!(WEB_MAIN_RS.contains("terminate_showui_service_process_with_messages"));
-        assert!(WEB_MAIN_RS.contains("ShowUI service stopped; web shell kept open."));
         assert!(WEB_MAIN_RS.contains("spawn_showui_exit_monitor"));
         assert!(WEB_MAIN_RS.contains("mark_showui_service_process_exited"));
         let mark_start = WEB_MAIN_RS
@@ -88583,7 +88634,7 @@ attach: last_assistant
     }
 
     #[test]
-    fn web_frontend_send_button_stops_active_model_stream() {
+    fn web_frontend_only_the_stop_button_interrupts_an_active_chat() {
         assert!(WEB_APP_JS.contains("let activeChatAbortController = null"));
         assert!(WEB_APP_JS.contains("let activeServerTurnId = null"));
         assert!(WEB_APP_JS.contains("async function interruptActiveChatTurn"));
@@ -88596,17 +88647,20 @@ attach: last_assistant
         assert!(WEB_APP_JS.contains("if (activeChatInterruptPromise)"));
         assert!(WEB_APP_JS.contains("function setSendButtonRunning"));
         assert!(WEB_APP_JS.contains("setSendButtonRunning(true)"));
-        assert!(WEB_APP_JS.contains("running ? \"中止本轮\" : button.dataset.label"));
-        assert!(WEB_APP_JS.contains(
-            "中止当前回复；服务端将停止后续模型轮次、工具派发与后续写回"
-        ));
+        assert!(WEB_INDEX_HTML.contains("data-action=\"stop-reply\""));
+        assert!(WEB_INDEX_HTML.contains("<textarea rows=\"1\""));
+        assert!(WEB_APP_JS.contains("button.disabled = running"));
+        assert!(WEB_APP_JS.contains("stop.hidden = !running"));
+        let submit = WEB_APP_JS.split("function submitComposer()").nth(1).unwrap().split("\n}").next().unwrap();
+        assert!(!submit.contains("interruptActiveChatTurn"));
+        assert!(submit.contains("activeChatAbortController"));
         assert!(!WEB_APP_JS.contains(
             "停止接收当前流式回复；不会伪装成已中断后端模型或工具运行"
         ));
-        assert!(WEB_APP_JS.contains("./assets/icons-wuxia/send.svg"));
-        assert!(WEB_APP_JS.contains("./assets/icons-wuxia/stop.svg"));
+        assert!(WEB_INDEX_HTML.contains("./assets/icons-wuxia/send.svg"));
+        assert!(WEB_APP_JS.contains("event.isComposing || composerComposing"));
         assert!(WEB_APP_JS.contains("signal: abortController.signal"));
-        assert!(WEB_APP_JS.contains("resetComposerSelection(input);"));
+        assert!(WEB_APP_JS.contains("resetComposerSelection(input, submission);"));
         assert!(WEB_APP_JS.contains("error?.name === \"AbortError\""));
         assert!(WEB_APP_JS.contains("server-interrupt-request-failed"));
     }
@@ -88622,12 +88676,12 @@ attach: last_assistant
         assert!(WEB_APP_JS.contains("activeChatTurnReadyResolve?.(turnId)"));
         assert!(WEB_APP_JS.contains("await activeChatStreamPromise.catch(() => null)"));
         assert!(WEB_APP_JS.contains("await interruptActiveChatTurn({"));
-        assert!(WEB_APP_JS.contains("reason: replaceActive ? \"replace\" : \"user\""));
+        assert!(WEB_APP_JS.contains("reason: \"replace\""));
         assert!(WEB_APP_JS.contains("if (activeChatInterruptPending && !activeServerTurnId)"));
-        assert!(WEB_APP_JS.contains("await sendMessage({ replaceActive: true })"));
+        assert!(WEB_APP_JS.contains("await sendMessage({ replaceActive: true, transcript })"));
         assert!(WEB_APP_JS.contains("activeChatLocalAbortReason = \"local-before-turn\""));
         assert!(WEB_APP_JS.contains("activeChatLocalAbortReason = \"server-interrupt-request-failed\""));
-        assert!(WEB_APP_JS.contains("./assets/icons-wuxia/stop.svg"));
+        assert!(WEB_APP_JS.contains("async function stopComposerReply()"));
     }
 
     #[test]
@@ -88675,9 +88729,9 @@ attach: last_assistant
         assert!(WEB_APP_JS.contains("role: message.role,"));
         assert!(WEB_APP_JS.contains("renderChatMessageText(content, message.content || \"\", {"));
         assert!(WEB_APP_JS.contains("renderChatMessageText(content, nextText, {"));
-        assert!(WEB_APP_JS.contains(
-            "if (shouldRenderCompletedMessage(message)) upsertMessage(message, { sessionId: scope.session_id });"
-        ));
+        assert!(WEB_APP_JS.contains("if (shouldRenderCompletedMessage(message)) upsertMessage(message, { sessionId: message.session_id || scope.session_id });"));
+        assert!(WEB_APP_JS.contains("sessionId = message.session_id"));
+        assert!(!WEB_APP_JS.contains("upsertMessage(message, { sessionId: activeSessionId })"));
         assert!(WEB_APP_JS.contains("else window.CoolzhuChatExperience?.intercept(message);"));
     }
 
@@ -89464,7 +89518,10 @@ attach: last_assistant
         assert!(WEB_APP_JS.contains("/api/attachments/upload"));
         assert!(WEB_APP_JS.contains("new FormData()"));
         assert!(WEB_APP_JS.contains("formData.append(\"file\""));
-        assert!(WEB_APP_JS.contains("await uploadComposerAttachments()"));
+        assert!(WEB_APP_JS.contains("await uploadComposerAttachments(submission, abortController.signal)"));
+        assert!(WEB_APP_JS.contains("formData.append(\"room_id\", submission.roomId)"));
+        assert!(WEB_APP_JS.contains("selected_message_ids: submission.references"));
+        assert!(WEB_APP_JS.contains("target_agent_ids: submission.targetIds"));
     }
 
     #[test]
@@ -89485,21 +89542,18 @@ attach: last_assistant
     }
 
     #[test]
-    fn web_frontend_workspace_switch_offers_authorize_and_devin_panel_is_aligned() {
+    fn web_frontend_workspace_switch_and_three_session_connections() {
         let experience = include_str!("chat_experience.js");
         assert!(experience.contains("授权此目录"));
         assert!(experience.contains("/api/tools/allowed-roots"));
         assert!(experience.contains("showWorkspaceError"));
         let model_settings = include_str!("model_settings.js");
-        assert!(model_settings.contains("data-ms-action=\"refresh-plugins\" class=\"ms-secondary\" aria-label=\"刷新可选插件工具\" title=\"刷新可选插件工具\">↻</button></legend>"));
-        assert!(model_settings.contains("缺少授权时本轮不执行。"));
-        let model_css = include_str!("model_settings.css");
-        for token in ["[data-ms=\"devin-plugin-tools\"] { display:grid", "[data-ms=\"devin-plugin-tools\"] label.ms-checkbox { display:flex", "[data-ms=\"devin-rebind-row\"] { display:flex"] {
-            assert!(model_css.contains(token), "Devin 区块对齐规则缺少：{token}");
+        for access in ["local", "api", "subscription"] {
+            assert!(model_settings.contains(&format!("data-ms-access=\"{access}\"")));
         }
-        let devin_auth = include_str!("devin_auth.js");
-        assert!(devin_auth.contains("正在核对 Devin 登录状态…"));
-        assert!(devin_auth.contains("requestController.abort(), 45000"));
+        assert_eq!(model_settings.matches("data-ms-access=\"").count(), 3);
+        assert!(!WEB_INDEX_HTML.contains("devin_"));
+        assert!(!model_settings.contains("/api/backends/devin"));
     }
 
     #[test]
@@ -89769,9 +89823,9 @@ attach: last_assistant
 
     #[test]
     fn realtime_full_stream_replaces_an_active_chat_without_dropping_the_new_turn() {
-        assert!(WEB_APP_JS.contains("async function sendMessage({ replaceActive = false } = {})"));
+        assert!(WEB_APP_JS.contains("async function sendMessage({ replaceActive = false, transcript = null } = {})"));
         assert!(WEB_APP_JS.contains("if (!replaceActive)"));
-        assert!(WEB_APP_JS.contains("await sendMessage({ replaceActive: true })"));
+        assert!(WEB_APP_JS.contains("await sendMessage({ replaceActive: true, transcript })"));
     }
 
     #[test]
@@ -89909,14 +89963,8 @@ attach: last_assistant
         assert!(tree_body.contains("new_kill_on_close()"));
         assert!(tree_body.contains(".assign(child)"));
 
-        let showui_start = WEB_MAIN_RS
-            .find("fn start_local_showui() -> (bool, String)")
-            .expect("ShowUI local starter exists");
-        let showui_end = WEB_MAIN_RS[showui_start..]
-            .find("fn local_models_status_response")
-            .map(|offset| showui_start + offset)
-            .expect("local status follows ShowUI starter");
-        let showui_body = &WEB_MAIN_RS[showui_start..showui_end];
+        let showui_body = include_str!("vision_control.rs");
+        assert!(showui_body.contains("spawn_detached(cmd, Showui)"));
         assert!(
             !showui_body.contains("\"-Background\""),
             "ShowUI must stay in the guarded launcher process instead of escaping via -Background"
@@ -89992,7 +90040,7 @@ attach: last_assistant
             .find(&["async fn api_local_models_", "switch("].concat())
             .expect("switch handler exists");
         let handler_end = WEB_MAIN_RS[handler_start..]
-            .find(&["Json(switch_local_", "models(&payload.mode))"].concat())
+            .find(&["Json(switch_local_", "models(&payload.mode, checked))"].concat())
             .map(|offset| handler_start + offset)
             .expect("handler calls switch_local_models");
         let body = &WEB_MAIN_RS[handler_start..handler_end];
@@ -90002,7 +90050,7 @@ attach: last_assistant
         // 注意：`body` 在**应用分支之前**就结束了（`handler_end` 正是该字符串的下标），
         // 因此这里必须从完整源码的相对位置取，不能拿 body 去找它。
         let apply_offset = WEB_MAIN_RS[handler_start..]
-            .find(&["Json(switch_local_", "models(&payload.mode))"].concat())
+            .find(&["Json(switch_local_", "models(&payload.mode, checked))"].concat())
             .expect("应用分支存在");
         assert!(
             refusal_offset < apply_offset,
@@ -90033,7 +90081,7 @@ attach: last_assistant
             .find(&["async fn api_local_models_", "switch("].concat())
             .expect("switch handler exists");
         let handler_end = WEB_MAIN_RS[handler_start..]
-            .find(&["Json(switch_local_", "models(&payload.mode))"].concat())
+            .find(&["Json(switch_local_", "models(&payload.mode, checked))"].concat())
             .map(|offset| handler_start + offset)
             .expect("handler calls switch_local_models");
         let body = &WEB_MAIN_RS[handler_start..handler_end];
@@ -90129,9 +90177,15 @@ attach: last_assistant
             .find(&["api::local_endpoint_", "drain("].concat())
             .expect("切换路径必须调用排空");
         let switch_call = WEB_MAIN_RS
-            .find(&["Json(switch_local_", "models(&payload.mode))"].concat())
+            .find(&["Json(switch_local_", "models(&payload.mode, checked))"].concat())
             .expect("切换调用存在");
         assert!(drain_call < switch_call, "排空闸门必须先于切换执行");
+        let check = WEB_MAIN_RS.find("launch.preflight().await").expect("启动前检查");
+        let drain = WEB_MAIN_RS.find("local_model_switch_drain_gate().await").unwrap();
+        assert!(check < drain && drain < switch_call);
+        let body = &WEB_MAIN_RS[check..switch_call];
+        assert!(!body.contains("stop_managed_local_service("));
+        assert!(!body.contains("release_local_model_roles("));
     }
 
     /// 每服务一个 Job Object：登记项被取出并丢弃时，内核按 Job 成员回收其进程树（不按 PID）。
@@ -93563,7 +93617,7 @@ attach: last_assistant
         {
             let mut store = super::session_store().lock().expect("session store");
             let err = store
-                .delete_chat_room(super::SCHEDULED_TASK_SYSTEM_ROOM_ID)
+                .delete_chat_room(super::SCHEDULED_TASK_SYSTEM_ROOM_ID, None)
                 .expect_err("系统室不可删除");
             assert_eq!(err.0, super::StatusCode::BAD_REQUEST);
             let still_present = store

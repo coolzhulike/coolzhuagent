@@ -113,3 +113,47 @@ test('工程键切换同样作废在途搜索作用域', async () => {
   await sleep(5);
   assert.deepEqual(ids(results), ['w3item']);
 });
+
+test('翻页只提交一次，失败保留已有内容，重试仍从失败的偏移量继续', async () => {
+  const more = elements['chat-history-more'];
+  const start = calls.length;
+  const first = experience.search();
+  calls[start].wait.resolve({total: 3, has_more: true, items: [item('p1', 1, '一'), item('p2', 2, '二')]});
+  await first;
+  const second = experience.search(true);
+  assert.equal(more.disabled, true);
+  await experience.search(true);
+  assert.equal(calls.length, start+2);
+  assert.match(calls[start+1].url, /offset=2&/);
+  calls[start+1].wait.reject(new Error('模拟超时'));
+  await second;
+  assert.deepEqual(ids(results), ['p1','p2']);
+  assert.equal(more.disabled, false);
+  assert.equal(more.textContent, '重试加载更多');
+  const retry = experience.search(true);
+  assert.equal(calls[start+2].url, calls[start+1].url);
+  calls[start+2].wait.resolve({total: 3, has_more: false, items: [item('p3', 3, '三')]});
+  await retry;
+  assert.deepEqual(ids(results), ['p1','p2','p3']);
+  assert.equal(more.hidden, true);
+});
+
+test('新搜索覆盖在途翻页，迟到失败不能改写计数与操作键', async () => {
+  const more = elements['chat-history-more'];
+  const start = calls.length;
+  const first = experience.search();
+  calls[start].wait.resolve({total: 2, has_more: true, items: [item('old', 1, '旧消息')]});
+  await first;
+  const pending = experience.search(true);
+  elements['chat-history-query'].value = '新';
+  const next = experience.search();
+  assert.equal(more.hidden, true);
+  assert.match(calls[start+2].url, /offset=0&/);
+  calls[start+2].wait.resolve({total: 1, has_more: false, items: [item('new', 1, '新消息')]});
+  await next;
+  calls[start+1].wait.reject(new Error('旧请求失败'));
+  await pending;
+  assert.deepEqual(ids(results), ['new']);
+  assert.equal(more.hidden, true);
+  assert.equal(elements['chat-history-count'].textContent, '1 条匹配记录');
+});

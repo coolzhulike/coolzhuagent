@@ -19,3 +19,36 @@
 
 .execution-panel .execution-avatar { width: 32px; height: 32px; flex: 0 0 32px; object-fit: contain; }
 .execution-panel .execution-source { flex: 1; align-self: center; }
+.execution-panel { container:execution-panel / inline-size; }
+.execution-panel [hidden] { display:none !important; }
+.execution-panel .execution-filters { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(125px,100%),1fr)); gap:7px; }
+.execution-panel .execution-filters select { width:100%; min-width:0; max-width:100%; font-size:13px; }
+.execution-panel .execution-filters .execution-clear { justify-self:end; font-size:13px; white-space:nowrap; }
+@container execution-panel (min-width:335px) {
+  .execution-panel .execution-filters:has(.execution-clear:not([hidden])) { grid-template-columns:repeat(2,minmax(0,1fr)) auto; }
+}
+@container execution-panel (max-width:334px) {
+  .execution-panel .execution-filters .execution-clear { grid-column:1 / -1; }
+}
+.execution-panel .execution-card header { align-items:center; flex-wrap:wrap; font-size:13px; }
+.execution-panel .execution-heading strong { font-size:15px; }
+.execution-panel .execution-heading small { font-size:13px; }
+.execution-panel .execution-details > footer { margin:0 0 10px; justify-content:space-between; }
+.execution-panel .execution-details h4, .execution-panel .execution-details pre { overflow-wrap:anywhere; }
+.execution-panel .execution-details summary { padding:7px 0; cursor:pointer; font-size:13px; }
+.execution-panel .execution-details details { margin-bottom:8px; }
+.execution-panel .execution-details pre { font-size:13px; line-height:1.55; background:#0d221c; border-radius:6px; padding:8px; }
+.execution-panel .execution-result { color:#c5decf; }
+body.ui-3d #chat-right-rail .execution-panel .execution-stop { margin-left:auto; color:#ffb6a2; background:#45271f; border:1px solid #ab705e; }
+body.ui-3d #chat-right-rail .execution-panel .execution-stop:enabled:hover { background:#692e21; border-color:#d99072; }
+body.ui-3d [data-role="schedules-panel"] .execution-panel { padding:0; overflow:visible; }
+body.ui-3d [data-role="schedules-panel"] .execution-panel p { font-size:13px; line-height:1.5; }
+body.ui-3d [data-role="schedules-panel"] .execution-panel .execution-card { border-color:#425e4e; background:#102b22; box-shadow:none; }
+body.ui-3d #chat-right-rail .execution-panel :is(.execution-card,.execution-details) p > span { color:#cde3d4; }
+@container execution-panel (max-width:230px) {
+  .execution-panel .execution-heading { display:grid; grid-template-columns:1fr auto; gap:4px; }
+  .execution-panel .execution-heading small { grid-row:2; }
+  .execution-panel .execution-heading button { grid-column:2; grid-row:1 / 3; }
+  .execution-panel .execution-card header b { flex:1 1 100%; }
+  .execution-panel .execution-card footer button { flex:1 1 100%; }
+}

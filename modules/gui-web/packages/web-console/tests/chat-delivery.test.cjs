@@ -26,6 +26,8 @@ function page() {
     activeSessionId: "S", activeChatRoomId: "B", activeChatAbortController: null, activeServerTurnId: null,
     chatRoomSwitchSerial: 0, chatRequestSerials: new Map(), chatHistorySync: null,
     actionButtons: new Map(), selectedMessageIds: new Set(), pendingFileAttachments: [],
+    activeComposerDraft: {key:"draft", attachments:[]}, composerDraftKey: () => "draft",
+    composerNotice:noop, clearComposerNotice:noop, DOMException,
     chatToolWindowId: "", getSelectedAgentIds: () => ["S"], agentTargetSelectionError: () => null,
     triggerComposerSignalWave: noop, setSendButtonRunning: noop, uploadComposerAttachments: async () => [],
     attachmentsFromText: () => [], resetComposerSelection: noop, clearChatStreamingMarkers: () => effects.push("clear"),
@@ -57,6 +59,7 @@ function page() {
   vm.runInContext(fs.readFileSync(delivery, "utf8"), ctx);
   for (const name of [
     "sendMessage", "streamChat", "handleChatStreamEvent", "refreshGoals",
+    "assertComposerSubmissionCurrent", "acceptComposerSubmission",
     "refreshActiveBeads", "loadSessionBeads",
     "sendMessageFallback", "shouldRenderCompletedMessage", "refreshChatCollaboration", "refreshFusionTasks", "projectRequestScope",
     "projectRequestScopeCurrent", "setActiveChatRoom", "chatViewScope", "refreshAfterChat", "reportChatDeliveryFailure",

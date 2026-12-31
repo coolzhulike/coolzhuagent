@@ -45,122 +45,236 @@
       return transport(url, captured, { ...init, headers: { "Content-Type": "application/json",
         "X-Coolzhu-Workspace-Id": scope.workspace, "X-Coolzhu-Configuration-Scope": scope.configuration } });
     }
+    const sourceNames = { session_tool: "会话工具", scheduled: "定时任务", goal_phase: "目标阶段" };
     const header = node("header", null, "execution-heading");
-    header.append(node("strong", "执行卷轴"), node("small", "子 Agent · 定时执行 · Goal 阶段"));
-    const refresh = node("button", "刷新"); refresh.type = "button"; header.append(refresh);
-    const filter = node("select"); filter.setAttribute("aria-label", "执行来源");
-    [["", "全部来源"], ["session_tool", "会话工具 / 子 Agent"], ["scheduled", "定时执行"], ["goal_phase", "Goal 阶段"]].forEach(([value, label]) => {
-      const option = node("option", label); option.value = value; filter.append(option);
-    });
+    const count = node("small");
+    const refresh = node("button", "刷新"); refresh.type = "button";
+    header.append(node("strong", "执行记录"), count, refresh);
+    const filters = node("div", null, "execution-filters");
+    function addFilter(label, all, values) {
+      const select = node("select");
+      select.setAttribute("aria-label", label);
+      for (const [value, name] of [["", all], ...Object.entries(values)]) {
+        const option = node("option", name);
+        option.value = value;
+        select.append(option);
+      }
+      filters.append(select);
+      select.onchange = () => { detailGeneration++; loadingDetail = false; renderList(); };
+      return select;
+    }
+    const source = addFilter("执行来源", "全部来源", sourceNames);
+    const state = addFilter("执行状态", "全部状态", labels);
+    const clear = node("button", "清除筛选", "execution-clear");
+    clear.type = "button";
+    clear.hidden = true;
+    clear.onclick = () => {
+      source.value = state.value = "";
+      detailGeneration++;
+      loadingDetail = false;
+      renderList();
+      source.focus({preventScroll:true});
+    };
+    filters.append(clear);
     const status = node("p", "", "execution-notice"); status.setAttribute("role", "status");
     const list = node("div", null, "execution-list");
     const details = node("section", null, "execution-details"); details.hidden = true;
-    root.replaceChildren(header, filter, status, list, details);
+    root.replaceChildren(header, filters, status, list, details);
     const field = (name, value) => { const p = node("p"); p.append(node("b", `${name}：`), node("span", value ?? "未提供")); return p; };
+    const scroller = root.closest?.('[data-role="schedules-panel"]') || root;
+    const stopping = new Set();
+    let records = [], listScroll = 0, returnButton = null, loadingDetail = false, listKey = null;
+    const phaseLabel = item => labels[item.status] || item.status;
+    function closeDetail() {
+      detailGeneration++;
+      loadingDetail = false;
+      selected = null;
+      details.hidden = true;
+      details.replaceChildren();
+      header.hidden = filters.hidden = list.hidden = false;
+      status.textContent = "";
+      scroller.scrollTop = listScroll;
+      returnButton?.focus({preventScroll:true});
+      returnButton = null;
+      void refreshList();
+    }
     function detail(item) {
-      const captured = snapshot(), detailVersion = ++detailGeneration;
-      const detailCurrent = () => current(captured) && detailVersion === detailGeneration && selected === item.spec.id;
-      selected = item.spec.id; details.hidden = false;
-      const close = node("button", "收起详情"); close.type = "button";
-      close.onclick = () => { detailGeneration++; selected = null; details.hidden = true; details.replaceChildren(); };
-      details.replaceChildren(close, node("h4", "执行详情"), field("执行 ID", item.spec.id),
+      const captured = snapshot();
+      const detailCurrent = () => current(captured) && selected === item.spec.id && details.contains(trace);
+      selected = item.spec.id;
+      header.hidden = filters.hidden = list.hidden = true;
+      details.hidden = false;
+      const controls = node("footer");
+      const close = node("button", "返回执行列表"); close.type = "button"; close.onclick = closeDetail;
+      const update = node("button", "刷新详情"); update.type = "button";
+      update.onclick = () => loadDetail(item.spec.id, update);
+      controls.append(close, update);
+      const meta = node("details");
+      meta.append(node("summary", "执行信息与模型用量"), field("执行 ID", item.spec.id),
         field("父执行", item.spec.parent_execution_id || item.spec.parent_run_id || "根执行"),
         field("房间", item.spec.room_id), field("来源", item.spec.source_id),
         field("截止", new Date(item.spec.deadline_ms).toLocaleString()),
-        node("pre", item.result || item.error || "尚无终态结果"));
+        node("pre", JSON.stringify(item.usage_attempts || [], null, 2)));
+      if (item.subtree) {
+        meta.append(node("h4", "本执行及后代汇总"),
+          field("后代执行数", item.subtree.descendant_count), field("去重请求数", item.subtree.usage_attempt_count),
+          field("输入 token", item.subtree.input_tokens ?? "用量未知"), field("输出 token", item.subtree.output_tokens ?? "用量未知"),
+          node("pre", JSON.stringify(item.subtree.execution_ids, null, 2)));
+      }
       const trace = node("button", "查看运行轨迹"); trace.type = "button";
       const run = item.run_id || item.spec.parent_run_id;
       trace.disabled = !run;
+      const output = node("pre"); output.hidden = true; output.setAttribute("aria-label", "真实运行轨迹");
       trace.onclick = async () => {
         trace.disabled = true;
         try {
-          // 服务端依据本执行冻结的真实run直接寻址，较旧运行无需扫描整个房间。
           const data = await request(`/api/executions/${encodeURIComponent(item.spec.id)}/trace`, captured);
           if (!detailCurrent()) return;
-          const found = data.runs?.find(r => r.run_id === run);
-          if (!found) throw new Error("本执行的真实运行轨迹尚不可用");
-          if (!detailCurrent()) return;
-          const pre = node("pre", JSON.stringify(found, null, 2));
-          pre.setAttribute("aria-label", "真实运行轨迹"); details.append(pre);
+          const found = data.runs?.find(row => row.run_id === run);
+          if (!found) throw new Error("本执行的运行轨迹尚不可用");
+          output.textContent = JSON.stringify(found, null, 2);
+          output.hidden = false;
+          status.textContent = "";
+          trace.textContent = "刷新运行轨迹";
+          output.scrollIntoView?.({block:"nearest"});
         } catch (error) { if (detailCurrent() && error.name !== "AbortError") status.textContent = error.message; }
         finally { if (detailCurrent()) trace.disabled = false; }
       };
-      details.append(trace, node("h4", "模型请求与真实用量"), node("pre", JSON.stringify(item.usage_attempts, null, 2)));
-      if (item.subtree) {
-        details.append(node("h4", "本执行及后代汇总"),
-          field("后代执行数", item.subtree.descendant_count),
-          field("去重请求数", item.subtree.usage_attempt_count),
-          field("输入 token", item.subtree.input_tokens ?? "用量未知"),
-          field("输出 token", item.subtree.output_tokens ?? "用量未知"),
-          node("pre", JSON.stringify(item.subtree.execution_ids, null, 2)));
+      details.replaceChildren(controls, node("h4", item.spec.summary || "执行详情"),
+        field("状态", phaseLabel(item)), field("模型 / 会话", `${item.spec.provider} · ${item.spec.model} / ${item.spec.session_id}`),
+        node("pre", item.result || item.error || "尚无终态结果"), meta, trace, output);
+      scroller.scrollTop = 0;
+      close.focus?.({preventScroll:true});
+    }
+    async function loadDetail(id, button) {
+      const captured = snapshot(), version = ++detailGeneration;
+      loadingDetail = true;
+      button.disabled = true;
+      try {
+        const value = await request(`/api/executions/${encodeURIComponent(id)}`, captured);
+        if (!current(captured) || version !== detailGeneration) return;
+        if (value.spec?.id !== id) throw new Error("执行信息已变化，请重新选择。");
+        if (!selected) {
+          listScroll = scroller.scrollTop;
+          returnButton = button;
+        }
+        status.textContent = "";
+        detail(value);
+      } catch (error) {
+        if (current(captured) && version === detailGeneration && error.name !== "AbortError") status.textContent = error.message;
+      } finally {
+        if (version === detailGeneration) loadingDetail = false;
+        button.disabled = false;
       }
     }
+    function renderList() {
+      const captured = snapshot();
+      const items = records.filter(item => (!source.value || item.spec.source === source.value)
+        && (!state.value || item.status === state.value));
+      clear.hidden = !source.value && !state.value;
+      count.textContent = source.value || state.value ? `显示 ${items.length} / ${records.length} 项` : `共 ${records.length} 项`;
+      // 轮询无变化时保留原卡片，避免正在选择的文字或按下的按钮被替换。
+      const rows = items.map(item => {
+        const spec = item.spec;
+        const preview = item.result || item.error || "";
+        return {
+          id: spec.id, source: spec.source, summary: spec.summary, status: item.status,
+          avatarUrl: options.getAvatar?.(spec) || window.CoolzhuBrandAvatars?.url(window.CoolzhuBrandAvatars.resolve(spec)),
+          model: `${spec.provider} · ${spec.model} / ${spec.session_id}`,
+          elapsed: item.elapsed_ms == null ? "尚未统计" : `${Math.floor(item.elapsed_ms / 1000)} 秒`,
+          usage: `输入 ${item.input_tokens ?? "未知"} · 输出 ${item.output_tokens ?? "未知"} token`,
+          attempts: item.usage_attempt_count, last: item.usage_attempts?.at(-1)?.status,
+          preview: preview.length > 180 ? `${preview.slice(0, 180)}…` : preview,
+          canCancel: item.can_cancel, pending: stopping.has(spec.id) || item.status === "cancel_requested",
+        };
+      });
+      const key = JSON.stringify([records.length > 0, rows]);
+      if (listKey === key) return;
+      const focused = list.contains?.(document.activeElement) ? document.activeElement : null;
+      const focusId = focused?.closest("article")?.dataset.executionId;
+      list.replaceChildren();
+      if (!items.length) list.append(node("p", records.length ? "没有符合筛选条件的执行记录。" : "当前工程暂无执行记录。", "execution-empty"));
+      for (const item of rows) {
+        const { id, avatarUrl, pending } = item;
+        const card = node("article", null, "execution-card");
+        card.dataset.state = item.status;
+        card.dataset.executionId = id;
+        const head = node("header");
+        if (avatarUrl) {
+          const avatar = node("img", null, "execution-avatar brand-avatar");
+          avatar.src = avatarUrl; avatar.alt = ""; avatar.setAttribute("aria-hidden", "true");
+          head.append(avatar);
+        }
+        head.append(node("span", sourceNames[item.source] || item.source, "execution-source"), node("b", phaseLabel(item)));
+        card.append(head, node("h4", item.summary || "执行任务"));
+        if (item.status === "running") {
+          card.append(field("进展", item.attempts
+            ? `已记录 ${item.attempts} 次请求${item.last ? " · " + (labels[item.last] || item.last) : ""}` : "等待模型请求回执"));
+        }
+        card.append(field("模型 / 会话", item.model), field("耗时", item.elapsed), field("用量", item.usage));
+        if (item.preview) card.append(node("p", item.preview, "execution-result"));
+        const actions = node("footer");
+        const show = node("button", "详情与轨迹"); show.type = "button";
+        show.onclick = () => { if (current(captured)) void loadDetail(id, show); };
+        actions.append(show);
+        let cancel;
+        if (item.canCancel) {
+          cancel = node("button", pending ? "正在停止" : "停止执行", "execution-stop");
+          cancel.type = "button";
+          cancel.disabled = pending;
+          cancel.onclick = async () => {
+            if (!current(captured) || stopping.has(id) || cancel.disabled) return;
+            stopping.add(id);
+            listKey = null;
+            cancel.disabled = true;
+            cancel.textContent = "正在停止";
+            try {
+              await request(`/api/executions/${encodeURIComponent(id)}/cancel`, captured, { method: "POST", body: "{}" });
+              if (current(captured)) status.textContent = "已请求停止，正在等待执行结果。";
+            } catch (error) {
+              if (current(captured) && error.name !== "AbortError") {
+                status.textContent = error.message;
+                stopping.delete(id);
+                renderList();
+              }
+            }
+          };
+          actions.append(cancel);
+        }
+        card.append(actions);
+        list.append(card);
+        if (focusId === id) (cancel && !cancel.disabled && focused.className === "execution-stop" ? cancel : show).focus({preventScroll:true});
+      }
+      listKey = key;
+    }
     async function refreshList() {
-      if (busy || root.hidden || document.hidden) return;
-      busy = true; const captured = snapshot();
+      if (busy || disposed || root.hidden || document.hidden || selected || loadingDetail) return;
+      busy = true;
+      const captured = snapshot();
       try {
         const data = await request("/api/executions", captured);
-        if (!current(captured)) return;
-        status.textContent = ""; list.replaceChildren();
-        const items = data.executions.filter(item => !filter.value || item.spec.source === filter.value);
-        if (!items.length) list.append(node("p", "当前工程暂无此类执行。已结束任务不会自动重放。", "execution-empty"));
-        items.forEach(item => {
-          const card = node("article", null, "execution-card"); card.dataset.state = item.status;
-          const head = node("header");
-          // 品牌按本次执行的真实模型解析；只用会话ID取自定义头像，不能用当前活动模型替代历史执行。
-          const avatarUrl = options.getAvatar?.(item.spec)
-            || window.CoolzhuBrandAvatars?.url(window.CoolzhuBrandAvatars.resolve(item.spec));
-          if (avatarUrl) {
-            const avatar = node("img", null, "execution-avatar brand-avatar");
-            avatar.src = avatarUrl; avatar.alt = ""; avatar.setAttribute("aria-hidden", "true");
-            head.append(avatar);
-          }
-          head.append(node("span", item.spec.source === "scheduled" ? "定时" : item.spec.source === "goal_phase" ? "Goal 阶段" : "子 Agent", "execution-source"), node("b", labels[item.status] || item.status));
-          card.append(head, node("h4", item.spec.summary || "执行任务"),
-            field("进展", item.status === "running"
-              ? (item.usage_attempt_count ? `已记录 ${item.usage_attempt_count} 次请求；最新状态 ${item.usage_attempts.at(-1).status}` : "已接纳，尚无模型请求回执")
-              : labels[item.status] || item.status),
-            field("模型 / 会话", `${item.spec.provider} · ${item.spec.model} / ${item.spec.session_id}`),
-            field("父任务", item.spec.parent_execution_id || item.spec.parent_run_id || "根执行"),
-            field("耗时", item.elapsed_ms == null ? "终止时刻未知" : `${Math.floor(item.elapsed_ms / 1000)} 秒`),
-            field("真实 token", `输入 ${item.input_tokens ?? "未知"} · 输出 ${item.output_tokens ?? "未知"}`));
-          const preview = item.result || item.error;
-          if (preview) card.append(node("p", preview.length > 180 ? `${preview.slice(0, 180)}…` : preview, "execution-result"));
-          const actions = node("footer"); const show = node("button", "详情与轨迹"); show.type = "button";
-          show.onclick = async () => {
-            if (!current(captured)) return;
-            const version = ++detailGeneration;
-            show.disabled = true;
-            try { const value = await request(`/api/executions/${encodeURIComponent(item.spec.id)}`, captured); if (current(captured) && version === detailGeneration) detail(value); }
-            catch (error) { if (current(captured) && version === detailGeneration && error.name !== "AbortError") status.textContent = error.message; }
-            finally { if (current(captured) && version === detailGeneration) show.disabled = false; }
-          };
-          actions.append(show);
-          if (item.can_cancel) {
-            const cancel = node("button", "停止执行"); cancel.type = "button";
-            cancel.disabled = item.status === "cancel_requested";
-            cancel.onclick = async () => {
-              if (!current(captured)) return;
-              cancel.disabled = true;
-              try { await request(`/api/executions/${encodeURIComponent(item.spec.id)}/cancel`, captured, { method: "POST", body: "{}" }); if (current(captured)) status.textContent = "已向实际执行器请求停止，等待终态回执。"; }
-              catch (error) { if (current(captured) && error.name !== "AbortError") { status.textContent = error.message; cancel.disabled = false; } }
-            };
-            actions.append(cancel);
-          }
-          card.append(actions); list.append(card);
-        });
+        if (!current(captured) || selected || loadingDetail) return;
+        records = data.executions;
+        for (const id of stopping) {
+          if (!records.some(item => item.spec.id === id && item.can_cancel)) stopping.delete(id);
+        }
+        if (!stopping.size) status.textContent = "";
+        renderList();
       } catch (error) { if (current(captured) && error.name !== "AbortError") status.textContent = error.message; }
       finally { if (current(captured)) busy = false; }
     }
     function invalidate() {
       generation++; detailGeneration++; controllers.forEach(controller => controller.abort()); controllers.clear();
       scopePromise = null; busy = false; selected = null; details.hidden = true;
+      records = []; returnButton = null; loadingDetail = false; stopping.clear(); count.textContent = "";
+      source.value = state.value = ""; clear.hidden = true; listKey = null;
+      header.hidden = filters.hidden = list.hidden = false;
       details.replaceChildren(); list.replaceChildren(); status.textContent = "";
     }
     const workspaceChanged = () => { invalidate(); queueMicrotask(refreshList); };
     window.addEventListener("coolzhu-workspace-changed", workspaceChanged);
     window.addEventListener("coolzhu-project-scope-changed", workspaceChanged);
-    refresh.onclick = refreshList; filter.onchange = refreshList;
+    refresh.onclick = refreshList;
     const observer = new MutationObserver(() => { if (!root.hidden) refreshList(); });
     observer.observe(root, { attributes: true, attributeFilter: ["hidden"] });
     timer = setInterval(refreshList, 3000); refreshList();
