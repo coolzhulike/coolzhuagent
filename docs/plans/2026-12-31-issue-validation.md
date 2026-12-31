@@ -85,3 +85,28 @@ python -B -X utf8 scripts/testing/memory_local_review.py --models tmp/models --b
 ### 跨轮回归中的夹具修复
 
 首次串行回归及一次独立复现均停在 `goal_command_gate_detects_exit_code`，手动终止这两个测试进程。命令启动前的 `verification_digest` 会递归读取用例工作目录，原测试传入整个系统临时目录，执行时限未覆盖此步骤。改用独立 `tempfile::tempdir()`，核对实际非零退出回执，沿用原执行时限。生产命令和摘要实现保持原状。针对性 8 项运行耗时 2.23 秒，重跑 Web 全量 1,697 项通过、6 项默认跳过，耗时 201.15 秒。
+
+## 5 · [#119](https://github.com/coolzhulike/coolzhuagent/issues/119) 隔离候选与人审工件
+
+[任务夹具](../../scripts/testing/harness_review/tasks.py)把开发和未见题分开。开发集含 2 道代码题与 2 道模拟界面题。验收集各 6 道，另有 1 道同名控件歧义题，只保留记录和成本。代码题用固定输入执行预定义纯函数并核对类型和值，界面题在内存中核对选中 ID 与动作次数。模型只能选 A/B/C，不能提交可执行程序或调用工具。所谓“仅经验”使用固定的人审经验示例，无实际用户历史和本次人工批准。
+
+[提案器](../../scripts/testing/harness_review/proposals.py)对开发集分别试验三个召回上限，再用同一模型为两组各选一个。唯一允许的变更是将 `recall.max_beads` 从 4 降为 1、2 或 3，保留强制规则。冻结后才构造未见题，逐题对照无经验基线、仅经验和对应分组候选。任何一题从两种对照中的成功变为失败都算回归。必须两组无回归、至少一组新增成功，才有人审资格。工件 7 天有效，可按提案 ID 撤销，校验夹具、来源版本、输入、结果、成本汇总及范围。离线一致性校验不能认证来源。实验没有审批签发或发布入口。
+
+[本地服务](../../scripts/testing/harness_review/provider.py)固定 [Qwen2.5 0.5B Instruct GGUF](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/tree/9217f5db79a29953eb74d5343926648285ec7e67) 的 Q4_K_M、llama.cpp b9637、CPU 4 线程、单路、2,048 上下文、种子 37、温度 0、最多生成 4 Token。仅连接临时本机回环端口，禁用代理、重定向和界面。Token 取本地服务返回的实际输入和输出计数，不按单价推算费用。计时覆盖推理、交互及独立校验，排除模型加载和工件落盘。
+
+| 对照 | 代码通过 | 模拟 UI 通过 | 请求数 | 实际 Token | 请求与校验累计 ms | 单次 P50 / P95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 开发题和两次参数提议 | — | — | 14 | 1,833 | 7,187.61 | 515.85 / 611.05 |
+| 无经验基线 | 2/6 | 2/6 | 13 | 1,686 | 6,181.34 | 465.16 / 538.51 |
+| 仅经验示例 | 1/6 | 1/6 | 13 | 1,954 | 7,095.15 | 535.98 / 633.77 |
+| 分组候选 | 1/6 | 2/6 | 13 | 1,851 | 6,655.86 | 516.03 / 647.04 |
+
+**结论为拒绝。** 两次独立提议均选了 3。`hold-c1` 的平方题从基线正确退化为选择立方，模拟界面组没有超越两种对照已成功的集合。39 次验收含 9 次通过、14 次代码失败、13 次点错控件和 3 次歧义。全程 53 次请求，输入 7,218、输出 106，实际合计 7,324 Token。整体 27,131.33 ms，纯校验约 2.25 ms。费用未知。受限小模型、短题和固定选项只用于可重复的隔离验证，不能外推实际工程收益。
+
+[可复核工件](evidence/2026-12-31-harness-proposals.json)只记录合成任务的有限结果和摘要。含失败和回归，无原始消息、模型文件或密钥。8 项门禁测试通过，工件离线核对为真，人审资格为假。以下在仓库根执行，`$server` 指向 llama-server 可执行文件，`$model` 指向固定 GGUF 文件。输出文件须使用新名称。
+
+```powershell
+python -B -X utf8 -m unittest -v scripts.testing.harness_review.test_proposals
+python -B -X utf8 -m scripts.testing.harness_review --server $server --model $model --output tmp/proposals.json
+python -B -X utf8 -c "import json,time,pathlib; from scripts.testing.harness_review.proposals import verify_report,reviewable; d=json.loads(pathlib.Path('docs/plans/evidence/2026-12-31-harness-proposals.json').read_text(encoding='utf8')); print(verify_report(d),reviewable(d,int(time.time())))"
+```
