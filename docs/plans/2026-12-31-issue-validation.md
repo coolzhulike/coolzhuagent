@@ -81,3 +81,7 @@ python -B -X utf8 scripts/testing/memory_local_review.py --models tmp/models --b
 ```powershell
 python -B -X utf8 scripts/testing/memory_local_review.py --models tmp/models --binary target/debug/examples/memory_review.exe --output tmp/pressure.json --repeats 10 --pressure
 ```
+
+### 跨轮回归中的夹具修复
+
+首次串行回归及一次独立复现均停在 `goal_command_gate_detects_exit_code`，手动终止这两个测试进程。命令启动前的 `verification_digest` 会递归读取用例工作目录，原测试传入整个系统临时目录，执行时限未覆盖此步骤。改用独立 `tempfile::tempdir()`，核对实际非零退出回执，沿用原执行时限。生产命令和摘要实现保持原状。针对性 8 项运行耗时 2.23 秒，重跑 Web 全量 1,697 项通过、6 项默认跳过，耗时 201.15 秒。

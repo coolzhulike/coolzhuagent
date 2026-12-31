@@ -63653,17 +63653,22 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn goal_command_gate_detects_exit_code() {
-        let cwd = std::env::temp_dir();
+        // 验证命令会遍历工作目录生成输入摘要。只扫描本用例的独立目录。
+        let fixture = tempfile::tempdir().expect("create isolated gate workspace");
+        let cwd = fixture.path();
         // exit 0 → 过门（Ok）
         assert!(
-            super::run_goal_gate_command("exit 0", &cwd, 30_000)
+            super::run_goal_gate_command("exit 0", cwd, 30_000)
                 .await
                 .is_ok(),
             "exit 0 should pass the command gate"
         );
         // 非零退出 → 未过门（Err，含失败证据）
-        let failure = super::run_goal_gate_command("exit 1", &cwd, 30_000).await;
-        assert!(failure.is_err(), "exit 1 should fail the command gate");
+        let failure = super::run_goal_gate_command("exit 1", cwd, 30_000).await;
+        assert!(
+            matches!(&failure, Err(message) if message.contains("失败（exit 1）")),
+            "exit 1 should return a nonzero exit receipt, got {failure:?}"
+        );
     }
 
     #[test]
