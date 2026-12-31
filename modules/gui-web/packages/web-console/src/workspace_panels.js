@@ -441,6 +441,24 @@ window.CoolzhuWorkspacePanels = (() => {
     if (call.verification?.verdict === "verified" && call.verification.expected !== "computer_use_goal") return "目标未验证";
     return verificationLabels.get(call.verification?.verdict) || "目标未验证";
   }
+  function appendComponents(row, manifest) {
+    if (manifest?.version !== 1 || !manifest.targets || !/^[0-9a-f]{64}$/.test(manifest.digest)) return;
+    const names = new Map([["system_prompt","系统提示"],["rules","规则"],["memory_policy","记忆策略"],
+      ["tool_guidance","工具指导"],["skills","技能目录"],["subagent","子任务配置"],["scripts","工具钩子"],["plugins","插件接口"]]);
+    const boundaries = new Map([["bounded_policy","限额可调"],["read_only","只读"],["review_required","需审核"]]);
+    for (const [agent, entries] of Object.entries(manifest.targets)) {
+      if (!Array.isArray(entries) || entries.length !== 8 ||
+          entries.some((item, i) => item?.component !== Array.from(names.keys())[i])) continue;
+      const details = element("details");
+      details.append(element("summary", "组件来源 · " + agent));
+      for (const item of entries) {
+        const id = item.state === "active" && /^[0-9a-f]{64}$/.test(item.digest) ? item.digest.slice(0, 12) :
+          item.state === "inactive" ? "未启用" : "来源不可核对";
+        details.append(element("small", [names.get(item.component), id, boundaries.get(item.boundary) || "只读"].join(" · ")));
+      }
+      row.append(details);
+    }
+  }
   function showExperienceReview(host, data, run, scope) {
     host.replaceChildren();
     if (data.status !== "suggested") {
@@ -574,6 +592,7 @@ window.CoolzhuWorkspacePanels = (() => {
           verdicts, new Date(run.created_at).toLocaleString("zh-CN")].filter(Boolean).join(" · ")));
         const stamp = policyLabel(run.harness_policy);
         if (stamp) row.append(element("small", stamp));
+        appendComponents(row, run.harness_components);
         row.append(element("small",`轮次 ${run.turn_id || "未记录"} · ${run.run_id}`));
         if (run.source_message_id) {
           const locate=element("button","定位本轮提问"); locate.type="button";

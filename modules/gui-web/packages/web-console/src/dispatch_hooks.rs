@@ -29,6 +29,7 @@ struct Events {
 struct AuthorizedHooks {
     workspace_id: String,
     runner: runtime::HookRunner,
+    config_digest: String,
 }
 
 fn grant_matches(value: Option<&str>, digest: &str) -> Result<bool, String> {
@@ -65,7 +66,7 @@ fn load(path: &Path, workspace: &Path, pre: Option<&str>, post: Option<&str>) ->
     if allow_pre { authorization=authorization.with_tool_requirement(runtime::HOOK_CAPABILITY_PRE_TOOL_USE,runtime::PermissionMode::DangerFullAccess); }
     if allow_post { authorization=authorization.with_tool_requirement(runtime::HOOK_CAPABILITY_POST_TOOL_USE,runtime::PermissionMode::DangerFullAccess); }
     tracing::info!(config_sha256=%digest,pre_authorized=allow_pre,post_authorized=allow_post,"工具hook配置已冻结；无独立授权的事件不会执行");
-    Ok(AuthorizedHooks { workspace_id:super::workspace_identity(&root),
+    Ok(AuthorizedHooks { workspace_id:super::workspace_identity(&root), config_digest:digest,
         runner:runtime::HookRunner::new(runtime::RuntimeHookConfig::new(config.hooks.pre,config.hooks.post)).with_authorization(authorization) })
 }
 
@@ -82,6 +83,12 @@ pub(super) fn initialize(workspace: &Path) -> Result<(), String> {
         None=>None,
     };
     CONFIG.set(loaded).map_err(|_|"hook配置已初始化，不能在运行轮次中替换授权".to_owned())
+}
+
+/// 返回启动时实际解析的配置摘要，命令与独立授权值不进入历史快照。
+pub(super) fn config_digest(workspace_id: &str) -> Option<&'static str> {
+    CONFIG.get()?.as_ref().filter(|c| c.workspace_id == workspace_id)
+        .map(|c| c.config_digest.as_str())
 }
 
 pub(super) fn runner(workspace_id: &str) -> runtime::HookRunner {

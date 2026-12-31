@@ -10,6 +10,7 @@ fn rollback(rev: i64, version: i64) -> Request {
         workspace_id: "ws".into(),
         expected_revision: rev,
         change: Change::Rollback(version),
+        source: None,
     }
 }
 

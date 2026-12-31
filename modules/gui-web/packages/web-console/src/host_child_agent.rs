@@ -136,6 +136,19 @@ impl HostModelSnapshot {
         })
     }
 
+    /// 仅读取已冻结的模型身份、预算与可用工具，绝不序列化 client、历史或凭据。
+    pub(super) fn profile_digest(&self) -> String {
+        let identity = |model: &ResolvedModel| {
+            crate::harness_components::digest(&(&model.agent.id, &model.agent.provider, &model.agent.model,
+                model.request.max_tokens, model.request.context_window, model.request.tools_enabled,
+                &model.request.reasoning_mode))
+        };
+        let mut choices = self.override_models.iter().map(identity).collect::<Vec<_>>();
+        choices.sort();
+        crate::harness_components::digest(&(identity(&self.parent_model), choices,
+            self.permission.as_str(), &self.parent_tools))
+    }
+
     fn choose_model(&self, requested: Option<&str>) -> Result<ResolvedModel, String> {
         let Some(requested) = requested else { return Ok(self.parent_model.clone()); };
         let candidates = std::iter::once(&self.parent_model)

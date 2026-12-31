@@ -101,7 +101,25 @@
 - `passed`、`exit_code`、`interrupted` 只来自上述检查。中断不能通过验收。执行成功但独立检查不符为 `goal_failed`。如有 `saved_artifact`，只说明宿主另存的工具结果与原始字节是否一致，不能提升主验收结论。审批、取消或超时优先于此记录。
 - 禁止回传文件名、参数、命令、进程输出、模型正文和审批内容。轨迹只读，不新增外部证据写入、取消或自动执行入口。
 
+### 运行组件清单
+
+聊天接纳时只记录当时已解析的组件来源。轨迹的 `runs[].harness_components` 返回 `version`、`digest`、`policy` 和按实际目标会话 ID 分组的 `targets`。未接入的历史、重复事件、缺组件、摘要不符或运行归属不符时为 `null`。每个目标固定八项，均提供组件名、变更边界、状态以及可用时的 SHA-256。只记录来源摘要，不复制私有提示、命令、密钥或文件路径。接纳记录不表示后续一定使用，不替代执行时的撤权与时效检查。
+
+| 组件 | 摘要取材 | 变更边界 |
+| --- | --- | --- |
+| `system_prompt`、`tool_guidance` | 系统提示模板与身份输入、宿主工具指导和实际工具定义 | `read_only` |
+| `rules`、`skills` | 生效规则版本及来源、已启用技能的模型目录 | `review_required` |
+| `memory_policy` | 记忆模式、历史及召回预算、接纳策略 | `bounded_policy`，沿用下方三项参数 |
+| `subagent`、`scripts`、`plugins` | 冻结的模型与子任务能力、启动时工具钩子、已接纳插件工具接口 | `review_required` |
+
+`active` 为有来源依据，`inactive` 为该项未启用，`unavailable` 表示宿主缺少证据。状态不作为权限依据。技能记录目录元数据，插件记录已暴露接口，均不承诺整个目录的文件完整性。
+
+`GET /api/harness/components/diff` 接收 `workspace_id`、`room_id`、`agent_id`、`from_run_id`、`to_run_id`。只比较当前工程同房间、同主会话的同一执行目标，返回八项的前后摘要及 `same`、`changed`、`unknown`。归属不符或清单无法验证返回 409。只读查询不构建新快照。
+
 ### 策略版本
+
+在预览、发布或回滚原有策略时，可选的 `source` 对象包含 `room_id`、`run_id`、`agent_id`、`digest` 和 `component`。只能引用同一工程、当前策略下完整可核对的 `memory_policy` 来源，缺失、未知、篡改、回退或版本不符返回 409。旧客户端不传该对象时保持原有语义。该关联只复核历史来源，不能授权更改其他组件。
+
 
 `GET /api/harness/policy` 返回当前工程的快照，可加 `workspace_id` 校验工程，或加 `revision` 读取历史。0 为内建基线。聊天接纳时固定策略并在同一事务登记版本和来源。`GET /api/sessions/{session_id}/context-preview` 可查看当前 `runtime_snapshot.harness_policy`。历史运行按轨迹中的版本核对。
 

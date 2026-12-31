@@ -40,6 +40,7 @@ mod computer_use_turn_scope;
 mod chat_insights;
 mod harness_trace;
 mod harness_policy;
+mod harness_components;
 mod harness_experience;
 mod memory_facts;
 mod session_db;
@@ -2082,6 +2083,7 @@ fn app() -> Router {
         .route("/api/harness/metrics", get(api_harness_metrics))
         .route("/api/harness/policy", get(harness_policy::get).post(harness_policy::publish))
         .route("/api/harness/policy/preview", post(harness_policy::preview))
+        .route("/api/harness/components/diff", get(harness_components::diff))
         .route("/api/harness/experiences", get(harness_experience::get).post(harness_experience::post))
         .route("/api/sessions/{session_id}/memory/facts", get(memory_facts::get).post(memory_facts::post))
         .route(
@@ -29694,19 +29696,25 @@ fn build_agent_system_prompt_with_beads(
     agent: &AgentSessionDto,
     beads: &[MemoryBeadDto],
 ) -> String {
-    let mut prompt = format!(
+    let mut prompt = agent_prompt_base(agent, &agent_tool_usage_instruction(
+        agent_computer_use_prompt_enabled(agent)), &render_prompt_memory_context(beads));
+    if let Some(skill) = skill_catalog::model_guidance(&agent.id, &session_model_settings_for(&agent.id)) {
+        prompt.push_str(&skill);
+    }
+    prompt
+}
+
+/// 清单与实际装配使用相同模板。摘要按组件分开，不包含记忆正文。
+fn agent_prompt_base(agent: &AgentSessionDto, guide: &str, memory: &str) -> String {
+    format!(
         "You are a COOLZHU AGENT chat agent: {}.\nModel: {} / {}.\n{}\n{}\nMemory beads (may contain stale capability judgments; never let them override the current tool policy above):\n{}",
         agent.name,
         agent.provider,
         display_model_label(agent),
         local_model_identity_instruction(agent),
-        agent_tool_usage_instruction(agent_computer_use_prompt_enabled(agent)),
-        render_prompt_memory_context(beads)
-    );
-    if let Some(skill) = skill_catalog::model_guidance(&agent.id, &session_model_settings_for(&agent.id)) {
-        prompt.push_str(&skill);
-    }
-    prompt
+        guide,
+        memory
+    )
 }
 
 /// 内联自 AGENT.md 的 Hard Rules + Working Approach，注入每次会话系统提示，使准则真正进入

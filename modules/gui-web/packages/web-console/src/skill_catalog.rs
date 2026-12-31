@@ -434,8 +434,32 @@ pub(super) fn model_guidance(session: &str, settings: &SessionModelLimitOverride
     guidance(&active_workspace_path(), session)
 }
 
+/// 只核对模型实际可见的目录。选中项丢失或配置损坏不能当成“未启用”。
+pub(super) fn guidance_digest(session: &str, settings: &SessionModelLimitOverride) -> Result<Option<String>, ()> {
+    if !session_allows_skills(settings) {return Ok(None);}
+    let workspace = active_workspace_path();
+    let bytes = match std::fs::read(state_path(&workspace)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let mut state: BTreeMap<String, Vec<String>> = serde_json::from_slice(&bytes).map_err(|_| ())?;
+    let enabled = state.remove(session).unwrap_or_default();
+    if enabled.is_empty() {return Ok(None);}
+    let catalog = entries(&workspace, session);
+    let selected = catalog["skills"].as_array().ok_or(())?.iter()
+        .filter(|row| row["selected"] == true).filter_map(|row| row["id"].as_str()).collect::<Vec<_>>();
+    if selected.len()!=enabled.len() || selected.iter().any(|id| !enabled.iter().any(|v|v==id)) {
+        return Err(());
+    }
+    render_guidance(&catalog).map(|text|Some(crate::harness_components::digest(&text))).ok_or(())
+}
+
 fn guidance(workspace: &Path, session: &str) -> Option<String> {
-    let catalog = entries(workspace, session);
+    render_guidance(&entries(workspace, session))
+}
+
+fn render_guidance(catalog: &JsonValue) -> Option<String> {
     let rows = catalog["skills"]
         .as_array()?
         .iter()

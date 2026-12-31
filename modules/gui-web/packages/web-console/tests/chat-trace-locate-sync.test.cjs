@@ -423,3 +423,27 @@ test("普通工具只展示独立验收范围，未知取消和结果落盘均�
   assert.match(text,/审批关联 dsh/);
   assert.doesNotMatch(text,/目标已验证|查阅经验|PRIVATE/);
 });
+
+test("运行清单仅展示已知组件的摘要和审核范围，旧运行或缺项不补造",async () => {
+  for (const intact of [true,false]) {
+    const data = harnessRun("verified");
+    const entries = ["system_prompt","rules","memory_policy","tool_guidance","skills","subagent","scripts","plugins"]
+      .map(component => ({component, state:"active", digest:"b".repeat(64),boundary:"read_only",raw:"PRIVATE"}));
+    entries[2].boundary = "bounded_policy";
+    entries[6].boundary = "review_required";
+    entries[6].state = "inactive";
+    entries[7].state = "unavailable";
+    if (!intact) entries.pop();
+    data.runs[0].harness_components = {version:1, digest:"a".repeat(64), targets:{"agent-a":entries}};
+    const fixture = makeTraceFixture(async () => data);
+    await fixture.button("reply-h").click();
+    const text = fixture.items.querySelector(".chat-trace-entry").textContent;
+    if (intact) {
+      assert.match(text,/组件来源 · agent-a/);
+      assert.match(text,/记忆策略 · b{12} · 限额可调/);
+      assert.match(text,/工具钩子 · 未启用 · 需审核/);
+      assert.match(text,/插件接口 · 来源不可核对/);
+    } else assert.doesNotMatch(text,/组件来源/);
+    assert.doesNotMatch(text,/PRIVATE|b{13}/);
+  }
+});
