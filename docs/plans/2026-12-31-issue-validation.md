@@ -110,3 +110,25 @@ python -B -X utf8 -m unittest -v scripts.testing.harness_review.test_proposals
 python -B -X utf8 -m scripts.testing.harness_review --server $server --model $model --output tmp/proposals.json
 python -B -X utf8 -c "import json,time,pathlib; from scripts.testing.harness_review.proposals import verify_report,reviewable; d=json.loads(pathlib.Path('docs/plans/evidence/2026-12-31-harness-proposals.json').read_text(encoding='utf8')); print(verify_report(d),reviewable(d,int(time.time())))"
 ```
+
+## 6 · [#120](https://github.com/coolzhulike/coolzhuagent/issues/120) 根账本与增试
+
+[独立账本](../../scripts/testing/harness_review/ledger.py)用同一把锁控制父运行和全部子运行的预留、投递点、结算及取消。每题一个根，采用单调时钟，60 秒、3 次尝试、3 次调用、最大深度 2、并行 1、6,144 Token。夹具每次尝试只发一个请求，按模型上下文上限预留 2,048，按服务回执结算。未投递不产生费用收据，投递后迟到仍计量。金额有硬上限且无法确认上界时拒绝启动。未设置金额上限时保留未知，不计成已知的零。
+
+[对照](../../scripts/testing/harness_review/comparison.py)复用第五轮任务、模型和校验器。重新执行候选生成及验证，失败候选作为冻结实验输入，不能发布。固定组最多试 2 次，自适应组最多试 3 次。简单题与歧义题只试 1 次。只有复杂题有新的、能重算的失败证据，且操作无副作用或明确获准幂等时才能增试。重复证据、投递未知、终止、取消、余额不足都停止。按轮次和题号交替先后次序，共 3 遍。每遍 12 题计成功率、另 1 道歧义题计入成本和延时。
+
+| 组别 | 成功次数 | 仅答题调用 / Token | 含准备调用 / Token | 含准备总时长 ms | 单题 P50 / P95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 固定 | 15/36 | 63 / 9,372 | 116 / 16,696 | 62,496.78 | 1,014.42 / 1,343.31 |
+| 按证据增试 | 21/36 | 72 / 10,755 | 125 / 18,079 | 67,758.36 | 1,100.59 / 1,996.80 |
+
+两组各计入同一次准备的 53 次请求、7,324 Token，单题计时从建根账本到最后结算，涵盖所有失败、查询和验证。实际只运行一次准备，整个对照 188 次调用、输入 27,075 和输出 376，共 27,451 Token，103,775.83 ms。服务未返回费用。准备阶段 53 项的选择、输入摘要、用量和结果与第五轮一致。再次运行时延会有变化。
+
+**结论为暂缓。** 每遍额外解决左侧去空白、保序去重两道题，简单题两组均只请求一次。增试组多发 9 次请求，多用 1,383 Token，单题 P95 增加约 653 ms。模拟预览按钮仍未选对。重复三遍的 36 次计分仅来自 12 道独立题，三选一的排除效应也可能放大收益。上游提案被拒、费用未知且成本和延迟上升，正式任务循环、时限及重试均未改动。没有新增灰度开关。
+
+[对照记录](evidence/2026-12-31-retry-results.json)按根任务保存逐次选择、父子关联、验证摘要、失败、实际用量和时间。`fields` 解释每个 `attempts` 数组的列序，完整原始记录由下列命令本地生成。核对 78 个根、135 次答题调用以及共享准备，逐次按合同重算结果并对账。9 项账本及对照测试覆盖并发争用、金额未知、取消前后投递、迟到清理、重复结算、退化与样本缺失。加上提案测试共 17 项，Python 3.11 和 3.14 均通过。已接入 S0，无需在 CI 下载模型。
+
+```powershell
+python -B -X utf8 -m unittest -v scripts.testing.harness_review.test_proposals scripts.testing.harness_review.test_ledger
+python -B -X utf8 -m scripts.testing.harness_review.comparison --server $server --model $model --output tmp/comparison.json --repeats 3
+```
