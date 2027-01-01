@@ -241,7 +241,7 @@ impl Local {
         }
         if me.role == "agent"
             || (draft.kind == Kind::Notice && me.role != "owner")
-            || (draft.kind == Kind::AskGroup && group.direct)
+            || (matches!(draft.kind, Kind::AskGroup | Kind::AskSummary) && group.direct)
             || draft.recipients.iter().any(|a| {
                 !group
                     .members

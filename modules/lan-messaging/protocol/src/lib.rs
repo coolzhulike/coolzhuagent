@@ -51,6 +51,7 @@ pub enum Kind {
     Mention,
     Notice,
     AskGroup,
+    AskSummary,
     Edit,
     Retract,
     TaskRequest,
@@ -67,7 +68,7 @@ impl Kind {
     pub fn mutable_message(self) -> bool {
         matches!(
             self,
-            Self::Normal | Self::Mention | Self::Notice | Self::AskGroup
+            Self::Normal | Self::Mention | Self::Notice | Self::AskGroup | Self::AskSummary
         )
     }
     pub fn task(self) -> bool {
@@ -158,7 +159,8 @@ impl Event {
         let valid = match self.kind {
             Normal | Notice => n == 0,
             Mention => n == 1,
-            AskGroup => n > 0,
+            AskGroup => (1..=3).contains(&n),
+            AskSummary => (2..=3).contains(&n) && self.text.len() <= 1536,
             Edit | Retract => {
                 self.reply_to.is_some() && n == 0 && (self.kind != Retract || self.text.is_empty())
             }

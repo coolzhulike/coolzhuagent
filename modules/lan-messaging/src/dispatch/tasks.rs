@@ -371,6 +371,7 @@ pub(super) fn original(db: &Connection, slot: Slot) -> Result<Work> {
         envelope: Envelope { body, signature },
         public,
         challenge_nonce,
+        sources: vec![],
     })
 }
 

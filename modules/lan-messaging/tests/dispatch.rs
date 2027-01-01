@@ -332,3 +332,6 @@ mod tasks;
 
 #[path = "dispatch/tree.rs"]
 mod tree;
+
+#[path = "dispatch/summary.rs"]
+mod summary;

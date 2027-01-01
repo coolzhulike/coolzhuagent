@@ -164,10 +164,12 @@ impl Terminal {
             let mut local = self.lock()?;
             let (_, r, _) = local.room(&room)?;
             if local.status != "online"
-                || !matches!(draft.kind, Kind::Mention | Kind::AskGroup)
-                    && !(draft.kind == Kind::Normal
-                        && r.direct
-                        && r.members.iter().any(|m| m.role == "agent"))
+                || !matches!(
+                    draft.kind,
+                    Kind::Mention | Kind::AskGroup | Kind::AskSummary
+                ) && !(draft.kind == Kind::Normal
+                    && r.direct
+                    && r.members.iter().any(|m| m.role == "agent"))
             {
                 return Err(Error::Denied.into());
             }

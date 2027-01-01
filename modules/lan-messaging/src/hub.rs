@@ -82,7 +82,9 @@ impl RoomPolicy for Writer<'_> {
         if e.kind == Kind::Notice && self.grant.role != "owner" {
             return Err(Error::Denied);
         }
-        if (self.grant.direct || e.recipients.len() > 3) && e.kind == Kind::AskGroup {
+        if (self.grant.direct || e.recipients.len() > 3)
+            && matches!(e.kind, Kind::AskGroup | Kind::AskSummary)
+        {
             return Err(Error::Invalid);
         }
         // 任务与 AI 输出必须经专门接纳层。仅有群成员身份不允许直接写入。

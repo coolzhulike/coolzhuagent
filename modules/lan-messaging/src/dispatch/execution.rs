@@ -93,6 +93,8 @@ pub struct Work {
     pub public: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub challenge_nonce: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<Source>,
 }
 impl Work {
     pub fn fingerprint(&self) -> Result<String> {
@@ -114,6 +116,9 @@ impl Work {
             || !id(&slot.target)
             || slot.expires_ms <= slot.created_ms
             || slot.expires_ms > slot.created_ms.saturating_add(TASK_MS)
+            || (slot.role != Role::Summary && !self.sources.is_empty())
+            || (slot.role != Role::Task && self.challenge_nonce.is_some())
+            || (slot.role != Role::Task && slot.task.is_some())
             || config.stop
         {
             return Err(Error::Denied);
@@ -135,9 +140,12 @@ impl Work {
                 }
                 tasks::prompt(&e)?;
             }
+            Role::Summary => {
+                self.summary_input(&e)?;
+            }
             Role::Reply
                 if e.kind == Kind::Normal
-                    || (matches!(e.kind, Kind::Mention | Kind::AskGroup)
+                    || (matches!(e.kind, Kind::Mention | Kind::AskGroup | Kind::AskSummary)
                         && e.recipients.iter().any(|id| id == actor)) => {}
             _ => return Err(Error::Denied),
         }
@@ -231,6 +239,7 @@ pub(super) fn original(db: &Connection, slot: Slot) -> Result<Work> {
         .optional()?
         .ok_or(Error::Missing)?;
     Ok(Work {
+        sources: summary::material(db, &slot)?,
         slot,
         envelope: Envelope { body, signature },
         public,
@@ -258,6 +267,11 @@ pub(super) fn authorized(db: &Connection, slot: &Slot, now: i64) -> Result<bool>
         params![slot.room, slot.epoch, slot.sender, slot.host, slot.target],
         |r| r.get(0),
     )?;
+    if slot.role!=Role::Task && db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE room=?1 AND original=?2 AND kind IN ('edit','retract'))",
+        params![slot.room,slot.message],|r|r.get::<_,bool>(0))? {
+        return Ok(false)
+    }
     Ok(same
         && host.online
         && host.generation == slot.generation
@@ -319,7 +333,8 @@ pub(super) fn card(db: &Connection, slot: Slot, mut state: State, now: i64) -> R
 
 impl Hub {
     pub fn work(&self, token: &str, request: &Heartbeat) -> Result<Vec<Work>> {
-        let db = self.connection()?;
+        let mut guard = self.connection()?;
+        let db = guard.transaction()?;
         let who = principal(&db, token)?;
         let now = now_ms();
         let cfg = binding(&db, &who.device, now)?.ok_or(Error::Denied)?;
@@ -330,6 +345,7 @@ impl Hub {
         {
             return Err(Error::Denied);
         }
+        summary::prepare(&db, &who.device, now)?;
         let mut q = db.prepare(
             "SELECT id FROM offers WHERE host=?1 AND state='offered' AND expires_ms>?2
             ORDER BY created_ms,id LIMIT 16",
@@ -345,6 +361,8 @@ impl Hub {
                 break;
             }
         }
+        drop(q);
+        db.commit()?;
         Ok(result)
     }
 

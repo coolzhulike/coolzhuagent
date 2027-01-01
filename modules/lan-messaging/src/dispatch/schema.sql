@@ -67,3 +67,11 @@ CREATE TABLE IF NOT EXISTS reservations(
     id TEXT PRIMARY KEY REFERENCES task_requests(id), reserved INTEGER NOT NULL,
     actual INTEGER, started_ms INTEGER NOT NULL
 );
+
+-- 首位答复者固定，收集截止后冻结一次。未形成邀请时没有执行权。
+CREATE TABLE IF NOT EXISTS summary_plans(
+    coordinator TEXT PRIMARY KEY REFERENCES offers(id),
+    cutoff_ms INTEGER NOT NULL, ends_ms INTEGER NOT NULL,
+    summary TEXT UNIQUE REFERENCES offers(id), sources TEXT
+);
+CREATE INDEX IF NOT EXISTS pending_summaries ON summary_plans(ends_ms) WHERE summary IS NULL;

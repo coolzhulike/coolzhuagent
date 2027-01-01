@@ -1,5 +1,7 @@
 //! 本地、显式启用的文本宿主。网络消息不持有本机模型配置和执行命令。
 mod children;
+#[cfg(test)]
+mod cost;
 mod ledger;
 mod model;
 mod review;
@@ -224,11 +226,16 @@ impl Worker {
                 self.update(&mut entry, State::WaitingApproval).await?;
                 return Ok(true);
             }
-            if e.text.len() > PROMPT_LIMIT {
+            let prompt = if entry.work.slot.role == Role::Summary {
+                entry.work.summary_input(&e)?.0
+            } else {
+                e.text
+            };
+            if prompt.len() > PROMPT_LIMIT {
                 self.update(&mut entry, State::Rejected).await?;
                 return Ok(true);
             }
-            self.execute(&mut entry, e.text).await?;
+            self.execute(&mut entry, prompt).await?;
             return Ok(true);
         }
         Ok(false)
@@ -355,6 +362,15 @@ impl Worker {
                         ))
                 {
                     // 最终帧已确认，网络中断时保留同一张签名收据。Hub 仍会检查权限和取消。
+                    let text = if s.role == Role::Summary {
+                        let e = entry.work.envelope.open(&entry.work.public)?;
+                        let label = entry.work.summary_input(&e)?.1;
+                        let limit =
+                            text.floor_char_boundary(text.len().min(TEXT_LIMIT - label.len()));
+                        label + &text[..limit]
+                    } else {
+                        text
+                    };
                     if s.role != Role::Task {
                         let answer = Event {
                             version: 1,

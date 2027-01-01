@@ -28,7 +28,7 @@ impl AgentDispatcher for Deterministic<'_> {
             Kind::Notice => return Silent("notice"),
             Kind::Normal if !self.direct => return Silent("not_mentioned"),
             Kind::Normal if self.dm_agent.is_none() => return Silent("human_only"),
-            Kind::Normal | Kind::Mention | Kind::AskGroup => {}
+            Kind::Normal | Kind::Mention | Kind::AskGroup | Kind::AskSummary => {}
             _ => return Silent("state_only"),
         }
         if !self.live {
@@ -40,14 +40,14 @@ impl AgentDispatcher for Deterministic<'_> {
         match e.kind {
             Kind::Normal => Reply(vec![self.dm_agent.unwrap_or_default().to_owned()]),
             Kind::Mention if e.recipients.len() == 1 => Reply(e.recipients.clone()),
-            Kind::AskGroup
+            Kind::AskGroup | Kind::AskSummary
                 if !self.direct
                     && self.mode == Mode::AskGroup
                     && (1..=3).contains(&e.recipients.len()) =>
             {
                 Reply(e.recipients.clone())
             }
-            Kind::AskGroup => Silent("not_enabled"),
+            Kind::AskGroup | Kind::AskSummary => Silent("not_enabled"),
             _ => Silent("target_missing"),
         }
     }
@@ -67,7 +67,10 @@ impl Hub {
         if e.kind == Kind::TaskRequest {
             tasks::validate(&tx, &who, &grant, &e, now)?;
         } else {
-            if !matches!(e.kind, Kind::Normal | Kind::Mention | Kind::AskGroup) {
+            if !matches!(
+                e.kind,
+                Kind::Normal | Kind::Mention | Kind::AskGroup | Kind::AskSummary
+            ) {
                 return Err(Error::Denied);
             }
             crate::hub::authorize_message(&tx, &who, &grant, &e)?;
@@ -225,10 +228,14 @@ pub(crate) fn record(
         "INSERT INTO decisions VALUES(?1,?2,?3)",
         params![position, reason, serde_json::to_string(&names)?],
     )?;
-    for t in targets {
+    for (index, t) in targets.into_iter().enumerate() {
+        let id = nonce()?;
         db.execute("INSERT INTO offers(id,room,message,sender,target,host,role,workspace,generation,epoch,created_ms,expires_ms)
             VALUES(?1,?2,?3,?4,?5,?6,'reply',?7,?8,?9,?10,?11)",
-            params![nonce()?,e.room,e.event_id,e.device,t.actor,t.device,t.config.workspace,t.config.generation,e.epoch,now,now+OFFER_MS])?;
+            params![id,e.room,e.event_id,e.device,t.actor,t.device,t.config.workspace,t.config.generation,e.epoch,now,now+OFFER_MS])?;
+        if index == 0 && e.kind == Kind::AskSummary {
+            summary::schedule(db, &id, now)?;
+        }
     }
     Ok(())
 }
