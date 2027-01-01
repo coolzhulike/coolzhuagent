@@ -343,3 +343,102 @@ async fn selecting_an_agent_moves_only_a_matching_draft_without_touching_the_out
         .unwrap()
         .is_empty());
 }
+
+#[tokio::test]
+async fn revoked_during_activity_clears_the_offline_view_without_another_sync() {
+    let mut lab = Lab::new().await;
+    let b = &lab.nodes[1];
+    let owner = lab.profiles[0].device().unwrap();
+    let forbidden =
+        json!({"op":"member","data":{"room":"group","device":owner,"epoch":1,"add":false}});
+    assert!(b
+        .invoke(serde_json::from_value(forbidden).unwrap())
+        .await
+        .is_err());
+    assert_eq!(call(b, json!({"op":"overview"})).await["paired"], true);
+
+    lab.hub
+        .revoke(&lab.admin, &lab.profiles[1].device().unwrap())
+        .unwrap();
+    assert!(b.invoke(Command::Activity {}).await.is_err());
+    assert_eq!(call(b, json!({"op":"overview"})).await["status"], "revoked");
+    lab.reopen();
+    let offline = call(&lab.nodes[1], json!({"op":"overview"})).await;
+    assert_eq!(offline["status"], "revoked");
+    assert_eq!(offline["rooms"], json!([]));
+    assert_eq!(offline["contacts"], json!([]));
+    lab.listener.take().unwrap().close().await;
+    assert_eq!(state(&lab.nodes[1]).await["status"], "revoked");
+}
+
+#[tokio::test]
+async fn contacts_failure_after_removal_cannot_restore_the_previous_room() {
+    let mut lab = Lab::new().await;
+    let who = lab.profiles[1].device().unwrap();
+    call(
+        &lab.nodes[0],
+        json!({"op":"member","data":{"room":"group","device":who,"epoch":1,"add":false}}),
+    )
+    .await;
+    // 此设备已没有房间。让独立的通讯录查询失败，模拟快照与联系人之间的故障。
+    let db = rusqlite::Connection::open(lab._dir.path().join("hub.sqlite")).unwrap();
+    db.execute_batch("ALTER TABLE agent_hosts RENAME TO unavailable_hosts")
+        .unwrap();
+    let fresh = state(&lab.nodes[1]).await;
+    assert_eq!(fresh["status"], "offline");
+    assert_eq!(fresh["rooms"], json!([]));
+    assert_eq!(fresh["contacts"], json!([]));
+    lab.reopen();
+    let offline = call(&lab.nodes[1], json!({"op":"overview"})).await;
+    assert_eq!(offline["rooms"], json!([]));
+    assert!(lab.nodes[1]
+        .invoke(serde_json::from_value(send("old", "已离开")).unwrap())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn a_refused_old_outbox_item_does_not_block_later_messages() {
+    use coolzhu_lan::protocol::{now_ms, Event, Kind, Replica};
+    let lab = Lab::new().await;
+    let b = &lab.nodes[1];
+    let actor = call(b, json!({"op":"overview"})).await["actor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let key = lab.profiles[1].identity().unwrap();
+    // 模拟旧版客户端排入了现在只允许群主发送的公告。
+    let mut replica = Replica::open(&lab._dir.path().join("v1.db"), &key.device()).unwrap();
+    replica
+        .enqueue(
+            &key,
+            Event {
+                version: 1,
+                event_id: "obsolete".into(),
+                room: "group".into(),
+                device: key.device(),
+                author: actor,
+                author_seq: 1,
+                epoch: 1,
+                kind: Kind::Notice,
+                recipients: vec![],
+                reply_to: None,
+                text: "旧公告".into(),
+                created_ms: now_ms(),
+                delegation: None,
+            },
+            None,
+        )
+        .unwrap();
+    drop(replica);
+    call(b, send("next", "正常消息")).await;
+    state(b).await;
+    let fresh = state(b).await;
+    assert_eq!(fresh["status"], "online");
+    assert_eq!(fresh["rooms"][0]["stats"]["failed"], 1);
+    assert_eq!(fresh["rooms"][0]["stats"]["pending"], 0);
+    state(&lab.nodes[0]).await;
+    let page = history(&lab.nodes[0], "").await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["items"][0]["event"]["text"], "正常消息");
+}

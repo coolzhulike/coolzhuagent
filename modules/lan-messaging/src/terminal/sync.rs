@@ -1,21 +1,19 @@
 use super::*;
-use crate::transport::Failure;
 
 impl Terminal {
     /// 只允许一个同步器执行网络对账。本地命令与网络等待相互独立。
     pub async fn sync(&self) -> anyhow::Result<()> {
         let _writer = self.network.lock().await;
+        if self.lock()?.status == "revoked" {
+            return Ok(());
+        }
         if let Err(err) = self.reconcile().await {
             let mut local = self.lock()?;
+            if local.status == "revoked" {
+                return Ok(());
+            }
             match err.downcast_ref::<Failure>() {
-                Some(Failure::Refused(401)) => {
-                    if local.cache.take().is_some() || local.status == "revoked" {
-                        local.status = "revoked";
-                        local.view.remember(Some("revoked"))?;
-                    } else {
-                        local.status = "waiting";
-                    }
-                }
+                Some(Failure::Refused(401)) => local.unauthorized()?,
                 Some(Failure::Refused(403 | 412)) => {
                     // 处理拉取过程中授权变化的窗口，不保留已知失效的活动快照。
                     local.cache = None;
@@ -39,13 +37,25 @@ impl Terminal {
             state.device == self.key.device() && state.rooms.len() <= 32,
             "Hub 设备或范围不一致"
         );
-        let contacts: Vec<Contact> = self.client.call("contacts", &()).await?;
+        // 房间快照独立生效。通讯录暂不可用时，不能回到已退出的房间。
+        let (contacts, failure) = match self.client.call("contacts", &()).await {
+            Ok(contacts) => (contacts, None),
+            Err(err @ Failure::Refused(401)) => return Err(err.into()),
+            Err(err) => (Vec::new(), Some(err)),
+        };
         let rooms = state.rooms.clone();
         let cache = Cache { state, contacts };
         {
             let mut local = self.lock()?;
+            // 并发命令可能先收到了设备撤销。延迟到达的快照不得恢复旧身份。
+            if local.status == "revoked" {
+                return Ok(());
+            }
             local.view.remember(Some(&serde_json::to_string(&cache)?))?;
             local.cache = Some(cache);
+        }
+        if let Some(err) = failure {
+            return Err(err.into());
         }
         for room in rooms {
             let me = room
@@ -88,6 +98,9 @@ impl Terminal {
             }
         }
         let mut local = self.lock()?;
+        if local.status == "revoked" {
+            return Ok(());
+        }
         local.status = if local.retry_at > now_ms() {
             "limited"
         } else {
@@ -137,6 +150,16 @@ impl Terminal {
                     self.lock()?.retry_at = now_ms() + 5000;
                     break;
                 }
+                Err(err @ Failure::Refused(403)) => {
+                    // 本条已被明确拒绝，停止重投。成员可能刚刚变化，重新获取快照后再发后续消息。
+                    self.lock()?.view.settle(
+                        &room.id,
+                        &event.event_id,
+                        &request.envelope.body,
+                        "denied",
+                    )?;
+                    return Err(err.into());
+                }
                 Err(Failure::Refused(412)) => "stale",
                 Err(Failure::Refused(400 | 409 | 413 | 422 | 424)) => "denied",
                 Err(other) => return Err(other.into()),
@@ -177,26 +200,28 @@ impl Terminal {
         };
         let mut accepted = false;
         if new {
-            if let Ok(intent) = self
-                .client
-                .call::<_, crate::dispatch::Intent>("intent", &envelope)
-                .await
-            {
+            let response = async {
+                let intent: crate::dispatch::Intent = self.client.call("intent", &envelope).await?;
                 let request = Submission {
                     envelope,
                     live: Some(intent.ticket),
                 };
-                if let Ok(receipt) = self.client.call::<_, Received>("events", &request).await {
-                    if receipt.event_id == event_id && receipt.position > 0 {
-                        self.lock()?.view.settle(
-                            &room,
-                            &event_id,
-                            &request.envelope.body,
-                            "accepted",
-                        )?;
-                        accepted = true;
-                    }
+                let receipt: Received = self.client.call("events", &request).await?;
+                Ok((request, receipt))
+            }
+            .await;
+            match response {
+                Ok((request, receipt)) if receipt.event_id == event_id && receipt.position > 0 => {
+                    self.lock()?.view.settle(
+                        &room,
+                        &event_id,
+                        &request.envelope.body,
+                        "accepted",
+                    )?;
+                    accepted = true;
                 }
+                Err(err @ Failure::Refused(401)) => return Err(err.into()),
+                _ => {}
             }
         }
         Ok(json!({"event_id":event_id,"new":new,"hub_received":accepted}))

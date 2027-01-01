@@ -323,6 +323,14 @@ async fn terminal_only_first_in_person_submission_can_request_a_reply() {
     let view = again.invoke(Command::Sync {}).await.unwrap();
     assert_eq!(view["rooms"][0]["decisions"][0]["reason"], "history");
     assert_eq!(view["rooms"][0]["decisions"][1]["reason"], "offered");
+    lab.hub
+        .revoke(&lab.owner.token, &user.device().unwrap())
+        .unwrap();
+    assert!(again.invoke(request("revoked")).await.is_err());
+    assert_eq!(
+        again.invoke(Command::Overview {}).await.unwrap()["status"],
+        "revoked"
+    );
     assert_eq!(count(&lab), 1);
     listener.close().await;
 }

@@ -5,7 +5,7 @@ use crate::{
     api::*,
     pairing::{Endpoint, Invitation},
     protocol::*,
-    transport::Client,
+    transport::{Client, Failure},
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use serde::{Deserialize, Serialize};
@@ -184,6 +184,16 @@ struct Local {
     retry_at: i64,
 }
 impl Local {
+    fn unauthorized(&mut self) -> Result<()> {
+        if self.cache.take().is_some() || self.status == "revoked" {
+            self.status = "revoked";
+            self.view.remember(Some("revoked"))?;
+        } else {
+            self.status = "waiting";
+        }
+        Ok(())
+    }
+
     fn room(&self, room: &str) -> Result<(&Cache, &Room, &Member)> {
         let cache = self.cache.as_ref().ok_or(Error::Denied)?;
         let group = cache
@@ -424,6 +434,20 @@ impl Terminal {
         self.local.lock().map_err(|_| Error::Missing)
     }
     pub async fn invoke(&self, command: Command) -> anyhow::Result<Value> {
+        let result = self.dispatch(command).await;
+        if matches!(
+            result
+                .as_ref()
+                .err()
+                .and_then(|e| e.downcast_ref::<Failure>()),
+            Some(Failure::Refused(401))
+        ) {
+            self.lock()?.unauthorized()?;
+        }
+        result
+    }
+
+    async fn dispatch(&self, command: Command) -> anyhow::Result<Value> {
         match command {
             Command::Sync {} => {}
             Command::Task { data } => return self.task(data).await,
