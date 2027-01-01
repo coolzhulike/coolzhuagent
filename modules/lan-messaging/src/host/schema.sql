@@ -12,3 +12,8 @@ CREATE TABLE IF NOT EXISTS lan_dispatch(
     UNIQUE(message,scope), UNIQUE(room,message,target,role), UNIQUE(room,target,task)
 );
 CREATE INDEX IF NOT EXISTS unsent ON lan_dispatch(pending,serial);
+
+CREATE TABLE IF NOT EXISTS choices(
+    id TEXT PRIMARY KEY REFERENCES lan_dispatch(id), nonce TEXT UNIQUE NOT NULL,
+    body TEXT NOT NULL, signature TEXT NOT NULL
+);

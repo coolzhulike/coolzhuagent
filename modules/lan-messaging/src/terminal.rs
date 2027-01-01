@@ -1,5 +1,6 @@
 //! 受控本机客户端。网络超时不占用副本锁，历史和草稿仍可访问。
 mod sync;
+mod tasks;
 use crate::{
     api::*,
     pairing::{Endpoint, Invitation},
@@ -13,6 +14,7 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
+pub use tasks::TaskDraft;
 
 /// 调用方只能把序列化后的此类型交给平台密钥库，不能交给界面。
 #[derive(Serialize, Deserialize)]
@@ -91,6 +93,17 @@ fn mode(kind: Kind) -> Result<String> {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     Sync {},
+    Task {
+        data: TaskDraft,
+    },
+    Cancel {
+        room: String,
+        id: String,
+        run: Option<String>,
+    },
+    Permission {
+        data: crate::dispatch::Permission,
+    },
     Status {
         data: crate::dispatch::StatusQuery,
     },
@@ -373,6 +386,9 @@ impl Terminal {
     pub async fn invoke(&self, command: Command) -> anyhow::Result<Value> {
         match command {
             Command::Sync {} => {}
+            Command::Task { data } => return self.task(data).await,
+            Command::Cancel { room, id, run } => return self.cancel(room, id, run).await,
+            Command::Permission { data } => self.client.call::<_, ()>("permission", &data).await?,
             Command::Status { data } => {
                 self.lock()?.room(&data.room)?;
                 return Ok(serde_json::to_value(

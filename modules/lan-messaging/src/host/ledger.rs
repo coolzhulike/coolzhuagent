@@ -177,3 +177,45 @@ impl Ledger {
         Ok(())
     }
 }
+
+impl Ledger {
+    pub fn waiting(&self, key: &Identity) -> Result<Vec<Entry>> {
+        let ids=self.db.prepare("SELECT id FROM lan_dispatch WHERE state='waiting_approval' ORDER BY serial LIMIT 16")?
+            .query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        ids.iter().map(|id| self.read(id, key)).collect()
+    }
+    pub fn choose(&mut self, choice: &Approval, key: &Identity) -> Result<()> {
+        let c = &choice.challenge;
+        let entry = self.read(&c.id, key)?;
+        if entry.report.state != State::WaitingApproval
+            || now_ms() >= c.expires_ms
+            || entry.work.challenge(&entry.report)? != *c
+        {
+            return Err(Error::Denied);
+        }
+        let proof = key.attest(choice)?;
+        if self.db.execute(
+            "INSERT OR IGNORE INTO choices VALUES(?1,?2,?3,?4)",
+            params![c.id, c.nonce, proof.body, proof.signature],
+        )? != 1
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+    pub fn choice(&self, id: &str) -> Result<Option<Attestation>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT body,signature FROM choices WHERE id=?1",
+                [id],
+                |r| {
+                    Ok(Attestation {
+                        body: r.get(0)?,
+                        signature: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+}

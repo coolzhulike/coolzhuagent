@@ -251,3 +251,28 @@ impl Replica {
         Ok(())
     }
 }
+
+impl Replica {
+    /// 只为首次明确提交分配编号。响应丢失时同 ID 同内容只查证，不重新签发指令。
+    pub fn register_task(&self, room: &str, eid: &str, hash: &str) -> Result<Option<i64>> {
+        if !id(room) || !id(eid) || hash.len() != 64 {
+            return Err(Error::Invalid);
+        }
+        if self.db.execute(
+            "INSERT OR IGNORE INTO task_submissions(room,eid,digest) VALUES(?1,?2,?3)",
+            params![room, eid, hash],
+        )? == 1
+        {
+            return Ok(Some(self.db.last_insert_rowid()));
+        }
+        let old: String = self.db.query_row(
+            "SELECT digest FROM task_submissions WHERE room=?1 AND eid=?2",
+            params![room, eid],
+            |r| r.get(0),
+        )?;
+        if old != hash {
+            return Err(Error::Conflict);
+        }
+        Ok(None)
+    }
+}

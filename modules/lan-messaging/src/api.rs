@@ -54,6 +54,8 @@ pub struct Room {
     pub policy: crate::dispatch::Mode,
     #[serde(default)]
     pub decisions: Vec<crate::dispatch::Decision>,
+    #[serde(default)]
+    pub permissions: Vec<crate::dispatch::Scope>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]

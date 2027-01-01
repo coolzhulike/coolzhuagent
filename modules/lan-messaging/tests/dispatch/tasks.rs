@@ -1,0 +1,426 @@
+use super::replies::Counter;
+use super::*;
+use coolzhu_lan::api::Pull;
+use std::time::Duration;
+
+impl Lab {
+    pub fn grant(&self, who: &Device, i: usize, epoch: i64, allow: bool) {
+        self.hub
+            .permission(
+                &self.owner.token,
+                &Permission {
+                    room: "group".into(),
+                    requester: who.key.device(),
+                    agent: self.bots[i].actor.clone(),
+                    epoch,
+                    allow,
+                },
+            )
+            .unwrap();
+    }
+    pub fn task_event(&self, seq: i64, epoch: i64) -> Event {
+        let mut e = self
+            .owner
+            .event("group", epoch, seq, Kind::TaskRequest, &[&self.bots[0]]);
+        e.delegation = Some(Delegation {
+            root: e.event_id.clone(),
+            parent: None,
+            task: e.event_id.clone(),
+            workspace: "project".into(),
+            generation: 1,
+            expires_ms: e.created_ms + TASK_MS,
+            deliverable: "一段文字".into(),
+        });
+        e
+    }
+    pub fn submit_task(&self, seq: i64, epoch: i64) -> Card {
+        let event = self.task_event(seq, epoch);
+        self.hub
+            .task(&self.owner.token, &self.fresh(&event))
+            .unwrap()
+    }
+    pub fn cancel_as(&self, who: &Device, card: &Card) -> Result<Card> {
+        self.hub.cancel(
+            &who.token,
+            &who.key.attest(&Cancel {
+                id: card.slot.id.clone(),
+                room: card.slot.room.clone(),
+                requester: who.key.device(),
+                epoch: card.slot.epoch,
+                run: card.run.clone(),
+            })?,
+        )
+    }
+}
+
+#[test]
+fn tasks_use_dedicated_access_checks_and_are_not_room_history() {
+    let lab = Lab::new();
+    let owner = &lab.owner;
+    let invalid = |e: &Event| {
+        lab.hub
+            .intent(&owner.token, &owner.sign(e).envelope)
+            .is_err()
+    };
+    assert!(invalid(&lab.task_event(1, 1)));
+    lab.grant(owner, 0, 1, true);
+    let mut malformed = lab.task_event(1, 2);
+    malformed.delegation.as_mut().unwrap().generation = 2;
+    assert!(invalid(&malformed));
+    malformed.delegation.as_mut().unwrap().generation = 1;
+    malformed.delegation.as_mut().unwrap().workspace = "elsewhere".into();
+    assert!(invalid(&malformed));
+    malformed.delegation.as_mut().unwrap().workspace = "../secret".into();
+    assert!(owner.key.seal(&malformed).is_err());
+    let e = lab.task_event(1, 2);
+    let request = lab.fresh(&e);
+    assert!(lab.hub.submit(&owner.token, &request).is_err());
+    assert!(lab.hub.task(&owner.token, &owner.sign(&e)).is_err());
+    let first = lab.hub.task(&owner.token, &request).unwrap();
+    let next = lab.hub.task(&owner.token, &request).unwrap();
+    assert_eq!(first.slot, next.slot);
+    assert_eq!(first.state, State::Offered);
+    assert!(lab.hub.intent(&owner.token, &request.envelope).is_err());
+    let mut other = e.clone();
+    other.text.push('!');
+    assert!(lab.hub.task(&owner.token, &owner.sign(&other)).is_err());
+    assert!(lab
+        .hub
+        .submit(
+            &owner.token,
+            &owner.sign(&owner.event("group", 2, 1, Kind::Normal, &[]))
+        )
+        .is_err());
+    assert!(lab
+        .hub
+        .pull(
+            &lab.reader.token,
+            &Pull {
+                room: "group".into(),
+                after: 0
+            }
+        )
+        .unwrap()
+        .items
+        .is_empty());
+    let q = StatusQuery {
+        room: "group".into(),
+        id: None,
+    };
+    for who in [&lab.reader, &lab.bots[1]] {
+        assert!(lab.hub.status(&who.token, &q).unwrap().is_empty());
+        assert!(lab.cancel_as(who, &first).is_err());
+    }
+    for seq in 2..=6 {
+        lab.submit_task(seq, 2);
+    }
+    assert!(invalid(&lab.task_event(7, 2)));
+    assert_eq!(count(&lab), 6);
+    lab.grant(owner, 0, 2, false);
+    assert!(lab.cards("group").is_empty());
+    assert!(lab
+        .hub
+        .work(&lab.bots[0].token, &Lab::beat())
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn approval_is_bound_to_host_digest_run_and_scope_and_consumed_once() {
+    let lab = Lab::new();
+    let provider = Counter::start(0).await;
+    let server = serve(lab.hub.clone(), lab.address, &lab.cert)
+        .await
+        .unwrap();
+    let worker = lab.worker(&server, provider.port, 0).await;
+    lab.grant(&lab.owner, 0, 1, true);
+    lab.submit_task(1, 2);
+    assert!(worker.cycle().await.unwrap());
+    assert_eq!(lab.cards("group")[0].state, State::WaitingApproval);
+    assert_eq!(provider.calls(), 0);
+    let review = worker.reviews().await.unwrap().remove(0);
+    assert_eq!(review.goal, "测试问题 1");
+    let decision = Approval {
+        challenge: review.challenge,
+        allow: true,
+    };
+    for field in [
+        "generation",
+        "fingerprint",
+        "workspace",
+        "target",
+        "run",
+        "requester",
+        "action",
+        "nonce",
+        "task",
+        "epoch",
+    ] {
+        let mut object = serde_json::to_value(&decision).unwrap();
+        object["challenge"][field] = if field == "epoch" || field == "generation" {
+            9.into()
+        } else {
+            "bad".into()
+        };
+        let tamper = serde_json::from_value(object).unwrap();
+        assert!(worker.decide(&tamper).await.is_err());
+    }
+    assert!(lab
+        .hub
+        .approve(
+            &lab.reader.token,
+            &lab.reader.key.attest(&decision).unwrap()
+        )
+        .is_err());
+    let (x, y) = tokio::join!(worker.decide(&decision), worker.decide(&decision));
+    assert_ne!(x.is_ok(), y.is_ok());
+    assert!(worker.cycle().await.unwrap());
+    assert!(!worker.cycle().await.unwrap());
+    assert_eq!(provider.calls(), 1);
+    let result = lab.cards("group").remove(0);
+    assert_eq!(result.state, State::Succeeded);
+    let d = result.detail.unwrap();
+    assert_eq!((d.calls, d.charged, d.approved), (1, 21, Some(true)));
+    assert!(lab
+        .hub
+        .pull(
+            &lab.reader.token,
+            &Pull {
+                room: "group".into(),
+                after: 0
+            }
+        )
+        .unwrap()
+        .items
+        .is_empty());
+    assert!(worker.decide(&decision).await.is_err());
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn cancellation_requires_host_cleanup_and_does_not_publish_a_late_answer() {
+    let lab = Lab::new();
+    let model = Counter::start(1600).await;
+    let server = serve(lab.hub.clone(), lab.address, &lab.cert)
+        .await
+        .unwrap();
+    let worker = lab.worker(&server, model.port, 0).await;
+    lab.grant(&lab.owner, 0, 1, true);
+    let new_task = lab.submit_task(1, 2);
+    assert_eq!(
+        lab.cancel_as(&lab.owner, &new_task).unwrap().state,
+        State::CancelRequested
+    );
+    worker.cycle().await.unwrap();
+    assert_eq!(lab.cards("group")[0].state, State::Cancelled);
+    assert_eq!(model.calls(), 0);
+    lab.submit_task(2, 2);
+    worker.cycle().await.unwrap();
+    let challenge = worker.reviews().await.unwrap().remove(0).challenge;
+    worker
+        .decide(&Approval {
+            challenge,
+            allow: true,
+        })
+        .await
+        .unwrap();
+    let run = tokio::spawn(async move { worker.cycle().await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while model.calls() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await
+        }
+    })
+    .await
+    .unwrap();
+    let current = lab
+        .cards("group")
+        .into_iter()
+        .find(|x| x.slot.message == "msg-2")
+        .unwrap();
+    assert_eq!(current.state, State::Running);
+    assert_eq!(current.detail.as_ref().unwrap().charged, 8192);
+    let cancelling = lab.cancel_as(&lab.owner, &current).unwrap();
+    assert_eq!(cancelling.state, State::CancelRequested);
+    assert_eq!(
+        lab.cancel_as(&lab.owner, &current).unwrap().state,
+        State::CancelRequested
+    );
+    run.await.unwrap().unwrap();
+    let final_card = lab
+        .cards("group")
+        .into_iter()
+        .find(|x| x.slot.message == "msg-2")
+        .unwrap();
+    assert_eq!(final_card.state, State::Cancelled);
+    assert_eq!(final_card.text, "");
+    assert_eq!(model.calls(), 1);
+    assert_eq!(final_card.detail.as_ref().unwrap().charged, 21);
+    server.close().await;
+}
+
+#[tokio::test]
+async fn denied_revoked_late_and_restarted_approvals_make_no_request() {
+    let lab = Lab::new();
+    let provider = Counter::start(0).await;
+    let server = serve(lab.hub.clone(), lab.address, &lab.cert)
+        .await
+        .unwrap();
+    let worker = lab.worker(&server, provider.port, 0).await;
+    lab.grant(&lab.owner, 0, 1, true);
+    let first = lab.submit_task(1, 2);
+    worker.cycle().await.unwrap();
+    let challenge = worker.reviews().await.unwrap().remove(0).challenge;
+    worker
+        .decide(&Approval {
+            challenge,
+            allow: false,
+        })
+        .await
+        .unwrap();
+    worker.cycle().await.unwrap();
+    assert_eq!(
+        lab.cards("group")
+            .into_iter()
+            .find(|c| c.slot.id == first.slot.id)
+            .unwrap()
+            .state,
+        State::Rejected
+    );
+    let mut short = lab.task_event(2, 2);
+    short.delegation.as_mut().unwrap().expires_ms = now_ms() - 1;
+    assert!(lab
+        .hub
+        .intent(&lab.owner.token, &lab.owner.sign(&short).envelope)
+        .is_err());
+
+    lab.submit_task(3, 2);
+    worker.cycle().await.unwrap();
+    let pending = worker.reviews().await.unwrap().remove(0).challenge;
+    let approval = Approval {
+        challenge: pending,
+        allow: true,
+    };
+    worker.decide(&approval).await.unwrap();
+    drop(worker);
+    let again = lab.worker(&server, provider.port, 0).await;
+    again.cycle().await.unwrap();
+    assert!(again.decide(&approval).await.is_err());
+    assert!(lab
+        .cards("group")
+        .iter()
+        .all(|c| c.state == State::Rejected));
+    lab.submit_task(4, 2);
+    again.cycle().await.unwrap();
+    let approve = again.reviews().await.unwrap().remove(0).challenge;
+    again
+        .decide(&Approval {
+            challenge: approve,
+            allow: true,
+        })
+        .await
+        .unwrap();
+    lab.grant(&lab.owner, 0, 2, false);
+    again.cycle().await.unwrap();
+    assert!(again.reviews().await.unwrap().is_empty());
+    assert_eq!(provider.calls(), 0);
+    server.close().await;
+}
+
+#[tokio::test]
+async fn human_client_can_only_issue_fresh_confirmed_in_scope_tasks_and_check_original() {
+    use coolzhu_lan::{
+        dispatch::StatusQuery,
+        pairing::Endpoint,
+        terminal::{Command, Profile, TaskDraft, Terminal},
+    };
+    let lab = Lab::new();
+    let server = serve(lab.hub.clone(), lab.address, &lab.cert)
+        .await
+        .unwrap();
+    let ep = Endpoint::new(server.addr, &lab.cert.der).unwrap();
+    let code = lab.hub.invite(&lab.owner.token, &ep).unwrap();
+    let user = Profile::generate(ep).unwrap();
+    let id = user.device().unwrap();
+    user.request(&code, "移动用户").await.unwrap();
+    lab.hub
+        .decide(&lab.owner.token, &code.ticket(), Some(&id))
+        .unwrap();
+    lab.hub
+        .change_member(&lab.owner.token, "group", &id, 1, true)
+        .unwrap();
+    let target = lab.bots[0].actor.clone();
+    lab.hub
+        .permission(
+            &lab.owner.token,
+            &Permission {
+                room: "group".into(),
+                epoch: 2,
+                requester: id.clone(),
+                agent: target.clone(),
+                allow: true,
+            },
+        )
+        .unwrap();
+    let path = lab.dir.path().join("tasks.db");
+    let client = Terminal::open(&path, &user).unwrap();
+    client.sync().await.unwrap();
+    let mut data = TaskDraft {
+        room: "group".into(),
+        epoch: 3,
+        event_id: nonce().unwrap(),
+        target,
+        workspace: "project".into(),
+        generation: 1,
+        goal: "核对一句话".into(),
+        deliverable: "文字说明".into(),
+        confirmed: false,
+    };
+    assert!(client
+        .invoke(Command::Task { data: data.clone() })
+        .await
+        .is_err());
+    data.confirmed = true;
+    let first = client
+        .invoke(Command::Task { data: data.clone() })
+        .await
+        .unwrap();
+    assert_eq!(first["state"], "offered");
+    assert_eq!(first["detail"]["goal"], data.goal);
+    let task_id = first["slot"]["id"].as_str().unwrap().to_string();
+    assert!(lab.cards("group").is_empty());
+    drop(client);
+    let restarted = Terminal::open(&path, &user).unwrap();
+    assert!(restarted
+        .invoke(Command::Task { data: data.clone() })
+        .await
+        .is_err());
+    restarted.sync().await.unwrap();
+    let view = restarted
+        .invoke(Command::Task { data: data.clone() })
+        .await
+        .unwrap();
+    assert_eq!(view["slot"], first["slot"]);
+    data.goal.push('!');
+    assert!(restarted.invoke(Command::Task { data }).await.is_err());
+    let result = restarted
+        .invoke(Command::Cancel {
+            room: "group".into(),
+            id: task_id.clone(),
+            run: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "cancel_requested");
+    let one = restarted
+        .invoke(Command::Status {
+            data: StatusQuery {
+                room: "group".into(),
+                id: Some(task_id),
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(one.as_array().unwrap().len(), 1);
+    assert_eq!(count(&lab), 1);
+    server.close().await;
+}

@@ -1,0 +1,121 @@
+use super::*;
+use crate::dispatch::{task_key, Cancel, Card, Intent, Mode, StatusQuery, TASK_MS};
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskDraft {
+    pub event_id: String,
+    pub room: String,
+    pub epoch: i64,
+    pub target: String,
+    pub workspace: String,
+    pub generation: i64,
+    pub goal: String,
+    pub deliverable: String,
+    pub confirmed: bool,
+}
+
+impl Terminal {
+    fn prepare_task(&self, data: &TaskDraft) -> Result<Option<Envelope>> {
+        let local = self.lock()?;
+        let (cache, room, me) = local.room(&data.room)?;
+        if !data.confirmed
+            || local.status != "online"
+            || room.epoch != data.epoch
+            || room.policy == Mode::Paused
+            || me.role == "agent"
+            || !room
+                .permissions
+                .iter()
+                .any(|p| p.requester == me.device && p.agent == data.target)
+        {
+            return Err(Error::Denied);
+        }
+        let host = cache
+            .contacts
+            .iter()
+            .find(|p| p.actor == data.target)
+            .and_then(|p| p.host.as_ref())
+            .ok_or(Error::Missing)?;
+        if !host.accepts_tasks
+            || host.workspace != data.workspace
+            || host.generation != data.generation
+        {
+            return Err(Error::Stale);
+        }
+        let now = now_ms();
+        let mut event = Event {
+            version: 1,
+            event_id: data.event_id.clone(),
+            room: data.room.clone(),
+            device: self.key.device(),
+            author: cache.state.actor.clone(),
+            author_seq: 1,
+            epoch: room.epoch,
+            kind: Kind::TaskRequest,
+            recipients: vec![data.target.clone()],
+            reply_to: None,
+            text: data.goal.clone(),
+            created_ms: now,
+            delegation: Some(Delegation {
+                root: data.event_id.clone(),
+                parent: None,
+                task: data.event_id.clone(),
+                workspace: data.workspace.clone(),
+                generation: data.generation,
+                // 留出小量设备时钟偏差。Hub 始终按自己的有效窗口复核。
+                expires_ms: now + TASK_MS - 15_000,
+                deliverable: data.deliverable.clone(),
+            }),
+        };
+        event.validate()?;
+        crate::dispatch::prompt(&event)?;
+        let hash = digest(serde_json::to_vec(data)?);
+        let Some(seq) = local
+            .view
+            .register_task(&data.room, &data.event_id, &hash)?
+        else {
+            return Ok(None);
+        };
+        event.author_seq = seq;
+        Ok(Some(self.key.seal(&event)?))
+    }
+
+    pub(super) async fn task(&self, data: TaskDraft) -> anyhow::Result<Value> {
+        let _guard = self.network.lock().await;
+        if let Some(envelope) = self.prepare_task(&data)? {
+            let intent: Intent = self.client.call("intent", &envelope).await?;
+            let request = Submission {
+                envelope,
+                live: Some(intent.ticket),
+            };
+            let receipt: Card = self.client.call("tasks", &request).await?;
+            return Ok(serde_json::to_value(receipt)?);
+        }
+        let id = task_key(&data.room, &data.event_id);
+        let query = StatusQuery {
+            room: data.room,
+            id: Some(id),
+        };
+        let mut results: Vec<Card> = self.client.call("status", &query).await?;
+        Ok(serde_json::to_value(results.pop().ok_or(Error::Missing)?)?)
+    }
+    pub(super) async fn cancel(
+        &self,
+        room: String,
+        id: String,
+        run: Option<String>,
+    ) -> anyhow::Result<Value> {
+        let epoch = self.lock()?.room(&room)?.1.epoch;
+        let proof = self.key.attest(&Cancel {
+            id,
+            room,
+            epoch,
+            requester: self.key.device(),
+            run,
+        })?;
+        Ok(serde_json::to_value(
+            self.client.call::<_, Card>("cancel", &proof).await?,
+        )?)
+    }
+}

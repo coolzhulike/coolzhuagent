@@ -314,6 +314,13 @@ impl Hub {
             });
         }
         authorize_message(&tx, &who, &grant, &e)?;
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_requests WHERE room=?1 AND message=?2)",
+            params![e.room, e.event_id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(Error::Conflict);
+        }
         let now = now_ms();
         let count: i64 = tx.query_row(
             "SELECT count(*) FROM events WHERE device=?1 AND at_ms>=?2",
@@ -460,6 +467,7 @@ impl Hub {
                     receipts: Vec::new(),
                     policy: Default::default(),
                     decisions: Vec::new(),
+                    permissions: Vec::new(),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -472,6 +480,7 @@ impl Hub {
                 (SELECT floor FROM members WHERE room=?1 AND device=?2) ORDER BY position DESC LIMIT 64) s
             LEFT JOIN audience a ON a.position=s.position GROUP BY s.position ORDER BY s.position DESC")?;
         for room in &mut rooms {
+            room.permissions = crate::dispatch::scopes(&db, &room.id, &who.device)?;
             room.policy = crate::dispatch::policy(&db, &room.id)?;
             room.decisions = crate::dispatch::recent(&db, &room.id, &who.device)?;
             room.receipts = receipts

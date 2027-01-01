@@ -43,3 +43,27 @@ CREATE TABLE IF NOT EXISTS cancellations(
     id TEXT PRIMARY KEY REFERENCES offers(id), requested_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS offer_view ON offers(room,sender,created_ms);
+
+CREATE TABLE IF NOT EXISTS task_scope(
+    room TEXT NOT NULL, requester TEXT NOT NULL, host TEXT NOT NULL,
+    PRIMARY KEY(room,requester,host),
+    FOREIGN KEY(room,requester) REFERENCES members(room,device) ON DELETE CASCADE,
+    FOREIGN KEY(room,host) REFERENCES members(room,device) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS task_requests(
+    id TEXT PRIMARY KEY REFERENCES offers(id), room TEXT NOT NULL,
+    root TEXT NOT NULL, parent TEXT, owner TEXT NOT NULL REFERENCES devices(device),
+    depth INTEGER NOT NULL, task TEXT NOT NULL, message TEXT NOT NULL,
+    body TEXT NOT NULL, signature TEXT NOT NULL, challenge TEXT NOT NULL UNIQUE,
+    created_ms INTEGER NOT NULL, UNIQUE(room,task), UNIQUE(room,message)
+);
+CREATE INDEX IF NOT EXISTS root_tree ON task_requests(room,root);
+CREATE INDEX IF NOT EXISTS task_rate ON task_requests(owner,created_ms);
+CREATE TABLE IF NOT EXISTS approvals(
+    id TEXT PRIMARY KEY REFERENCES task_requests(id), allowed INTEGER NOT NULL,
+    body TEXT NOT NULL, signature TEXT NOT NULL, at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reservations(
+    id TEXT PRIMARY KEY REFERENCES task_requests(id), reserved INTEGER NOT NULL,
+    actual INTEGER, started_ms INTEGER NOT NULL
+);

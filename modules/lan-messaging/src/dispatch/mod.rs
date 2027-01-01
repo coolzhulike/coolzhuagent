@@ -3,6 +3,8 @@ mod binding;
 mod execution;
 pub use execution::*;
 mod routing;
+mod tasks;
+pub use tasks::*;
 
 use crate::{
     hub::Hub,

@@ -30,3 +30,9 @@ LEFT JOIN inbox e ON e.rowid=(
     ORDER BY json_extract(m.body,'$.kind')='retract' DESC,m.seq DESC LIMIT 1)
 LEFT JOIN outbox u ON u.room=e.room AND u.eid=e.eid
 WHERE json_extract(i.body,'$.kind') NOT IN ('edit','retract');
+
+-- 任务不进入普通发件箱。断连后只允许凭原 ID 查询，不能自动补交。
+CREATE TABLE IF NOT EXISTS task_submissions(
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT NOT NULL, eid TEXT NOT NULL, digest TEXT NOT NULL,
+    UNIQUE(room,eid)
+);

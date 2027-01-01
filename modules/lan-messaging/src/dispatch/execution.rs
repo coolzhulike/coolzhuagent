@@ -91,6 +91,8 @@ pub struct Work {
     pub slot: Slot,
     pub envelope: Envelope,
     pub public: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenge_nonce: Option<String>,
 }
 impl Work {
     pub fn fingerprint(&self) -> Result<String> {
@@ -117,6 +119,22 @@ impl Work {
             return Err(Error::Denied);
         }
         match slot.role {
+            Role::Task
+                if e.kind == Kind::TaskRequest
+                    && config.accept_tasks
+                    && e.recipients == [actor] =>
+            {
+                let d = e.delegation.as_ref().ok_or(Error::Denied)?;
+                if Some(&d.task) != slot.task.as_ref()
+                    || d.expires_ms != slot.expires_ms
+                    || d.generation != config.generation
+                    || d.workspace != config.workspace
+                    || self.challenge_nonce.is_none()
+                {
+                    return Err(Error::Denied);
+                }
+                tasks::prompt(&e)?;
+            }
             Role::Reply
                 if e.kind == Kind::Normal
                     || (matches!(e.kind, Kind::Mention | Kind::AskGroup)
@@ -158,6 +176,7 @@ pub struct StatusQuery {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Card {
+    pub detail: Option<TaskView>,
     pub slot: Slot,
     pub state: State,
     pub run: Option<String>,
@@ -199,6 +218,9 @@ pub(super) fn slot(db: &Connection, id: &str) -> Result<(Slot, State)> {
     ))
 }
 pub(super) fn original(db: &Connection, slot: Slot) -> Result<Work> {
+    if slot.role == Role::Task {
+        return tasks::original(db, slot);
+    }
     let (body, signature, public) = db
         .query_row(
             "SELECT body,signature,public FROM events JOIN devices USING(device)
@@ -212,6 +234,7 @@ pub(super) fn original(db: &Connection, slot: Slot) -> Result<Work> {
         slot,
         envelope: Envelope { body, signature },
         public,
+        challenge_nonce: None,
     })
 }
 pub(super) fn pending_cancel(db: &Connection, id: &str) -> Result<bool> {
@@ -239,7 +262,7 @@ pub(super) fn authorized(db: &Connection, slot: &Slot, now: i64) -> Result<bool>
         && host.online
         && host.generation == slot.generation
         && host.workspace == slot.workspace
-        && (slot.role != Role::Task || host.accepts_tasks)
+        && (slot.role != Role::Task || (host.accepts_tasks && tasks::authorized(db, slot, now)?))
         && policy(db, &slot.room)? != Mode::Paused
         && slot.created_ms <= now
         && now < slot.deadline())
@@ -257,12 +280,16 @@ pub(super) fn previous(db: &Connection, id: &str) -> Result<Option<(Report, i64)
         .transpose()
 }
 
-fn card(db: &Connection, slot: Slot, mut state: State, now: i64) -> Result<Card> {
+pub(super) fn card(db: &Connection, slot: Slot, mut state: State, now: i64) -> Result<Card> {
     let known = previous(db, &slot.id)?;
     let last = known.as_ref().map(|(report, _)| report);
     let updated_ms = known.as_ref().map_or(slot.created_ms, |(_, at)| *at);
     if !state.terminal() {
-        state = if state == State::Offered && now >= slot.expires_ms {
+        state = if matches!(
+            state,
+            State::Offered | State::WaitingApproval | State::Accepted
+        ) && now >= slot.expires_ms
+        {
             State::Expired
         } else if !authorized(db, &slot, now)? {
             State::Unknown
@@ -273,6 +300,11 @@ fn card(db: &Connection, slot: Slot, mut state: State, now: i64) -> Result<Card>
         };
     }
     Ok(Card {
+        detail: if slot.role == Role::Task {
+            Some(tasks::view(db, &slot)?)
+        } else {
+            None
+        },
         slot,
         state,
         run: last.map(|r| r.run.clone()),
@@ -306,7 +338,7 @@ impl Hub {
         let mut result = Vec::new();
         for id in ids {
             let (s, _) = slot(&db, &id?)?;
-            if authorized(&db, &s, now)? && !pending_cancel(&db, &s.id)? {
+            if authorized(&db, &s, now)? {
                 result.push(original(&db, s)?);
             }
             if result.len() == 4 {
@@ -322,10 +354,10 @@ impl Hub {
         let grant = membership(&db, &query.room, &who.device)?;
         let mut q=db.prepare("SELECT id FROM offers
             WHERE room=?1 AND (sender=?2 OR host=?2) AND (?3 IS NULL OR id=?3)
-            AND (role='task' OR EXISTS(SELECT 1 FROM events WHERE room=?1 AND event_id=offers.message AND position>?4))
+            AND ((role='task' AND epoch=?5) OR (role<>'task' AND EXISTS(SELECT 1 FROM events WHERE room=?1 AND event_id=offers.message AND position>?4)))
             ORDER BY created_ms DESC,id LIMIT 32")?;
         let ids = q.query_map(
-            params![query.room, who.device, query.id, grant.floor],
+            params![query.room, who.device, query.id, grant.floor, grant.epoch],
             |r| r.get::<_, String>(0),
         )?;
         let mut cards = Vec::new();
@@ -389,6 +421,9 @@ impl Hub {
                 return Err(Error::Rate);
             }
         }
+        if s.role == Role::Task {
+            tasks::account(&tx, &s, state, &report, now)?
+        }
         let notice = match &report.answer {
             Some(answer) => Some(store_answer(&tx, &s, &who, answer, &report.text, now)?),
             None => None,
@@ -432,7 +467,8 @@ fn check_report(
     cancelled: bool,
 ) -> Result<()> {
     use State::*;
-    if !id(&r.run)
+    if matches!(r.state, Accepted | WaitingApproval) && r.stopped
+        || !id(&r.run)
         || !id(&r.turn)
         || r.seq <= 0
         || r.seq > 1024
@@ -453,9 +489,13 @@ fn check_report(
     }
     let ok = match r.state {
         Accepted => prior == Offered && now < slot.expires_ms && r.seq == 1,
+        WaitingApproval => {
+            slot.role == Role::Task && prior == Accepted && now < slot.expires_ms && !r.started
+        }
         Running => {
-            matches!(prior, Accepted | Running)
-                && slot.role != Role::Task
+            (prior == Running
+                || (slot.role == Role::Task && prior == WaitingApproval)
+                || (slot.role != Role::Task && prior == Accepted))
                 && r.started
                 && !r.stopped
         }

@@ -1,6 +1,8 @@
 //! 本地、显式启用的文本宿主。网络消息不持有本机模型配置和执行命令。
 mod ledger;
 mod model;
+mod review;
+pub use review::Review;
 
 use crate::{
     api::Snapshot,
@@ -137,7 +139,30 @@ impl Worker {
             entry.report.answer = None;
         }
         self.local()?.save(entry, &self.key)?;
-        self.deliver(entry).await
+        self.deliver_checked(entry).await
+    }
+
+    async fn deliver_checked(&self, entry: &mut Entry) -> anyhow::Result<Card> {
+        let initial = self.deliver(entry).await;
+        // 刚刚检查完状态后仍可能有取消请求先于终态入库。仅在已收到终止证据后确认。
+        if entry.report.state == State::Succeeded
+            && entry.report.stopped
+            && matches!(
+                initial
+                    .as_ref()
+                    .err()
+                    .and_then(|e| e.downcast_ref::<Failure>()),
+                Some(Failure::Refused(403))
+            )
+            && self.state(&entry.work.slot).await? == State::CancelRequested
+        {
+            entry.report.state = State::Cancelled;
+            entry.report.answer = None;
+            entry.report.text.clear();
+            self.local()?.save(entry, &self.key)?;
+            return self.deliver(entry).await;
+        }
+        initial
     }
     async fn flush(&self) -> anyhow::Result<()> {
         let ids = self.local()?.pending()?;
@@ -152,7 +177,7 @@ impl Worker {
                 entry.report.text.clear();
                 self.local()?.save(&mut entry, &self.key)?;
             }
-            if let Err(err) = self.deliver(&entry).await {
+            if let Err(err) = self.deliver_checked(&mut entry).await {
                 if matches!(
                     err.downcast_ref::<Failure>(),
                     Some(Failure::Refused(403 | 409 | 412 | 424))
@@ -172,6 +197,9 @@ impl Worker {
         let _exclusive = self.cycle.lock().await;
         self.pulse(false).await?;
         self.flush().await?;
+        if self.drain_reviews().await? {
+            return Ok(true);
+        }
         let beat = self.config.heartbeat();
         let work: Vec<Work> = self.client.call("work", &beat).await?;
         for candidate in work {
@@ -183,7 +211,16 @@ impl Worker {
             let Some(mut entry) = self.local()?.admit(candidate, &self.key)? else {
                 continue;
             };
+            if self.state(&entry.work.slot).await? == State::CancelRequested {
+                entry.report.stopped = true;
+                self.update(&mut entry, State::Cancelled).await?;
+                return Ok(true);
+            }
             if self.deliver(&entry).await?.state != State::Accepted {
+                return Ok(true);
+            }
+            if entry.work.slot.role == Role::Task {
+                self.update(&mut entry, State::WaitingApproval).await?;
                 return Ok(true);
             }
             if e.text.len() > PROMPT_LIMIT {

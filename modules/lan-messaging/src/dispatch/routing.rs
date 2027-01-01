@@ -64,12 +64,16 @@ impl Hub {
         if !(now - 60_000..=now + 60_000).contains(&e.created_ms) {
             return Err(Error::Stale);
         }
-        if !matches!(e.kind, Kind::Normal | Kind::Mention | Kind::AskGroup) {
-            return Err(Error::Denied);
+        if e.kind == Kind::TaskRequest {
+            tasks::validate(&tx, &who, &grant, &e, now)?;
+        } else {
+            if !matches!(e.kind, Kind::Normal | Kind::Mention | Kind::AskGroup) {
+                return Err(Error::Denied);
+            }
+            crate::hub::authorize_message(&tx, &who, &grant, &e)?;
         }
-        crate::hub::authorize_message(&tx, &who, &grant, &e)?;
         if tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM events WHERE room=?1 AND event_id=?2)",
+            "SELECT EXISTS(SELECT 1 FROM events WHERE room=?1 AND event_id=?2 UNION ALL SELECT 1 FROM task_requests WHERE room=?1 AND message=?2)",
             params![e.room, e.event_id],
             |r| r.get::<_, bool>(0),
         )? {
