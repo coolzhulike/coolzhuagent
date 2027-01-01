@@ -142,7 +142,23 @@ fn edit_and_retract_never_overwrite_the_original() {
     e.event_id = nonce().unwrap();
     e.author_seq += 1;
     assert!(lab.hub.submit(t, &lab.frame(&e)).is_err());
-    assert_eq!(lab.pull(0).unwrap().items.len(), 3)
+    assert_eq!(lab.pull(0).unwrap().items.len(), 3);
+    let page = lab.pull(1).unwrap();
+    for revision in &page.items[1..] {
+        let mut ack = Ack {
+            room: ROOM.into(),
+            position: revision.position,
+            read: true,
+        };
+        assert!(lab.hub.ack(&lab.tokens[1], &ack).is_err());
+        ack.read = false;
+        lab.hub.ack(&lab.tokens[1], &ack).unwrap();
+    }
+    let snapshot = lab.hub.snapshot(t).unwrap();
+    assert!(snapshot.rooms[0]
+        .receipts
+        .iter()
+        .all(|r| r.saved == 1 && r.read == 0));
 }
 
 #[test]

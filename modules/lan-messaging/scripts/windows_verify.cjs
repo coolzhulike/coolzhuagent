@@ -67,9 +67,20 @@ run(async browser=>{
     await q.locator('#message').fill('跨重启草稿');
     await q.getByText('草稿已保存',{exact:true}).waitFor();
     await stop(b);
+    // 对端离线，旧版已读不能出现在新版本上。
+    const original=p.locator('.post').filter({hasText:'搜索期间的消息'});
+    await original.getByRole('button',{name:'编辑',exact:true}).click();
+    await p.waitForFunction(()=>document.querySelector('#message').value==='搜索期间的消息');
+    await p.locator('#message').fill('离线期间修订的消息');
+    await named(p,'保存编辑').click();
+    const revised=p.locator('.post').filter({hasText:'离线期间修订的消息'});
+    await revised.getByText('已送达 0/1',{exact:true}).waitFor({timeout:15000});
     const c=await open(browser,'b');
     await c.page.waitForFunction(()=>document.querySelector('#message').value==='跨重启草稿');
     await c.page.getByText('已连接',{exact:true}).waitFor();
+    await c.page.locator('.bubble').filter({hasText:'离线期间修订的消息'}).waitFor();
+    await revised.getByText('已送达 1/1',{exact:true}).waitFor({timeout:15000});
+    console.log('修订版的送达回执独立于原消息');
     await stop(a);
     const peer=c.page;
     await peer.locator('#sync').click();

@@ -104,6 +104,7 @@ def exercise(host, phone, device, exe, root, receipt_fault=False, lifecycle=Fals
         assert len(items) == 7 and "内部字段" not in str(items)
         assert items[-1]["event"]["author"] == ids[1][1]
         print("模拟器群询问确认和一次汇总通过，模型出口共 4 次", flush=True)
+        device.capture("03-summary")
         device.tap("成员")
         for _ in range(3):
             if device.find("label:分享已读进度") and device.find("完成"):
@@ -204,6 +205,7 @@ def task_exercise(host, agents, requests, device, room, receipt_fault, lifecycle
     until(lambda: device.find("任务 · 已完成"), "手机显示实际终态")
     until(lambda: device.find("手机已核对，完成。"), "查看文字交付物")
     assert len(requests) == original + 1 and "mobile-approved" in requests[-1]
+    device.capture("04-task")
     device.tap("查看依据")
     if not device.find("输出 7 Token"):
         device.scroll()
@@ -218,6 +220,7 @@ def task_exercise(host, agents, requests, device, room, receipt_fault, lifecycle
     device.tap("请求取消")
     device.tap("确认取消")
     until(lambda: device.find("任务 · 已取消"), "执行端确认停止")
+    device.capture("05-cancelled")
     until(lambda: not agents[0].local("agent_state")["reviews"], "撤销旧的待审请求")
     assert len(requests) == original + 1
     host.call("sync")

@@ -5,6 +5,9 @@ use rusqlite::{params, OptionalExtension};
 pub struct Message {
     pub event: Event,
     pub position: i64,
+    /// 当前编辑或撤回版本的回执位置。分页和阅读进度始终使用上面的原消息位置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_position: Option<i64>,
     pub state: String,
     pub edited: bool,
     pub retracted: bool,
@@ -113,7 +116,8 @@ impl Replica {
         if at <= 0
             || at > self.cursor(room)?
             || !self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM inbox WHERE room=?1 AND position=?2)",
+                "SELECT EXISTS(SELECT 1 FROM inbox WHERE room=?1 AND position=?2
+                 AND json_extract(body,'$.kind') NOT IN ('edit','retract'))",
                 params![room, at],
                 |r| r.get::<_, bool>(0),
             )?
@@ -147,8 +151,12 @@ impl Replica {
             .optional()?
             .unwrap_or_default();
         let unread = self.db.query_row(
-            "SELECT count(*) FROM inbox WHERE room=?1 AND device<>?2 AND position>?3
-            AND json_extract(body,'$.kind') NOT IN ('edit','retract','task_progress','audit')",
+            "SELECT count(*) FROM inbox i WHERE i.room=?1 AND i.device<>?2 AND i.position>?3
+            AND json_extract(i.body,'$.kind') NOT IN ('edit','retract','task_progress','audit')
+            AND NOT EXISTS(SELECT 1 FROM inbox r
+                WHERE r.room=i.room AND json_extract(r.body,'$.reply_to')=i.eid
+                AND r.device=i.device AND r.seq>i.seq AND r.position>0
+                AND json_extract(r.body,'$.kind')='retract')",
             params![room, self.owner, seen.max(floor)],
             |r| r.get(0),
         )?;
@@ -178,7 +186,10 @@ impl Replica {
         {
             return Err(Error::Invalid);
         }
-        let mut s=self.db.prepare_cached("SELECT body,signature,public,position,state,change_body,change_signature,change_public
+        let mut s=self.db.prepare_cached("SELECT body,signature,public,position,state,change_body,change_signature,change_public,
+            CASE WHEN change_body IS NOT NULL THEN
+              (SELECT position FROM inbox r WHERE r.room=timeline.room AND r.eid=json_extract(timeline.change_body,'$.event_id'))
+            END
             FROM timeline WHERE room=?1 AND ((position>?2 AND (?3<=0 OR position<?3)) OR (position=0 AND (?3=0 OR (?3<0 AND seq< -?3))))
             AND (?4='' OR instr(lower(shown),lower(?4))>0)
             ORDER BY (position=0) DESC,position DESC,seq DESC,eid DESC LIMIT ?5")?;
@@ -236,6 +247,7 @@ impl Replica {
             items.push(Message {
                 event,
                 position: row.get(3)?,
+                revision_position: row.get(8)?,
                 state: row.get(4)?,
                 edited,
                 retracted,

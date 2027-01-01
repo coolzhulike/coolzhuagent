@@ -431,7 +431,8 @@ impl Hub {
             "UPDATE members SET durable=max(durable,?3),
             read_at=CASE WHEN ?4 THEN max(read_at,?3) ELSE read_at END
             WHERE room=?1 AND device=?2 AND delivered>=?3 AND floor<?3 AND
-            EXISTS(SELECT 1 FROM visible_events WHERE room=?1 AND viewer=?2 AND position=?3)",
+            EXISTS(SELECT 1 FROM visible_events WHERE room=?1 AND viewer=?2 AND position=?3
+                   AND (NOT ?4 OR kind NOT IN ('edit','retract')))",
             params![ack.room, who.device, ack.position, ack.read],
         )?;
         if n != 1 {

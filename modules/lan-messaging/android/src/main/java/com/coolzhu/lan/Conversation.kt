@@ -20,7 +20,8 @@ import java.text.DateFormat
 import java.util.Date
 
 internal fun delivery(room: JSONObject, message: JSONObject): String {
-    val ack=room.rows("receipts").find { it.getLong("position")==message.getLong("position") }
+    val position=message.optLong("revision_position", message.getLong("position"))
+    val ack=room.rows("receipts").find { it.getLong("position")==position }
     return when(message.txt("state")){
         "pending" -> "仅本机 · 待同步"
         "stale" -> "成员已变化 · 停止发送"

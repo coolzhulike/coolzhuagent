@@ -74,4 +74,5 @@ def exercise(host, device, phone):
     device.start()
     until(lambda: device.find("本机授权已撤销"), "重启后仍处于撤权状态")
     assert not device.find("跨端验收群") and not alerts()
+    device.capture("06-revoked")
     print("设备撤权和冷启动后活动列表隔离通过", flush=True)

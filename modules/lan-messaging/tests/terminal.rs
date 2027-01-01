@@ -167,7 +167,7 @@ async fn editing_retraction_search_and_draft_boundaries() {
         .is_err());
     call(a, edit).await;
     state(a).await;
-    state(b).await;
+    assert_eq!(state(b).await["rooms"][0]["stats"]["unread"], 1);
     assert_eq!(history(b, "新版本").await["items"][0]["edited"], true);
     assert!(history(b, "草稿").await["items"]
         .as_array()
@@ -175,7 +175,7 @@ async fn editing_retraction_search_and_draft_boundaries() {
         .is_empty());
     call(a,json!({"op":"send","room":"group","epoch":1,"event_id":"retract","draft":{"kind":"retract","text":"","reply_to":"first"}})).await;
     state(a).await;
-    state(b).await;
+    assert_eq!(state(b).await["rooms"][0]["stats"]["unread"], 0);
     let visible = history(b, "").await;
     assert_eq!(visible["items"].as_array().unwrap().len(), 1);
     assert_eq!(visible["items"][0]["retracted"], true);
@@ -441,4 +441,66 @@ async fn a_refused_old_outbox_item_does_not_block_later_messages() {
     let page = history(&lab.nodes[0], "").await;
     assert_eq!(page["items"].as_array().unwrap().len(), 1);
     assert_eq!(page["items"][0]["event"]["text"], "正常消息");
+}
+
+#[tokio::test]
+async fn a_revision_never_inherits_the_original_delivery_receipt() {
+    let lab = Lab::new().await;
+    let [a, b] = &lab.nodes;
+    call(a, send("first", "原文")).await;
+    state(a).await;
+    state(b).await;
+    let original = state(a).await["rooms"][0]["receipts"][0].clone();
+    assert_eq!(original["saved"], 1);
+
+    for (kind, text) in [("edit", "修订"), ("retract", "")] {
+        call(
+            a,
+            json!({"op":"send","room":"group","epoch":1,"event_id":kind,
+            "draft":{"kind":kind,"text":text,"reply_to":"first"}}),
+        )
+        .await;
+        let pending = history(a, "").await;
+        assert_eq!(pending["items"][0]["revision_position"], 0);
+        state(a).await;
+        let page = history(a, "").await;
+        let message = &page["items"][0];
+        let receipt = state(a).await["rooms"][0]["receipts"][0].clone();
+        assert_eq!(message["position"], original["position"]);
+        assert_eq!(message["revision_position"], receipt["position"]);
+        assert_ne!(receipt["position"], original["position"]);
+        assert_eq!(receipt["saved"], 0);
+
+        state(b).await;
+        let delivered = state(a).await;
+        let latest = &delivered["rooms"][0]["receipts"][0];
+        assert_eq!(latest["position"], receipt["position"]);
+        assert_eq!(latest["saved"], 1);
+    }
+}
+
+#[tokio::test]
+async fn reading_a_revision_position_cannot_advance_the_chat_watermark() {
+    let lab = Lab::new().await;
+    let [a, b] = &lab.nodes;
+    call(a, send("first", "原文")).await;
+    state(a).await;
+    call(
+        a,
+        json!({"op":"send","room":"group","epoch":1,"event_id":"changed",
+        "draft":{"kind":"edit","text":"修订","reply_to":"first"}}),
+    )
+    .await;
+    state(a).await;
+    let cursor = state(b).await["rooms"][0]["stats"]["cursor"]
+        .as_i64()
+        .unwrap();
+    assert!(b
+        .invoke(Command::Read {
+            room: "group".into(),
+            position: cursor
+        })
+        .await
+        .is_err());
+    assert_eq!(state(b).await["rooms"][0]["stats"]["seen"], 0);
 }

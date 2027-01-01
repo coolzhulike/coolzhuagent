@@ -120,4 +120,4 @@ python "$lan/scripts/mobile_verify.py" --exe $exe --apk $apk --agents --receipt-
 
 去掉三个可选参数只跑配对与双向收发。`--agents` 增加两台独立 Windows 文字宿主与模拟模型。`--receipt-fault` 在专用调试应用中模拟接纳后本地写入失败。`--lifecycle` 还会让该模拟器进入深度休眠，解除测试态后检查补齐、通知、静音和设备撤权。这两项均依赖 `--agents`。
 
-脚本使用本机合成身份和专用端口映射，实际走证书固定的 TLS、独立数据库、Android Keystore 和 Compose 页面。它能验证跨进程收发、关闭 Hub 和强停测试应用后的恢复，无法验证实际无线网络、相机成像或真机能耗。调试 APK 仅用于测试。
+脚本使用本机合成身份和专用端口映射，实际走证书固定的 TLS、独立数据库、Android Keystore 和 Compose 页面。可附加 `--screenshots <本机输出目录>` 留存配对完成后的合成聊天、离线排队和任务画面。它能验证跨进程收发、编辑版本独立送达、关闭 Hub 和强停测试应用后的恢复，无法验证实际无线网络、相机成像或真机能耗。调试 APK 仅用于测试。

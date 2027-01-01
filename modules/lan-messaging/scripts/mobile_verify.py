@@ -78,7 +78,8 @@ def until(fn, description, seconds=35):
 
 
 class Device:
-    def __init__(self, serial):
+    def __init__(self, serial, screenshots=None):
+        self.screenshots = screenshots
         if not re.fullmatch(r"emulator-\d+", serial):
             raise RuntimeError("请仅使用专用模拟器")
         self.serial = serial
@@ -93,6 +94,17 @@ class Device:
         if result.returncode:
             raise RuntimeError("模拟器操作失败 " + cmd[0])
         return result.stdout.decode("utf8", errors="replace").strip()
+
+    def capture(self, stage):
+        # 仅在合成身份完成配对后留存测试画面，不采集邀请或指纹确认页。
+        if self.screenshots is None:
+            return
+        data = subprocess.check_output(
+            ["adb", "-s", self.serial, "exec-out", "screencap", "-p"], timeout=30)
+        if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise RuntimeError("模拟器截图失败")
+        self.screenshots.mkdir(parents=True, exist_ok=True)
+        (self.screenshots / (stage + ".png")).write_bytes(data)
 
     def start(self):
         self.run("shell", "am", "start", "-W", "-n", PACKAGE + "/.MainActivity")
@@ -121,7 +133,7 @@ class Device:
         x, y, ex, ey = map(int, re.findall(r"\d+", node["bounds"]))
         self.run("shell", "input", "tap", str((x + ex) // 2), str((y + ey) // 2))
 
-    def type(self, value):
+    def type(self, value, prefix=""):
         if not re.fullmatch(r"[\w.-]+", value, re.ASCII):
             raise ValueError("验证只接受合成测试内容")
         # 邀请只走子进程标准输入，不出现在命令行或测试报告。
@@ -132,10 +144,10 @@ class Device:
         deadline = time.monotonic() + 8
         while True:
             typed = [n["text"] for n in self.elements() if n["class"].endswith("EditText")]
-            if value in typed:
+            if prefix + value in typed:
                 break
             if time.monotonic() >= deadline:
-                raise RuntimeError(f"未完整输入测试数据，期望长度 {len(value)}，实际长度 {list(map(len, typed))}")
+                raise RuntimeError(f"未完整输入测试数据，期望长度 {len(prefix + value)}，实际长度 {list(map(len, typed))}")
         if re.search(r"(?:mInputShown|isInputViewShown)=true", self.run("shell", "dumpsys", "input_method")):
             self.run("shell", "input", "keyevent", "KEYCODE_BACK")
 
@@ -149,6 +161,7 @@ def main():
     parser.add_argument("--exe", required=True, type=Path)
     parser.add_argument("--apk", required=True, type=Path)
     parser.add_argument("--serial", default="emulator-5572")
+    parser.add_argument("--screenshots", type=Path, help="可选，保存专用模拟器配对后的合成验收画面")
     parser.add_argument("--agents", action="store_true", help="另启两个隔离的 Windows 文字宿主和计数模型")
     parser.add_argument("--receipt-fault", action="store_true",
                         help="用专用模拟器自带的 sqlite3 模拟本机收据写入故障，需调试 APK")
@@ -157,7 +170,7 @@ def main():
     args = parser.parse_args()
     if args.receipt_fault and not args.agents:
         parser.error("--receipt-fault 需配合 --agents")
-    device = Device(args.serial)
+    device = Device(args.serial, args.screenshots)
     if args.lifecycle and (not args.agents or device.run("shell", "getprop", "ro.build.version.sdk") != "31"):
         parser.error("--lifecycle 需要 API 31 专用模拟器和 --agents")
     if "package:" + PACKAGE in device.run("shell", "pm", "list", "packages", PACKAGE):
@@ -210,18 +223,32 @@ def main():
             return [row["event"]["text"] for row in page["items"]]
 
         assert until(lambda: converged(2), "双向收发和入库回执") == ["桌面发往手机", "android-reply"]
+        until(lambda: device.find("已送达 1/1"), "手机收到桌面入库回执")
+        device.capture("01-chat")
         print("双向消息、设备入库确认通过", flush=True)
+        # 桌面暂不拉取。编辑版不能沿用旧消息已送达的回执。
+        device.tap("编辑")
+        until(lambda: device.find("编辑消息"), "进入编辑模式")
+        device.tap("class:EditText")
+        device.run("shell", "input", "keyevent", "KEYCODE_MOVE_END")
+        device.type("-edited", prefix="android-reply")
+        device.tap("保存")
+        until(lambda: device.find("已送达 0/1"), "等待编辑版独立送达")
+        until(lambda: converged(2) == ["桌面发往手机", "android-reply-edited"], "桌面取得编辑版")
+        until(lambda: device.find("已送达 1/1"), "编辑版已在桌面入库")
+        print("编辑后按新版本确认送达通过", flush=True)
         host.close()
         until(lambda: device.find("连接未知"), "主机离线")
         device.tap("class:EditText")
         device.type("android-offline")
         device.tap("排队")
         until(lambda: device.find("仅本机"), "离线发件箱")
+        device.capture("02-offline")
         device.run("shell", "input", "keyevent", "KEYCODE_HOME")
         device.run("shell", "am", "force-stop", PACKAGE)
         host = Host(exe, root)
         device.start()
-        assert until(lambda: converged(3), "冷启动补传") == ["桌面发往手机", "android-reply", "android-offline"]
+        assert until(lambda: converged(3), "冷启动补传") == ["桌面发往手机", "android-reply-edited", "android-offline"]
         device.tap("跨端验收群")
         until(lambda: device.find("android-offline"), "冷启动后恢复本地副本")
         device.tap("搜索")

@@ -303,7 +303,8 @@ function richText(node,text) {
 function receipt(r,item) {
   const stages={pending:'仅本机 · 待同步',denied:'已拒绝',stale:'成员变化 · 停止发送',unknown:'结果未知',expired:'已过期'};
   if(stages[item.state])return stages[item.state];
-  const ack=r.receipts.find(c=>c.position===item.position);
+  const position=item.revision_position??item.position;
+  const ack=r.receipts.find(c=>c.position===position);
   if(!ack||!ack.total)return 'Hub 已接收';
   return '已送达 '+ack.saved+'/'+ack.total+(ack.read?' · 已读 '+ack.read:'');
 }
