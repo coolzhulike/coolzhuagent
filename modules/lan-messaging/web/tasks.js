@@ -62,7 +62,7 @@ const lanTasks=(()=>{
     const opened=same&&$('dialog-body details')?.open;
     const scroll=same?$('dialog').scrollTop:0;
     const focus=same&&$('dialog-body').contains(document.activeElement)?document.activeElement.textContent:'';
-    header.dataset.record=s.id;header.dataset.seq=String(c.seq);
+    header.dataset.record=s.id;header.dataset.room=s.room;header.dataset.seq=String(c.seq);
     header.dataset.stamp=JSON.stringify([c.state,c.seq,d?.charged,d?.approved]);
     trail.open=!!opened;
     modal('运行详情',...nodes);
@@ -73,12 +73,18 @@ const lanTasks=(()=>{
     const n=++lookup;
     const r=current();
     const watchAll=state.tab==='tasks';
-    const open=$('dialog-body').firstElementChild?.dataset.record;
+    const opened=$('dialog-body').firstElementChild?.dataset;
+    const open=opened?.record;
     let records=[],roomRuns=[];
     let failed=!now();
     if(!failed)try{
       if(watchAll||open)records=await invoke('activity');
       if(r&&lanAgents.agents(r).length)roomRuns=await invoke('status',{data:{room:r.id}});
+      if(open&&inRoom(opened.room)&&![...records,...roomRuns].some(c=>c.slot.id===open)){
+        const selected=await invoke('status',{data:{room:opened.room,id:open}});
+        records.push(...selected.filter(c=>c.slot.role==='task'));
+        if(opened.room===r?.id)roomRuns.push(...selected.filter(c=>c.slot.role!=='task'));
+      }
     }catch{failed=true}
     if(n!==lookup||r?.id!==current()?.id)return;
     activeRoom=r?.id;
@@ -94,10 +100,31 @@ const lanTasks=(()=>{
       }
     }
   }
+  async function verifySubmission(room,event_id){
+    const rows=await invoke('lookup_task',{room,event_id});
+    if(!rows.length)throw Error('暂未查到，不能确认未接纳。请稍后到任务页核对。');
+    const row=rows[0],saved=drafts.get(room);
+    if(saved?.goal.trim()===row.detail?.goal&&saved.delivery.trim()===row.detail.deliverable)
+      drafts.delete(room);
+    detail(row);
+    await refresh();
+  }
   function list(){
     const nodes=lanHost.nodes();
     if(!lanHost.dedicated()&&current()&&lanAgents.agents(current()).length)
       nodes.push(button('在当前会话委派',()=>create(current()),'primary'));
+    for(const room of state.overview.rooms){
+      for(const event_id of room.unconfirmed_tasks||[]){
+        const check=button('查证原号',()=>verifySubmission(room.id,event_id));
+        check.disabled=!now();
+        const hide=button('隐藏提示',()=>confirmAction('隐藏本机提示',
+          '任务可能仍会执行。仅移除这条提示，不会取消或重新发出任务。',
+          ()=>invoke('dismiss_task_hint',{room:room.id,event_id}),'确认隐藏'));
+        const row=el('div','stack');row.dataset.pending=event_id;
+        row.append(el('strong','',titleOf(room)+' · 提交待查'),el('code','fingerprint',event_id),check,hide);
+        nodes.push(row);
+      }
+    }
     nodes.push(el('h3','','最近的任务'));
     if(!now()||unknown)nodes.push(el('p','small','连接未知，恢复后查询原记录。离线时不能委派。'));
     else if(!all.length)nodes.push(el('p','small','暂无可查证的任务。在有 AI 的会话中选择“委派任务”。'));
@@ -211,11 +238,8 @@ const lanTasks=(()=>{
       }catch{
         // 结果不明不产生第二个 ID；用相同签名凭据查证，不进入聊天重试队列。
         modal('接纳未确认',el('p','','任务可能未送达。请先查询原记录，不会自动再次委派。'),el('code','fingerprint',data.event_id),
-          button('查询原记录',async()=>{
-            const rows=await invoke('lookup_task',{room:r.id,event_id:data.event_id});
-            if(!rows.length)throw Error('暂未查到，请稍后从任务页核对。');
-            drafts.delete(r.id);detail(rows[0]);
-          }));
+          button('查询原记录',()=>verifySubmission(r.id,data.event_id)));
+        await refresh();
         return;
       }
       drafts.delete(r.id);dismiss();tabTo('tasks');detail(record);await refresh();

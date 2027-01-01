@@ -35,7 +35,7 @@ async function open(browser, label, width=1440) {
   const unauthorized=await context.request.post(api.href,{data:{op:'info'}});
   assert.equal(unauthorized.status(),403);
   child.once('exit',()=>children.delete(child));
-  return {page,child,context};
+  return {page,child,context,dir};
 }
 async function stop(session) {
   const {page,child,context}=session;

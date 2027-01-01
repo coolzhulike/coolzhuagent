@@ -36,3 +36,8 @@ CREATE TABLE IF NOT EXISTS task_submissions(
     seq INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT NOT NULL, eid TEXT NOT NULL, digest TEXT NOT NULL,
     UNIQUE(room,eid)
 );
+
+-- 仅用于恢复本机查证入口。与 task_submissions 一起提交，隐藏时不移除防重记录。
+CREATE TABLE IF NOT EXISTS task_pending(
+    seq INTEGER PRIMARY KEY REFERENCES task_submissions(seq), floor INTEGER NOT NULL
+);

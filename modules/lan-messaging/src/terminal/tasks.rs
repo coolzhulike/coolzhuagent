@@ -76,7 +76,7 @@ impl Terminal {
         let hash = digest(serde_json::to_vec(data)?);
         let Some(seq) = local
             .view
-            .register_task(&data.room, &data.event_id, &hash)?
+            .register_task(&data.room, &data.event_id, &hash, me.floor)?
         else {
             return Ok(None);
         };
@@ -93,15 +93,44 @@ impl Terminal {
                 live: Some(intent.ticket),
             };
             let receipt: Card = self.client.call("tasks", &request).await?;
+            self.confirm_request(&data.room, &data.event_id, &receipt)?;
             return Ok(serde_json::to_value(receipt)?);
         }
-        let id = task_key(&data.room, &data.event_id);
-        let query = StatusQuery {
-            room: data.room,
-            id: Some(id),
-        };
-        let mut results: Vec<Card> = self.client.call("status", &query).await?;
+        let mut results = self.lookup_task(data.room, data.event_id).await?;
         Ok(serde_json::to_value(results.pop().ok_or(Error::Missing)?)?)
+    }
+
+    fn confirm_request(&self, room: &str, event_id: &str, receipt: &Card) -> Result<()> {
+        let slot = &receipt.slot;
+        if slot.room != room
+            || slot.message != event_id
+            || slot.id != task_key(room, event_id)
+            || slot.sender != self.key.device()
+            || slot.role != crate::dispatch::Role::Task
+        {
+            return Err(Error::Denied);
+        }
+        let local = self.lock()?;
+        local.room(room)?;
+        local.view.clear_task_hint(room, event_id)
+    }
+    pub(super) async fn lookup_task(
+        &self,
+        room: String,
+        event_id: String,
+    ) -> anyhow::Result<Vec<Card>> {
+        self.lock()?.room(&room)?;
+        let query = StatusQuery {
+            id: Some(task_key(&room, &event_id)),
+            room: room.clone(),
+        };
+        let cards: Vec<Card> = self.client.call("status", &query).await?;
+        match cards.as_slice() {
+            [] => {}
+            [card] => self.confirm_request(&room, &event_id, card)?,
+            _ => return Err(Error::Conflict.into()),
+        }
+        Ok(cards)
     }
     pub(super) async fn status(&self, data: StatusQuery) -> anyhow::Result<Value> {
         self.lock()?.room(&data.room)?;

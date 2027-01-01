@@ -108,6 +108,10 @@ pub enum Command {
         data: crate::dispatch::StatusQuery,
     },
     Activity {},
+    DismissTaskHint {
+        room: String,
+        event_id: String,
+    },
     LookupTask {
         room: String,
         event_id: String,
@@ -221,6 +225,7 @@ impl Local {
                         }
                     }
                 }
+                item["unconfirmed_tasks"] = json!(self.view.pending_tasks(&r.id, me.floor)?);
                 item["stats"] = json!(stats);
                 rooms.push(item);
             }
@@ -305,6 +310,11 @@ impl Local {
                     query.trim(),
                     50,
                 )?)?);
+            }
+            Command::DismissTaskHint { room, event_id } => {
+                self.room(&room)?;
+                self.view.clear_task_hint(&room, &event_id)?;
+                return self.overview();
             }
             Command::Read { room, position } => {
                 let (_, _, me) = self.room(&room)?;
@@ -431,12 +441,9 @@ impl Terminal {
                 if !id(&event_id) {
                     return Err(Error::Invalid.into());
                 }
-                return self
-                    .status(crate::dispatch::StatusQuery {
-                        id: Some(crate::dispatch::task_key(&room, &event_id)),
-                        room,
-                    })
-                    .await;
+                return Ok(serde_json::to_value(
+                    self.lookup_task(room, event_id).await?,
+                )?);
             }
             Command::Instant {
                 room,

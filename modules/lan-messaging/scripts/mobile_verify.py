@@ -145,7 +145,11 @@ def main():
     parser.add_argument("--apk", required=True, type=Path)
     parser.add_argument("--serial", default="emulator-5572")
     parser.add_argument("--agents", action="store_true", help="另启两个隔离的 Windows 文字宿主和计数模型")
+    parser.add_argument("--receipt-fault", action="store_true",
+                        help="用专用模拟器自带的 sqlite3 模拟本机收据写入故障，需调试 APK")
     args = parser.parse_args()
+    if args.receipt_fault and not args.agents:
+        parser.error("--receipt-fault 需配合 --agents")
     device = Device(args.serial)
     if "package:" + PACKAGE in device.run("shell", "pm", "list", "packages", PACKAGE):
         raise RuntimeError("此模拟器中已安装同名应用，请选择空白专用测试环境")
@@ -231,7 +235,7 @@ def main():
             device.tap("label:允许局域网连接")
             until(lambda: device.find("已连接"), "恢复连接")
             device.tap("消息")
-            exercise(host, candidate["device"], device, exe, root)
+            exercise(host, candidate["device"], device, exe, root, args.receipt_fault)
     finally:
         try:
             host.close()

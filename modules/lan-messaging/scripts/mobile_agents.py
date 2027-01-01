@@ -5,7 +5,7 @@ import json
 import threading
 import time
 
-from mobile_verify import Host, until
+from mobile_verify import Host, PACKAGE, until
 
 
 def counter(requests):
@@ -48,7 +48,7 @@ def pair(host, agent, label, port):
     return preview["device"], state["actor"]
 
 
-def exercise(host, phone, device, exe, root):
+def exercise(host, phone, device, exe, root, receipt_fault=False):
     requests = []
     room = "mobile-ai"
     with ExitStack() as cleanup:
@@ -131,11 +131,16 @@ def exercise(host, phone, device, exe, root):
         assert requests[-1].startswith("android-followup") and "引用片段" in requests[-1]
         assert "android-normal" not in requests[-1]
         print("引用后点名、保留上下文且不扩大收件人通过", flush=True)
-        task_exercise(host, agents, requests, device, room)
+        task_exercise(host, agents, requests, device, room, receipt_fault)
 
 
-def task_exercise(host, agents, requests, device, room):
-    def submit(goal):
+def task_exercise(host, agents, requests, device, room, receipt_fault):
+    def lab_db(sql):
+        # 仅允许 mobile_verify 在新装的调试应用中调用，测试数据完全合成。
+        return device.run("shell", "run-as", PACKAGE, "sqlite3", "no_backup/messages.db",
+                          script=".bail on\n.timeout 5000\n" + sql + "\n").strip()
+
+    def submit(goal, interrupt=False):
         device.tap("委派任务")
         device.tap("青竹 · android-lab")
         device.tap("class:EditText")
@@ -146,7 +151,18 @@ def task_exercise(host, agents, requests, device, room):
         until(lambda: device.find("已确认本次范围"), "确认本次执行范围")
         assert not agents[0].local("agent_state")["reviews"]
         device.tap("已确认本次范围")
+        if interrupt:
+            lab_db("CREATE TRIGGER no_receipt BEFORE DELETE ON task_pending "
+                   "BEGIN SELECT RAISE(ABORT,'test'); END;")
         device.tap("确认委派")
+        if interrupt:
+            until(lambda: device.find("任务接纳未确认"), "收据未确认不能自动重发")
+            device.run("shell", "am", "force-stop", PACKAGE)
+            assert lab_db("DROP TRIGGER no_receipt; SELECT count(*) FROM task_pending;") == "1"
+            device.start()
+            until(lambda: device.find("已连接"), "重新打开专用手机")
+            device.tap("任务")
+            device.tap("查证原号")
         review = until(lambda: agents[0].local("agent_state")["reviews"], "执行端等待审批")[0]
         until(lambda: device.find("任务 · 等待审批"), "手机不提前展示成功")
         assert not agents[1].local("agent_state")["reviews"]
@@ -166,7 +182,10 @@ def task_exercise(host, agents, requests, device, room):
     device.tap("完成")
     device.tap("消息")
     device.tap("手机协作组")
-    challenge = submit("mobile-cancel")
+    submit("mobile-cancel", receipt_fault)
+    if receipt_fault:
+        assert lab_db("SELECT count(*) FROM task_submissions; SELECT count(*) FROM task_pending;").split() == ["2", "0"]
+        print("模拟提交成功后本机写入失败，强停再启动后原号查证，无第二次提交", flush=True)
     device.tap("请求取消")
     device.tap("确认取消")
     until(lambda: device.find("任务 · 已取消"), "执行端确认停止")

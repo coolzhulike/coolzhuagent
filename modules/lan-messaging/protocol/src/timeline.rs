@@ -274,19 +274,32 @@ impl Replica {
 }
 
 impl Replica {
-    /// 只为首次明确提交分配编号。响应丢失时同 ID 同内容只查证，不重新签发指令。
-    pub fn register_task(&self, room: &str, eid: &str, hash: &str) -> Result<Option<i64>> {
-        if !id(room) || !id(eid) || hash.len() != 64 {
+    /// 第一次明确提交时登记摘要及查证提示。提示不包含任何能重发任务的材料。
+    pub fn register_task(
+        &self,
+        room: &str,
+        eid: &str,
+        hash: &str,
+        floor: i64,
+    ) -> Result<Option<i64>> {
+        if !id(room) || !id(eid) || hash.len() != 64 || floor < 0 {
             return Err(Error::Invalid);
         }
-        if self.db.execute(
+        let tx = self.db.unchecked_transaction()?;
+        let added = tx.execute(
             "INSERT OR IGNORE INTO task_submissions(room,eid,digest) VALUES(?1,?2,?3)",
             params![room, eid, hash],
-        )? == 1
-        {
-            return Ok(Some(self.db.last_insert_rowid()));
+        )? == 1;
+        if added {
+            let seq = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO task_pending(seq,floor) VALUES(?1,?2)",
+                params![seq, floor],
+            )?;
+            tx.commit()?;
+            return Ok(Some(seq));
         }
-        let old: String = self.db.query_row(
+        let old: String = tx.query_row(
             "SELECT digest FROM task_submissions WHERE room=?1 AND eid=?2",
             params![room, eid],
             |r| r.get(0),
@@ -294,6 +307,26 @@ impl Replica {
         if old != hash {
             return Err(Error::Conflict);
         }
+        tx.commit()?;
         Ok(None)
+    }
+    pub fn pending_tasks(&self, room: &str, floor: i64) -> Result<Vec<String>> {
+        let mut q = self.db.prepare_cached(
+            "SELECT eid FROM task_pending p JOIN task_submissions s USING(seq)
+             WHERE s.room=?1 AND p.floor=?2 ORDER BY p.seq DESC LIMIT 32",
+        )?;
+        let rows = q.query_map(params![room, floor], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn clear_task_hint(&self, room: &str, eid: &str) -> Result<()> {
+        if !id(room) || !id(eid) {
+            return Err(Error::Invalid);
+        }
+        self.db.execute(
+            "DELETE FROM task_pending WHERE seq=(
+            SELECT seq FROM task_submissions WHERE room=?1 AND eid=?2)",
+            params![room, eid],
+        )?;
+        Ok(())
     }
 }

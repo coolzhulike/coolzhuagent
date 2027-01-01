@@ -327,17 +327,17 @@ async fn denied_revoked_late_and_restarted_approvals_make_no_request() {
     server.close().await;
 }
 
-#[tokio::test]
-async fn human_client_can_only_issue_fresh_confirmed_in_scope_tasks_and_check_original() {
+async fn paired_request(
+    lab: &Lab,
+    server: &coolzhu_lan::transport::Listener,
+) -> (
+    coolzhu_lan::terminal::Profile,
+    coolzhu_lan::terminal::TaskDraft,
+) {
     use coolzhu_lan::{
-        dispatch::StatusQuery,
         pairing::Endpoint,
-        terminal::{Command, Profile, TaskDraft, Terminal},
+        terminal::{Profile, TaskDraft},
     };
-    let lab = Lab::new();
-    let server = serve(lab.hub.clone(), lab.address, &lab.cert)
-        .await
-        .unwrap();
     let ep = Endpoint::new(server.addr, &lab.cert.der).unwrap();
     let code = lab.hub.invite(&lab.owner.token, &ep).unwrap();
     let user = Profile::generate(ep).unwrap();
@@ -362,10 +362,7 @@ async fn human_client_can_only_issue_fresh_confirmed_in_scope_tasks_and_check_or
             },
         )
         .unwrap();
-    let path = lab.dir.path().join("tasks.db");
-    let client = Terminal::open(&path, &user).unwrap();
-    client.sync().await.unwrap();
-    let mut data = TaskDraft {
+    let data = TaskDraft {
         assistants: vec![],
         room: "group".into(),
         epoch: 3,
@@ -377,6 +374,23 @@ async fn human_client_can_only_issue_fresh_confirmed_in_scope_tasks_and_check_or
         deliverable: "文字说明".into(),
         confirmed: false,
     };
+    (user, data)
+}
+
+#[tokio::test]
+async fn human_client_can_only_issue_fresh_confirmed_in_scope_tasks_and_check_original() {
+    use coolzhu_lan::{
+        dispatch::StatusQuery,
+        terminal::{Command, Terminal},
+    };
+    let lab = Lab::new();
+    let server = serve(lab.hub.clone(), lab.address, &lab.cert)
+        .await
+        .unwrap();
+    let (user, mut data) = paired_request(&lab, &server).await;
+    let path = lab.dir.path().join("tasks.db");
+    let client = Terminal::open(&path, &user).unwrap();
+    client.sync().await.unwrap();
     assert!(client
         .invoke(Command::Task { data: data.clone() })
         .await
@@ -574,4 +588,109 @@ fn disabled_host_can_lose_but_never_gain_scope() {
         allow: true,
     };
     assert!(lab.hub.permission(&lab.owner.token, &invalid).is_err());
+}
+
+#[tokio::test]
+async fn lost_submission_before_network_and_after_receipt_survives_cold_start_without_resend() {
+    use coolzhu_lan::terminal::{Command, Terminal};
+    use serde_json::json;
+
+    let lab = Lab::new();
+    let server = serve(lab.hub.clone(), lab.address, &lab.cert)
+        .await
+        .unwrap();
+    let addr = server.addr;
+    let (user, mut data) = paired_request(&lab, &server).await;
+    data.confirmed = true;
+    let path = lab.dir.path().join("interrupted.db");
+    let open = || Terminal::open(&path, &user).unwrap();
+    let client = open();
+    client.sync().await.unwrap();
+
+    // 本机登记和待查提示必须同成同败。模拟本机写入提示失败。
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_hint BEFORE INSERT ON task_pending
+        BEGIN SELECT RAISE(ABORT,'test'); END;",
+    )
+    .unwrap();
+    let submit = || Command::Task { data: data.clone() };
+    assert!(client.invoke(submit()).await.is_err());
+    db.execute_batch("DROP TRIGGER fail_hint").unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM task_submissions", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(count(&lab), 0);
+    // 取得在线快照后断开，第一次提交的原号持久保留。
+    server.close().await;
+    assert!(client.invoke(submit()).await.is_err());
+    drop(client);
+    let first = data.event_id.clone();
+    let client = open();
+    let offline = client.invoke(Command::Overview {}).await.unwrap();
+    assert_eq!(offline["rooms"][0]["unconfirmed_tasks"], json!([first]));
+    assert!(!offline.to_string().contains(&data.goal));
+    let server = serve(lab.hub.clone(), addr, &lab.cert).await.unwrap();
+    client.sync().await.unwrap();
+    let lookup = |id: &str| Command::LookupTask {
+        room: "group".into(),
+        event_id: id.into(),
+    };
+    assert_eq!(client.invoke(lookup(&first)).await.unwrap(), json!([]));
+    assert!(client.invoke(submit()).await.is_err());
+    assert_eq!(count(&lab), 0);
+
+    // Hub 已接纳，模拟在本地记录结果时失败。不能丢编号，也不能再请求接纳。
+    let mut second = data.clone();
+    second.event_id = nonce().unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER lose_receipt BEFORE DELETE ON task_pending
+        BEGIN SELECT RAISE(ABORT,'test'); END;",
+    )
+    .unwrap();
+    assert!(client
+        .invoke(Command::Task {
+            data: second.clone()
+        })
+        .await
+        .is_err());
+    assert_eq!(count(&lab), 1);
+    drop(client);
+    db.execute_batch("DROP TRIGGER lose_receipt").unwrap();
+    let client = open();
+    client.sync().await.unwrap();
+    let pending = client.invoke(Command::Overview {}).await.unwrap();
+    assert_eq!(
+        pending["rooms"][0]["unconfirmed_tasks"],
+        json!([second.event_id, first])
+    );
+    assert!(pending["rooms"][0]["stats"]
+        .get("unconfirmed_tasks")
+        .is_none());
+    let known = client.invoke(lookup(&second.event_id)).await.unwrap();
+    assert_eq!(known[0]["slot"]["message"], second.event_id);
+    let left = client.invoke(Command::Overview {}).await.unwrap();
+    assert_eq!(left["rooms"][0]["unconfirmed_tasks"], json!([first]));
+    let cleared = client
+        .invoke(Command::DismissTaskHint {
+            room: "group".into(),
+            event_id: first.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(cleared["rooms"][0]["unconfirmed_tasks"], json!([]));
+    assert!(client.invoke(submit()).await.is_err());
+    let same = client.invoke(Command::Task { data: second }).await.unwrap();
+    assert_eq!(same, known[0]);
+    assert_eq!(count(&lab), 1);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM task_submissions", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    server.close().await;
 }

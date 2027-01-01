@@ -85,6 +85,7 @@ impl Session {
                     && !matches!(
                         command,
                         Command::Overview {}
+                            | Command::DismissTaskHint { .. }
                             | Command::History { .. }
                             | Command::Read { .. }
                             | Command::Preferences { .. }

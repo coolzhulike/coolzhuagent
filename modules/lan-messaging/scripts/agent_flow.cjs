@@ -16,7 +16,7 @@ async function grant(p,name){
   await dialog(p).getByRole('button',{name:/撤销 · 真人甲/}).waitFor();
   await p.locator('#close').click();
 }
-async function submit(p,goal,withHelper){
+async function submit(p,goal,withHelper,loseReceipt=false){
   await p.locator('#new-task').click();
   const form=dialog(p);
   const pick=form.getByLabel('执行 AI');
@@ -32,7 +32,8 @@ async function submit(p,goal,withHelper){
   assert.ok((await form.textContent()).includes('test-work'));
   await form.getByLabel(/已确认目标/).check();
   await button(p,'确认委派');
-  await form.locator('[data-record]').waitFor();
+  if(loseReceipt)await named(p,'查询原记录').waitFor();
+  else await form.locator('[data-record]').waitFor();
 }
 async function approve(q,goal,allow=true){
   await tab(q,'tasks');
@@ -55,7 +56,7 @@ async function send(p,text){
 async function result(p,state){
   await dialog(p).locator('[data-record][data-state='+state+']').waitFor({timeout:20000});
 }
-async function runGroup(p,q,b,requests){
+async function runGroup(p,q,b,requests,ownerDir){
   await tab(p,'chats');await p.locator('#new').click();
   await dialog(p).getByLabel('群名称').fill('联调工作组');
   for(const label of ['助理甲','助理乙'])await dialog(p).getByLabel(new RegExp(label)).check();
@@ -118,7 +119,22 @@ async function runGroup(p,q,b,requests){
   assert.ok((await dialog(p).textContent()).includes('42/32768'));
   assert.equal(await p.locator('#feed').getByText(/独立测试目标一|禁止上传/).count(),0);
   await p.locator('#close').click();
-  await submit(p,'发起后取消二',false);
+  // 只在此套测试的新建客户端库中模拟 Hub 已接纳但本机没有写入结果。
+  const {DatabaseSync}=require('node:sqlite');
+  const db=new DatabaseSync(require('node:path').join(ownerDir,'client.db'));
+  db.exec("PRAGMA busy_timeout=5000");
+  try{
+    db.exec("CREATE TRIGGER no_receipt BEFORE DELETE ON task_pending BEGIN SELECT RAISE(ABORT,'test'); END");
+    await submit(p,'发起后取消二',false,true);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM task_pending').get().n,1);
+    db.exec('DROP TRIGGER no_receipt');
+    await p.locator('#close').click();
+    await tab(p,'chats');await tab(p,'tasks');
+    await p.locator('[data-pending]').getByRole('button',{name:'查证原号'}).click();
+    await result(p,'waiting_approval');
+    assert.equal(db.prepare('SELECT count(*) AS n FROM task_pending').get().n,0);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM task_submissions').get().n,2);
+  }finally{db.close()}
   await result(p,'waiting_approval');
   await button(p,'请求取消');
   await button(p,'请求取消');

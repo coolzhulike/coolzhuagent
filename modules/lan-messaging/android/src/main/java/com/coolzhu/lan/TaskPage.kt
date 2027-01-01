@@ -25,17 +25,29 @@ private fun ChatModel.describe(card:JSONObject):String {
 
 @Composable
 internal fun TaskPage(m: ChatModel){
-    val unknown=m.unconfirmed
+    val pending=m.unconfirmed
+    var hiding by remember{mutableStateOf<Unconfirmed?>(null)}
+    hiding?.let { entry ->
+        AlertDialog(onDismissRequest={hiding=null},title={Text("隐藏本机提示")},
+            text={Text("仅移除本机查证入口，任务可能仍会执行。隐藏不会取消任务。")},
+            dismissButton={TextButton(onClick={hiding=null}){Text("返回")}},
+            confirmButton={Button(onClick={m.dismissHint(entry);hiding=null}){Text("确认隐藏")}})
+    }
     Column(Modifier.fillMaxSize(),verticalArrangement=Arrangement.spacedBy(8.dp)){
         if(!m.live || !m.tasksKnown)Small("连接未知，请恢复后查询原记录。不会自动重新发起。")
-        if(unknown!=null){
-            Text("上次提交尚未确认")
-            Small("原号 "+unknown.id)
-            OutlinedButton(onClick={m.lookup(unknown)},enabled=m.live){Text("查证原号")}
-        }
-        if(m.live&&m.tasksKnown&&m.activity.isEmpty())Text("暂无可见的任务。在有 AI 的会话中选择「委派任务」。")
+        if(m.live&&m.tasksKnown&&pending.isEmpty()&&m.activity.isEmpty())Text("暂无可见的任务。在有 AI 的会话中选择「委派任务」。")
         TextButton(onClick={m.sync()},enabled=m.live&&!m.loading){ Text("刷新任务") }
         LazyColumn(Modifier.fillMaxSize()){
+            items(pending,key={"hint-"+it.room+":"+it.id}){ item->
+                val room=m.rooms.firstOrNull{it.txt("id")==item.room}
+                Text((room?.let{title(m,it)}?:"")+" · 提交待查")
+                Small("原号 "+item.id)
+                Row {
+                    OutlinedButton(onClick={m.lookup(item)},enabled=m.live){Text("查证原号")}
+                    TextButton(onClick={hiding=item}){Text("隐藏提示")}
+                }
+                HorizontalDivider()
+            }
             items(m.activity,key={it.slot().txt("id")}){card->
                 val r=m.rooms.find{it.txt("id")==card.slot().txt("room")}
                 if(r!=null) {
