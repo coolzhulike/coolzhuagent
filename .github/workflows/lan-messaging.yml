@@ -81,6 +81,10 @@ jobs:
           distribution: temurin
           java-version: "17"
       - uses: android-actions/setup-android@v3
+        with:
+          # v3 默认附带旧的 tools，当前 SDK 源已无法安装。其他组件在下方按版本安装。
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.14.5"
@@ -89,7 +93,12 @@ jobs:
           toolchain: 1.96.0
           targets: aarch64-linux-android,x86_64-linux-android
       - name: Install SDK and NDK
-        run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+        run: |
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+          test -f "$ANDROID_HOME/platforms/android-36/android.jar"
+          test -x "$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          test -x "$ANDROID_HOME/build-tools/36.0.0/zipalign"
+          test -x "$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
       - name: Build Rust bridge for both Android targets
         run: python3 scripts/android_build.py --app --ndk "$ANDROID_HOME/ndk/28.2.13676358"
       - name: Run JVM tests and check APK
