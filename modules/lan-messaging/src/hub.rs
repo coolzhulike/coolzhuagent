@@ -82,7 +82,7 @@ impl RoomPolicy for Writer<'_> {
         if e.kind == Kind::Notice && self.grant.role != "owner" {
             return Err(Error::Denied);
         }
-        if self.grant.direct && e.kind == Kind::AskGroup {
+        if (self.grant.direct || e.recipients.len() > 3) && e.kind == Kind::AskGroup {
             return Err(Error::Invalid);
         }
         // 任务与 AI 输出必须经专门接纳层。仅有群成员身份不允许直接写入。
@@ -125,10 +125,20 @@ impl RoomPolicy for Writer<'_> {
     }
 }
 
+pub(crate) fn authorize_message(
+    db: &Connection,
+    who: &Access,
+    grant: &Grant,
+    event: &Event,
+) -> Result<()> {
+    Writer { db, who, grant }.authorize(event)
+}
+
 impl Hub {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path)?;
         db.execute_batch(include_str!("schema.sql"))?;
+        db.execute_batch(include_str!("dispatch/schema.sql"))?;
         Ok(Self {
             db: Arc::new(Mutex::new(db)),
             changes: broadcast::channel(256).0,
@@ -199,6 +209,9 @@ impl Hub {
         let mut db = self.connection()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let owner = principal(&tx, token)?;
+        if crate::dispatch::host_exists(&tx, &owner.device)? {
+            return Err(Error::Denied);
+        }
         if others.contains(&owner.device) {
             return Err(Error::Invalid);
         }
@@ -213,6 +226,8 @@ impl Hub {
             room_capacity(&tx, device)?;
             let role = if device == &owner.device {
                 "owner"
+            } else if crate::dispatch::host_exists(&tx, device)? {
+                "agent"
             } else {
                 "member"
             };
@@ -250,7 +265,7 @@ impl Hub {
         if add {
             room_capacity(&tx, device)?;
             let added=tx.execute("INSERT OR IGNORE INTO members(room,device,role,floor)
-              SELECT ?1,device,'member',(SELECT coalesce(max(position),0) FROM events WHERE room=?1)
+              SELECT ?1,device,CASE WHEN EXISTS(SELECT 1 FROM agent_hosts WHERE device=?2) THEN 'agent' ELSE 'member' END,(SELECT coalesce(max(position),0) FROM events WHERE room=?1)
               FROM devices WHERE device=?2 AND enabled=1 AND (SELECT count(*) FROM members WHERE room=?1)<64",
               params![room,device])?;
             if added != 1 {
@@ -298,12 +313,7 @@ impl Hub {
                 duplicate: true,
             });
         }
-        Writer {
-            db: &tx,
-            who: &who,
-            grant: &grant,
-        }
-        .authorize(&e)?;
+        authorize_message(&tx, &who, &grant, &e)?;
         let now = now_ms();
         let count: i64 = tx.query_row(
             "SELECT count(*) FROM events WHERE device=?1 AND at_ms>=?2",
@@ -321,6 +331,7 @@ impl Hub {
             return Err(Error::Conflict);
         }
         let position = tx.last_insert_rowid();
+        crate::dispatch::record(&tx, &e, &grant, input, position, now)?;
         tx.commit()?;
         let _ = self.changes.send(Notice {
             room: e.room,
@@ -447,6 +458,8 @@ impl Hub {
                     latest: r.get(4)?,
                     members: Vec::new(),
                     receipts: Vec::new(),
+                    policy: Default::default(),
+                    decisions: Vec::new(),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -459,6 +472,8 @@ impl Hub {
                 (SELECT floor FROM members WHERE room=?1 AND device=?2) ORDER BY position DESC LIMIT 64) s
             LEFT JOIN audience a ON a.position=s.position GROUP BY s.position ORDER BY s.position DESC")?;
         for room in &mut rooms {
+            room.policy = crate::dispatch::policy(&db, &room.id)?;
+            room.decisions = crate::dispatch::recent(&db, &room.id, &who.device)?;
             room.receipts = receipts
                 .query_map(params![room.id, who.device], |r| {
                     Ok(Receipt {
@@ -483,6 +498,14 @@ impl Hub {
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+        }
+        for room in &mut rooms {
+            for member in &mut room.members {
+                if member.role == "agent" {
+                    member.online = crate::dispatch::binding(&db, &member.device, now)?
+                        .is_some_and(|host| host.online);
+                }
+            }
         }
         Ok(Snapshot {
             device: who.device,

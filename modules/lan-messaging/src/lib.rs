@@ -2,6 +2,7 @@
 pub mod api;
 #[cfg(windows)]
 pub mod desktop;
+pub mod dispatch;
 pub mod hub;
 mod limits;
 pub mod pairing;

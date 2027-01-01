@@ -167,6 +167,9 @@ fn router(hub: Hub, stop: shutdown::Receiver<()>, limits: Arc<crate::limits::Lim
             action(|h, t, b: &Change| h.change_member(t, &b.room, &b.device, b.epoch, b.add)),
         )
         .route("/lan/v1/leave", action(Hub::leave))
+        .route("/lan/v1/intent", action(Hub::intent))
+        .route("/lan/v1/heartbeat", action(Hub::heartbeat))
+        .route("/lan/v1/policy", action(Hub::set_policy))
         .route("/lan/v1/events", action(Hub::submit))
         .route("/lan/v1/changes", action(Hub::pull))
         .route("/lan/v1/acks", action(Hub::ack))

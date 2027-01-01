@@ -50,6 +50,10 @@ pub struct Room {
     pub latest: i64,
     pub members: Vec<Member>,
     pub receipts: Vec<Receipt>,
+    #[serde(default)]
+    pub policy: crate::dispatch::Mode,
+    #[serde(default)]
+    pub decisions: Vec<crate::dispatch::Decision>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -68,6 +72,7 @@ pub struct Snapshot {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Submission {
     pub envelope: Envelope,
     /// 缺省为历史投递，只有显式实时提交有资格请求派发。
@@ -100,6 +105,10 @@ pub struct Candidate {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Contact {
+    #[serde(default)]
+    pub is_agent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<crate::dispatch::Host>,
     pub actor: String,
     pub device: String,
     pub label: String,

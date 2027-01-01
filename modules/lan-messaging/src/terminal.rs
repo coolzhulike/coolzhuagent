@@ -121,6 +121,15 @@ pub enum Command {
         event_id: String,
         draft: Draft,
     },
+    Instant {
+        room: String,
+        epoch: i64,
+        event_id: String,
+        draft: Draft,
+    },
+    Policy {
+        data: crate::dispatch::Policy,
+    },
     Create {
         data: NewRoom,
     },
@@ -167,6 +176,14 @@ impl Local {
             data["actor"] = json!(cache.state.actor);
             data["paired"] = json!(true);
             data["contacts"] = json!(cache.contacts);
+            if !matches!(self.status, "online" | "limited") {
+                for contact in data["contacts"].as_array_mut().into_iter().flatten() {
+                    if let Some(host) = contact.get_mut("host") {
+                        host["online"] = json!(false);
+                        host["accepts_tasks"] = json!(false);
+                    }
+                }
+            }
             for r in &cache.state.rooms {
                 let (_, _, me) = self.room(&r.id)?;
                 let stats = self.view.stats(&r.id, me.floor)?;
@@ -201,7 +218,7 @@ impl Local {
         epoch: i64,
         event_id: String,
         draft: Draft,
-    ) -> Result<Value> {
+    ) -> Result<(Envelope, bool)> {
         let (cache, group, me) = self.room(&room)?;
         if group.epoch != epoch {
             return Err(Error::Stale);
@@ -244,8 +261,7 @@ impl Local {
             created_ms: now_ms(),
             delegation: None,
         };
-        let (_, new) = self.view.enqueue(key, event, Some((&mode, &content)))?;
-        Ok(json!({"event_id":event_id,"new":new}))
+        self.view.enqueue(key, event, Some((&mode, &content)))
     }
     fn execute(&mut self, key: &Identity, command: Command) -> Result<Value> {
         match command {
@@ -305,7 +321,10 @@ impl Local {
                 epoch,
                 event_id,
                 draft,
-            } => return self.queue(key, room, epoch, event_id, draft),
+            } => {
+                let (_, new) = self.queue(key, room, epoch, event_id.clone(), draft)?;
+                return Ok(json!({"event_id":event_id,"new":new}));
+            }
             _ => return Err(Error::Invalid),
         }
         Ok(Value::Null)
@@ -351,6 +370,13 @@ impl Terminal {
     pub async fn invoke(&self, command: Command) -> anyhow::Result<Value> {
         match command {
             Command::Sync {} => {}
+            Command::Instant {
+                room,
+                epoch,
+                event_id,
+                draft,
+            } => return self.instant(room, epoch, event_id, draft).await,
+            Command::Policy { data } => self.client.call::<_, ()>("policy", &data).await?,
             Command::Create { data } => self.client.call::<_, ()>("rooms", &data).await?,
             Command::Member { data } => self.client.call::<_, ()>("membership", &data).await?,
             Command::Leave { data } => self.client.call::<_, ()>("leave", &data).await?,

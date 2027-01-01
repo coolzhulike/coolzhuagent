@@ -227,6 +227,27 @@ impl Hub {
     }
 
     pub fn decide(&self, admin: &str, ticket: &str, approve_device: Option<&str>) -> Result<()> {
+        self.approve_device(admin, ticket, approve_device, None)
+    }
+
+    pub fn pair_agent(
+        &self,
+        admin: &str,
+        ticket: &str,
+        device: &str,
+        config: &crate::dispatch::HostConfig,
+    ) -> Result<()> {
+        crate::dispatch::check_workspace(&config.workspace)?;
+        self.approve_device(admin, ticket, Some(device), Some(config))
+    }
+
+    fn approve_device(
+        &self,
+        admin: &str,
+        ticket: &str,
+        approve_device: Option<&str>,
+        host: Option<&crate::dispatch::HostConfig>,
+    ) -> Result<()> {
         let mut db = self.connection()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         operator(&tx, admin)?;
@@ -234,7 +255,11 @@ impl Hub {
             if device.len() != 64 || !id(device) {
                 return Err(Error::Invalid);
             }
-            let actor = format!("u_{}", &device[..24]);
+            let actor = format!(
+                "{}_{}",
+                if host.is_some() { "ai" } else { "u" },
+                &device[..24]
+            );
             let now = now_ms();
             let rows = tx.execute(
                 "INSERT OR IGNORE INTO devices(device,actor,label,public,token_hash)
@@ -246,6 +271,12 @@ impl Hub {
             if rows != 1 {
                 return Err(Error::Denied);
             }
+            if let Some(config) = host {
+                tx.execute(
+                    "INSERT INTO agent_hosts(device,workspace,tasks) VALUES(?1,?2,?3)",
+                    params![device, config.workspace, config.tasks],
+                )?;
+            }
         }
         if tx.execute("DELETE FROM invitations WHERE ticket=?1", [ticket])? != 1 {
             return Err(Error::Denied);
@@ -256,19 +287,40 @@ impl Hub {
 
     pub fn contacts(&self, token: &str) -> Result<Vec<Contact>> {
         let db = self.connection()?;
-        principal(&db, token)?;
+        let viewer = principal(&db, token)?;
         let mut q = db.prepare(
             "SELECT actor,device,label FROM devices WHERE enabled=1 ORDER BY label,device LIMIT 64",
         )?;
-        let rows = q
+        let mut rows = q
             .query_map([], |r| {
                 Ok(Contact {
+                    host: None,
+                    is_agent: false,
                     actor: r.get(0)?,
                     device: r.get(1)?,
                     label: r.get(2)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let now = now_ms();
+        let admin = operator(&db, token).is_ok();
+        let mut shares = db.prepare(
+            "SELECT EXISTS(SELECT 1 FROM members a JOIN members b USING(room)
+            WHERE a.device=?1 AND b.device=?2)",
+        )?;
+        for contact in &mut rows {
+            if let Some(host) = crate::dispatch::binding(&db, &contact.device, now)? {
+                contact.is_agent = true;
+                if admin
+                    || contact.device == viewer.device
+                    || shares.query_row(params![viewer.device, contact.device], |r| {
+                        r.get::<_, bool>(0)
+                    })?
+                {
+                    contact.host = Some(host);
+                }
+            }
+        }
         Ok(rows)
     }
 

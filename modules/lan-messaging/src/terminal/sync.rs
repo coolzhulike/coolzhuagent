@@ -148,3 +148,55 @@ impl Terminal {
         Ok(sent)
     }
 }
+
+impl Terminal {
+    /// 只有刚刚从界面确认的、首次写入的消息可联网申请即时派发。
+    /// 失败仍保留普通消息。后续 sync 只以历史身份重投原 ID。
+    pub(super) async fn instant(
+        &self,
+        room: String,
+        epoch: i64,
+        event_id: String,
+        draft: Draft,
+    ) -> anyhow::Result<Value> {
+        let _writer = self.network.lock().await;
+        let (envelope, new) = {
+            let mut local = self.lock()?;
+            let (_, r, _) = local.room(&room)?;
+            if local.status != "online"
+                || !matches!(draft.kind, Kind::Mention | Kind::AskGroup)
+                    && !(draft.kind == Kind::Normal
+                        && r.direct
+                        && r.members.iter().any(|m| m.role == "agent"))
+            {
+                return Err(Error::Denied.into());
+            }
+            local.queue(&self.key, room.clone(), epoch, event_id.clone(), draft)?
+        };
+        let mut accepted = false;
+        if new {
+            if let Ok(intent) = self
+                .client
+                .call::<_, crate::dispatch::Intent>("intent", &envelope)
+                .await
+            {
+                let request = Submission {
+                    envelope,
+                    live: Some(intent.ticket),
+                };
+                if let Ok(receipt) = self.client.call::<_, Received>("events", &request).await {
+                    if receipt.event_id == event_id && receipt.position > 0 {
+                        self.lock()?.view.settle(
+                            &room,
+                            &event_id,
+                            &request.envelope.body,
+                            "accepted",
+                        )?;
+                        accepted = true;
+                    }
+                }
+            }
+        }
+        Ok(json!({"event_id":event_id,"new":new,"hub_received":accepted}))
+    }
+}
