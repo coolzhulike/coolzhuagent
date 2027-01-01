@@ -156,6 +156,13 @@ async fn complete_tree(nested: bool) {
         lab.hub.status(&lab.bots[0].token, &q).unwrap().len(),
         if nested { 2 } else { 3 }
     );
+    assert_eq!(lab.hub.activity(&lab.owner.token).unwrap().len(), 3);
+    lab.grant(&lab.owner, 1, 4, false);
+    lab.grant(&lab.owner, 1, 5, true);
+    for who in [&lab.owner, &lab.bots[0], &lab.bots[1], &lab.bots[2]] {
+        assert!(lab.hub.activity(&who.token).unwrap().is_empty());
+        assert!(lab.hub.status(&who.token, &q).unwrap().is_empty());
+    }
     server.close().await;
 }
 

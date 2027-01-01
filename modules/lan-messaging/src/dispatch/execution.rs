@@ -294,6 +294,21 @@ pub(super) fn previous(db: &Connection, id: &str) -> Result<Option<(Report, i64)
         .transpose()
 }
 
+pub(super) fn can_check(db: &Connection, s: &Slot, grant: &Grant) -> Result<bool> {
+    if s.role == Role::Task {
+        return Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_audience WHERE id=?1)",
+            [&s.id],
+            |r| r.get(0),
+        )?);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE room=?1 AND event_id=?2 AND position>?3)",
+        params![s.room, s.message, grant.floor],
+        |r| r.get(0),
+    )?)
+}
+
 pub(super) fn card(db: &Connection, slot: Slot, mut state: State, now: i64) -> Result<Card> {
     let known = previous(db, &slot.id)?;
     let last = known.as_ref().map(|(report, _)| report);
@@ -305,10 +320,13 @@ pub(super) fn card(db: &Connection, slot: Slot, mut state: State, now: i64) -> R
         ) && now >= slot.expires_ms
         {
             State::Expired
+        } else if pending_cancel(db, &slot.id)?
+            && binding(db, &slot.host, now)?
+                .is_some_and(|h| h.online && h.generation == slot.generation)
+        {
+            State::CancelRequested
         } else if !authorized(db, &slot, now)? {
             State::Unknown
-        } else if pending_cancel(db, &slot.id)? {
-            State::CancelRequested
         } else {
             state
         };
@@ -366,16 +384,38 @@ impl Hub {
         Ok(result)
     }
 
+    /// 仅在本人仍可见的成员范围中查询。房主和 Hub 管理员没有隐式旁观权限。
+    pub fn activity(&self, token: &str) -> Result<Vec<Card>> {
+        let db = self.connection()?;
+        let who = principal(&db, token)?;
+        let now = now_ms();
+        let mut q = db.prepare(
+            "SELECT o.id FROM task_audience a JOIN offers o USING(id)
+            JOIN members m ON m.room=a.room AND m.device=?1
+            WHERE a.owner=?1 OR o.sender=?1 OR o.host=?1
+            ORDER BY (o.created_ms>?2 AND (o.state='running' OR
+              (o.state IN ('offered','accepted','waiting_approval') AND o.expires_ms>?3))) DESC,
+              o.created_ms DESC,o.id LIMIT 32",
+        )?;
+        let mut rows = q.query(params![who.device, now - 600_000, now])?;
+        let mut result = vec![];
+        while let Some(row) = rows.next()? {
+            let (s, state) = slot(&db, &row.get::<_, String>(0)?)?;
+            result.push(card(&db, s, state, now)?);
+        }
+        Ok(result)
+    }
+
     pub fn status(&self, token: &str, query: &StatusQuery) -> Result<Vec<Card>> {
         let db = self.connection()?;
         let who = principal(&db, token)?;
         let grant = membership(&db, &query.room, &who.device)?;
         let mut q=db.prepare("SELECT id FROM offers
             WHERE room=?1 AND (sender=?2 OR host=?2 OR EXISTS(SELECT 1 FROM task_requests t WHERE t.id=offers.id AND t.owner=?2)) AND (?3 IS NULL OR id=?3)
-            AND ((role='task' AND epoch=?5) OR (role<>'task' AND EXISTS(SELECT 1 FROM events WHERE room=?1 AND event_id=offers.message AND position>?4)))
+            AND ((role='task' AND EXISTS(SELECT 1 FROM task_audience WHERE id=offers.id)) OR (role<>'task' AND EXISTS(SELECT 1 FROM events WHERE room=?1 AND event_id=offers.message AND position>?4)))
             ORDER BY created_ms DESC,id LIMIT 32")?;
         let ids = q.query_map(
-            params![query.room, who.device, query.id, grant.floor, grant.epoch],
+            params![query.room, who.device, query.id, grant.floor],
             |r| r.get::<_, String>(0),
         )?;
         let mut cards = Vec::new();
@@ -397,7 +437,10 @@ impl Hub {
         if who.device != s.host || who.actor != s.target {
             return Err(Error::Denied);
         }
-        membership(&tx, &s.room, &who.device)?;
+        let grant = membership(&tx, &s.room, &who.device)?;
+        if !can_check(&tx, &s, &grant)? {
+            return Err(Error::Denied);
+        }
         let host = binding(&tx, &who.device, now)?.ok_or(Error::Denied)?;
         if !host.active || s.generation != host.generation || s.workspace != host.workspace {
             return Err(Error::Stale);

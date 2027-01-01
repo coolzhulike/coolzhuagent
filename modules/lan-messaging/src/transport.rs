@@ -172,6 +172,7 @@ fn router(hub: Hub, stop: shutdown::Receiver<()>, limits: Arc<crate::limits::Lim
         .route("/lan/v1/work", action(Hub::work))
         .route("/lan/v1/runs", action(Hub::report))
         .route("/lan/v1/status", action(Hub::status))
+        .route("/lan/v1/activity", action(|h, t, _: &()| h.activity(t)))
         .route("/lan/v1/permission", action(Hub::permission))
         .route("/lan/v1/tasks", action(Hub::task))
         .route("/lan/v1/child", action(Hub::child))

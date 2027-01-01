@@ -68,8 +68,16 @@ impl Worker {
                     return Err(err)
                 }
                 _ => {
-                    // 成员或工作区已变化。停止本机等待，绝不在重连后消费旧决定。
-                    self.update(&mut entry, State::Rejected).await?;
+                    // 成员或工作区已变化。终止本机等待。失去查证资格后不得索取旧任务的详情。
+                    if let Err(e) = self.update(&mut entry, State::Rejected).await {
+                        if !matches!(
+                            e.downcast_ref::<Failure>(),
+                            Some(Failure::Refused(403 | 412 | 424))
+                        ) {
+                            return Err(e);
+                        }
+                        self.local()?.sent(&entry.report.id, entry.report.seq)?;
+                    }
                     return Ok(true);
                 }
             }

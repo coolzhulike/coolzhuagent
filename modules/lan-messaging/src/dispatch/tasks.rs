@@ -147,7 +147,19 @@ impl Hub {
         if grant.epoch != p.epoch {
             return Err(Error::Stale);
         }
-        let host = host_for(&tx, &p.room, &p.agent)?;
+        let host = if p.allow {
+            host_for(&tx, &p.room, &p.agent)?
+        } else {
+            // 暂停只阻止新增授权，不能阻止房主撤销已经授予的委派关系。
+            tx.query_row(
+                "SELECT s.host FROM task_scope s JOIN devices d ON d.device=s.host
+                WHERE s.room=?1 AND s.requester=?2 AND d.actor=?3",
+                params![p.room, p.requester, p.agent],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Error::Denied)?
+        };
         if p.allow
             && tx.query_row(
                 "SELECT count(*)>=64 FROM task_scope WHERE room=?1",
@@ -327,12 +339,13 @@ impl Hub {
         let request: Cancel = input.read(&who.device, &who.public)?;
         let now = now_ms();
         let (s, state) = execution::slot(&tx, &request.id)?;
+        let grant = membership(&tx, &s.room, &who.device)?;
         if request.requester != who.device
             || (s.sender != who.device
                 && (s.role != Role::Task || tree::owner(&tx, &s.id)? != who.device))
-            || request.epoch != s.epoch
+            || request.epoch != grant.epoch
             || request.room != s.room
-            || membership(&tx, &s.room, &who.device)?.epoch != s.epoch
+            || !execution::can_check(&tx, &s, &grant)?
         {
             return Err(Error::Denied);
         }

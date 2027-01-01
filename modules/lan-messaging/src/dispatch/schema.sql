@@ -75,3 +75,26 @@ CREATE TABLE IF NOT EXISTS summary_plans(
     summary TEXT UNIQUE REFERENCES offers(id), sources TEXT
 );
 CREATE INDEX IF NOT EXISTS pending_summaries ON summary_plans(ends_ms) WHERE summary IS NULL;
+
+-- 查证资格和执行资格分离。重入房间或重新授予相同权限不恢复旧证据。
+CREATE TABLE IF NOT EXISTS task_audience(
+    id TEXT PRIMARY KEY REFERENCES task_requests(id),
+    room TEXT NOT NULL, root TEXT NOT NULL, owner TEXT NOT NULL, host TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS task_audience_root ON task_audience(room,owner,root);
+CREATE TRIGGER IF NOT EXISTS freeze_task_audience AFTER INSERT ON task_requests
+BEGIN
+    INSERT INTO task_audience(id,room,root,owner,host)
+    SELECT NEW.id, NEW.room, NEW.root, NEW.owner, host FROM offers WHERE id=NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS retire_task_audience AFTER DELETE ON task_scope
+BEGIN
+    DELETE FROM task_audience WHERE room=OLD.room AND owner=OLD.requester AND root IN
+        (SELECT t.root FROM task_requests t JOIN offers o USING(id)
+         WHERE t.room=OLD.room AND t.owner=OLD.requester AND o.host=OLD.host);
+END;
+-- 老库只补录仍处于原始有效版本的邀请。撤销和重入必定推进版本。
+INSERT OR IGNORE INTO task_audience(id,room,root,owner,host)
+SELECT t.id,t.room,t.root,t.owner,o.host FROM task_requests t JOIN offers o USING(id)
+ JOIN rooms r ON r.id=t.room AND r.epoch=o.epoch
+ JOIN task_scope a ON a.room=t.room AND a.requester=t.owner AND a.host=o.host;

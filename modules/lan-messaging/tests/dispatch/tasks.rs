@@ -388,6 +388,12 @@ async fn human_client_can_only_issue_fresh_confirmed_in_scope_tasks_and_check_or
         .unwrap();
     assert_eq!(first["state"], "offered");
     assert_eq!(first["detail"]["goal"], data.goal);
+    let visible = client.invoke(Command::Activity {}).await.unwrap();
+    assert_eq!(visible[0]["slot"], first["slot"]);
+    for who in [&lab.owner, &lab.reader, &lab.bots[1]] {
+        assert!(lab.hub.activity(&who.token).unwrap().is_empty());
+    }
+    assert_eq!(lab.hub.activity(&lab.bots[0].token).unwrap().len(), 1);
     let task_id = first["slot"]["id"].as_str().unwrap().to_string();
     assert!(lab.cards("group").is_empty());
     drop(client);
@@ -425,4 +431,128 @@ async fn human_client_can_only_issue_fresh_confirmed_in_scope_tasks_and_check_or
     assert_eq!(one.as_array().unwrap().len(), 1);
     assert_eq!(count(&lab), 1);
     server.close().await;
+}
+
+#[tokio::test]
+async fn pause_keeps_status_and_current_cancellation_but_not_approval_or_reissued_access() {
+    let lab = Lab::new();
+    let provider = Counter::start(0).await;
+    let server = serve(lab.hub.clone(), lab.address, &lab.cert)
+        .await
+        .unwrap();
+    let a = lab.worker(&server, provider.port, 0).await;
+    lab.grant(&lab.owner, 0, 1, true);
+    lab.submit_task(1, 2);
+    a.cycle().await.unwrap();
+    let review = a.reviews().await.unwrap().remove(0);
+    let card = lab.cards("group").remove(0);
+    assert_eq!(card.state, State::WaitingApproval);
+    let change = |mode, epoch| {
+        lab.hub
+            .set_policy(
+                &lab.owner.token,
+                &Policy {
+                    room: "group".into(),
+                    mode,
+                    epoch,
+                },
+            )
+            .unwrap()
+    };
+    change(Mode::Paused, 2);
+    assert_eq!(lab.cards("group")[0].state, State::Unknown);
+    assert!(a
+        .decide(&Approval {
+            challenge: review.challenge,
+            allow: true
+        })
+        .await
+        .is_err());
+    assert!(lab.cancel_as(&lab.owner, &card).is_err());
+    let request = lab
+        .owner
+        .key
+        .attest(&Cancel {
+            id: card.slot.id.clone(),
+            room: "group".into(),
+            requester: lab.owner.key.device(),
+            epoch: 3,
+            run: card.run.clone(),
+        })
+        .unwrap();
+    assert_eq!(
+        lab.hub.cancel(&lab.owner.token, &request).unwrap().state,
+        State::CancelRequested
+    );
+    assert!(a.cycle().await.unwrap());
+    assert_eq!(lab.cards("group")[0].state, State::Cancelled);
+    change(Mode::Mentions, 3);
+    lab.hub
+        .change_member(
+            &lab.owner.token,
+            "group",
+            &lab.reader.key.device(),
+            4,
+            false,
+        )
+        .unwrap();
+    assert_eq!(lab.cards("group")[0].state, State::Cancelled);
+    lab.grant(&lab.owner, 0, 5, false);
+    lab.grant(&lab.owner, 0, 6, true);
+    assert!(lab.cards("group").is_empty());
+    let reopened = Hub::open(&lab.dir.path().join("lab.db")).unwrap();
+    let query = StatusQuery {
+        room: "group".into(),
+        id: Some(card.slot.id),
+    };
+    for who in [&lab.owner, &lab.bots[0]] {
+        assert!(reopened.status(&who.token, &query).unwrap().is_empty());
+        assert!(reopened.activity(&who.token).unwrap().is_empty());
+    }
+    assert_eq!(provider.calls(), 0);
+    server.close().await;
+}
+
+#[test]
+fn leaving_then_rejoining_never_recovers_old_private_tasks() {
+    let lab = Lab::new();
+    lab.grant(&lab.owner, 0, 1, true);
+    let card = lab.submit_task(1, 2);
+    let bot = &lab.bots[0];
+    for (epoch, add) in [(2, false), (3, true)] {
+        lab.hub
+            .change_member(&lab.owner.token, "group", &bot.key.device(), epoch, add)
+            .unwrap();
+    }
+    lab.grant(&lab.owner, 0, 4, true);
+    let query = StatusQuery {
+        room: "group".into(),
+        id: Some(card.slot.id),
+    };
+    assert!(lab.hub.status(&bot.token, &query).unwrap().is_empty());
+    assert!(lab.cards("group").is_empty());
+    lab.submit_task(2, 5);
+    assert_eq!(lab.cards("group").len(), 1);
+}
+
+#[test]
+fn disabled_host_can_lose_but_never_gain_scope() {
+    let lab = Lab::new();
+    let a = &lab.bots[0];
+    lab.grant(&lab.owner, 0, 1, true);
+    lab.submit_task(1, 2);
+    lab.hub
+        .fence(&lab.owner.token, &a.key.device(), 1, false)
+        .unwrap();
+    assert_eq!(lab.hub.activity(&lab.owner.token).unwrap().len(), 1);
+    lab.grant(&lab.owner, 0, 3, false);
+    assert!(lab.hub.activity(&lab.owner.token).unwrap().is_empty());
+    let invalid = Permission {
+        room: "group".into(),
+        epoch: 4,
+        requester: lab.owner.key.device(),
+        agent: a.actor.clone(),
+        allow: true,
+    };
+    assert!(lab.hub.permission(&lab.owner.token, &invalid).is_err());
 }

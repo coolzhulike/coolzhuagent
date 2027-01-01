@@ -107,6 +107,7 @@ pub enum Command {
     Status {
         data: crate::dispatch::StatusQuery,
     },
+    Activity {},
     Overview {},
     History {
         room: String,
@@ -389,6 +390,13 @@ impl Terminal {
             Command::Task { data } => return self.task(data).await,
             Command::Cancel { room, id, run } => return self.cancel(room, id, run).await,
             Command::Permission { data } => self.client.call::<_, ()>("permission", &data).await?,
+            Command::Activity {} => {
+                let mut results: Vec<crate::dispatch::Card> =
+                    self.client.call("activity", &()).await?;
+                let local = self.lock()?;
+                results.retain(|c| local.room(&c.slot.room).is_ok());
+                return Ok(serde_json::to_value(results)?);
+            }
             Command::Status { data } => {
                 self.lock()?.room(&data.room)?;
                 return Ok(serde_json::to_value(
