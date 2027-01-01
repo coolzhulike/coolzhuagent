@@ -17,6 +17,7 @@ use std::{
 pub(super) struct Counter {
     pub port: u16,
     calls: Arc<AtomicUsize>,
+    prompts: Arc<std::sync::Mutex<Vec<String>>>,
     server: tokio::task::JoinHandle<()>,
 }
 impl Drop for Counter {
@@ -30,7 +31,10 @@ impl Counter {
         let port = listener.local_addr().unwrap().port();
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = calls.clone();
+        let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = prompts.clone();
         let routes=Router::new().route("/v1/chat/completions",post(move |headers:HeaderMap,Json(body):Json<Value>|{
+            let captured=captured.clone();
             let counter=counter.clone();
             async move{
                 assert!(!headers.contains_key("authorization"));
@@ -38,6 +42,7 @@ impl Counter {
                 assert_eq!(body["messages"].as_array().unwrap().len(),1);
                 assert_eq!(body["messages"][0]["role"],"user");
                 assert_eq!(body["max_tokens"],512);
+                captured.lock().unwrap().push(body["messages"][0]["content"].as_str().unwrap().to_string());
                 counter.fetch_add(1,Ordering::SeqCst);
                 let chunk=|v|format!("data: {v}\r\n\r\n");
                 let one=chunk(json!({"choices":[{"delta":{"content":"第一段","reasoning_content":"私密调试内容"}}]}));
@@ -55,8 +60,12 @@ impl Counter {
         Self {
             port,
             calls,
+            prompts,
             server,
         }
+    }
+    pub(super) fn prompts(&self) -> Vec<String> {
+        self.prompts.lock().unwrap().clone()
     }
     pub fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)

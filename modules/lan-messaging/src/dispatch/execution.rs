@@ -116,7 +116,7 @@ impl Work {
             || !id(&slot.target)
             || slot.expires_ms <= slot.created_ms
             || slot.expires_ms > slot.created_ms.saturating_add(TASK_MS)
-            || (slot.role != Role::Summary && !self.sources.is_empty())
+            || (slot.role == Role::Task && !self.sources.is_empty())
             || (slot.role != Role::Task && self.challenge_nonce.is_some())
             || (slot.role != Role::Task && slot.task.is_some())
             || config.stop
@@ -146,7 +146,10 @@ impl Work {
             Role::Reply
                 if e.kind == Kind::Normal
                     || (matches!(e.kind, Kind::Mention | Kind::AskGroup | Kind::AskSummary)
-                        && e.recipients.iter().any(|id| id == actor)) => {}
+                        && e.recipients.iter().any(|id| id == actor)) =>
+            {
+                self.reply_input(&e)?;
+            }
             _ => return Err(Error::Denied),
         }
         Ok(e)
@@ -239,7 +242,11 @@ pub(super) fn original(db: &Connection, slot: Slot) -> Result<Work> {
         .optional()?
         .ok_or(Error::Missing)?;
     Ok(Work {
-        sources: summary::material(db, &slot)?,
+        sources: if slot.role == Role::Reply {
+            quote::material(db, &slot)?
+        } else {
+            summary::material(db, &slot)?
+        },
         slot,
         envelope: Envelope { body, signature },
         public,
@@ -267,10 +274,16 @@ pub(super) fn authorized(db: &Connection, slot: &Slot, now: i64) -> Result<bool>
         params![slot.room, slot.epoch, slot.sender, slot.host, slot.target],
         |r| r.get(0),
     )?;
-    if slot.role!=Role::Task && db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM events WHERE room=?1 AND original=?2 AND kind IN ('edit','retract'))",
-        params![slot.room,slot.message],|r|r.get::<_,bool>(0))? {
-        return Ok(false)
+    if slot.role != Role::Task
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events
+          WHERE room=?1 AND kind IN ('edit','retract') AND
+          (original=?2 OR original=(SELECT original FROM events WHERE room=?1 AND event_id=?2)))",
+            params![slot.room, slot.message],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Ok(false);
     }
     Ok(same
         && host.online

@@ -229,7 +229,7 @@ impl Worker {
             let prompt = if entry.work.slot.role == Role::Summary {
                 entry.work.summary_input(&e)?.0
             } else {
-                e.text
+                entry.work.reply_input(&e)?
             };
             if prompt.len() > PROMPT_LIMIT {
                 self.update(&mut entry, State::Rejected).await?;

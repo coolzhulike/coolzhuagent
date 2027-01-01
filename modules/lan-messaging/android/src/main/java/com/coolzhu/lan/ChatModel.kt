@@ -367,7 +367,7 @@ internal class ChatModel(private val app: Application) : AndroidViewModel(app) {
         if (kind in targeted && (r.optBoolean("direct") || targets?.any { it !in eligible(r) }==true))
             throw LanException("目标已变，请重新选择")
         pending()?.let { writeDraft(it) }
-        if(mode=="normal" && kind in targeted && body.isNotEmpty()){
+        if(mode=="normal" && kind in targeted && (body.isNotEmpty() || parent.isNotEmpty())){
             val transferred=call("target_draft","room" to selected,"original" to content(),"kind" to kind)
             if(!transferred.optBoolean("moved")) error="已保留各模式原有草稿。"
         }
@@ -395,8 +395,10 @@ internal class ChatModel(private val app: Application) : AndroidViewModel(app) {
     }
     fun quote(event: JSONObject, editing: Boolean) = execute {
         pending()?.let { writeDraft(it) }
-        mode = if (editing) "edit" else "normal"
-        restore()
+        if (editing || mode=="edit") {
+            mode = if (editing) "edit" else "normal"
+            restore()
+        }
         parent = event.txt("event_id")
         edit(if (editing) event.txt("text") else body)
     }

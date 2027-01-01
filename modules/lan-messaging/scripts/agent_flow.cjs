@@ -78,6 +78,15 @@ async function runGroup(p,q,b,requests){
   await p.locator('.bubble').filter({hasText:'本机已收到，核对完成。'}).first().waitFor({timeout:16000});
   assert.deepEqual(requests,['请确认收到']);
   assert.equal(await p.locator('#message').inputValue(),'');
+  // 先选引用，再点头像。引用只是资料，只有明确选择的回答者会收到追问。
+  await p.locator('.body').filter({hasText:'本机已收到，核对完成。'}).first()
+    .getByRole('button',{name:'回复',exact:true}).click();
+  await named(p,'点名 助理甲').first().click();
+  await p.locator('#quote').waitFor();
+  await send(p,'请补充说明');
+  await p.locator('.bubble').filter({hasText:'本机已收到，核对完成。'}).nth(2).waitFor({timeout:16000});
+  assert.equal(requests.length,2);
+  assert.ok(requests[1].startsWith('请补充说明')&&requests[1].includes('本机已收到，核对完成。'));
   await member(p,'助理甲').waitFor();
   await button(p,'设置回复策略');
   await button(p,'允许群询问');
@@ -90,13 +99,13 @@ async function runGroup(p,q,b,requests){
   await button(p,'确定回答者');
   await send(p,'请分别作答并汇总');
   await dialog(p).getByText(/助理乙 · 唯一汇总者/).waitFor();
-  assert.equal(requests.length,1);
+  assert.equal(requests.length,2);
   await inspect(p,'confirm-group');
   await button(p,'确认询问');
   await p.locator('.bubble').filter({hasText:'群询问汇总 · 已收 2/2'}).waitFor({timeout:22000});
-  assert.equal(requests.length,4);
+  assert.equal(requests.length,5);
   assert.equal(requests.filter(x=>x==='请分别作答并汇总').length,2);
-  assert.ok(requests[3].includes('第 2 位的回答'));
+  assert.ok(requests[4].includes('第 2 位的回答'));
   await inspect(p,'group-replies');
   for(const name of ['助理甲','助理乙'])await grant(p,name);
   await submit(p,'独立测试目标一',true);
@@ -104,7 +113,7 @@ async function runGroup(p,q,b,requests){
   await approve(b,'独立测试目标一');
   await result(p,'succeeded');
   await inspect(p,'task-proof');
-  assert.equal(requests.length,6);
+  assert.equal(requests.length,7);
   assert.ok(requests.at(-1).includes('协作者 1'));
   assert.ok((await dialog(p).textContent()).includes('42/32768'));
   assert.equal(await p.locator('#feed').getByText(/独立测试目标一|禁止上传/).count(),0);
@@ -115,12 +124,12 @@ async function runGroup(p,q,b,requests){
   await button(p,'请求取消');
   await closed(p);
   await p.locator('.task-row[data-state=cancelled]').filter({hasText:'发起后取消二'}).waitFor({timeout:15000});
-  assert.equal(requests.length,6);
+  assert.equal(requests.length,7);
   await submit(p,'主机明确拒绝三',false);
   await approve(q,'主机明确拒绝三',false);
   await result(p,'rejected');
   await p.locator('#close').click();
-  assert.equal(requests.length,6);
+  assert.equal(requests.length,7);
   await inspect(p,'tasks');
   await tab(p,'contacts');
   await p.locator('#side-content .person').filter({hasText:'助理甲'}).click();
@@ -128,7 +137,7 @@ async function runGroup(p,q,b,requests){
   await p.locator('#room-name').filter({hasText:'助理甲'}).waitFor();
   await send(p,'只发给助理甲');
   await p.locator('.bubble').filter({hasText:'本机已收到'}).waitFor({timeout:15000});
-  assert.equal(requests.length,7);
+  assert.equal(requests.length,8);
   await sync(q);await sync(b);
   assert.equal(await q.locator('#feed').getByText(/禁止上传/).count(),0);
   await tab(p,'chats');

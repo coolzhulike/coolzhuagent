@@ -192,6 +192,9 @@ fn plan(
         Route::Silent(reason) => return Ok((reason, vec![])),
         Route::Reply(targets) => targets,
     };
+    if let Some(reason) = quote::refusal(db, e)? {
+        return Ok((reason, vec![]));
+    }
     let mut resolved = Vec::new();
     for actor in actors {
         let Some(target) = resolve(db, e, &actor, now)? else {

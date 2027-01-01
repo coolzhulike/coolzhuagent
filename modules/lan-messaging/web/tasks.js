@@ -5,6 +5,7 @@ const lanTasks=(()=>{
     succeeded:'已完成',failed:'失败',rejected:'已拒绝',expired:'已过期',cancelled:'已取消',unknown:'结果未知'};
   const reasons={offered:'已请求回答',not_mentioned:'未点名 · 静默',notice:'公告 · 静默',human_only:'真人私聊',history:'补传 · 不执行',
     unavailable:'目标未在线',target_missing:'目标不存在',busy:'目标队列已满',paused:'已暂停',not_enabled:'未启用群询问',
+    quote_unavailable:'引用已变更或不可用 · 未请求回答',question_too_long:'提问过长 · 未请求回答',
     non_human:'AI 消息 · 静默',state_only:'状态消息'};
   const role={summary:'群询问汇总',reply:'文字回答',task:'文字任务'};
   const done=c=>['succeeded','failed','rejected','expired','cancelled'].includes(c.state);

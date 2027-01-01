@@ -61,6 +61,7 @@ internal val policyNames=mapOf("paused" to "AI 已暂停","mentions" to "仅点�
 internal val stateNames=mapOf("offered" to "等待接单","accepted" to "已接纳","waiting_approval" to "等待审批",
     "running" to "运行中","cancel_requested" to "请求取消中","succeeded" to "已完成","failed" to "失败",
     "rejected" to "已拒绝","expired" to "已过期","cancelled" to "已取消","unknown" to "结果未知")
-internal val reasonNames=mapOf("offered" to "已请求回答","not_mentioned" to "未点名 · 静默","notice" to "公告 · 静默",
+internal val reasonNames=mapOf("quote_unavailable" to "引用已变更或不可用 · 未请求回答",
+    "question_too_long" to "提问过长 · 未请求回答","offered" to "已请求回答","not_mentioned" to "未点名 · 静默","notice" to "公告 · 静默",
     "history" to "补传 · 不执行","unavailable" to "目标未在线","target_missing" to "目标不存在",
     "busy" to "目标队列已满","paused" to "已暂停","not_enabled" to "未开启群询问")

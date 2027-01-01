@@ -30,6 +30,11 @@ internal fun delivery(room: JSONObject, message: JSONObject): String {
         else -> "待核对"
     }
 }
+private fun ChatModel.excerpt(id:String):String {
+    val row=messages.find { it.getJSONObject("event").txt("event_id")==id } ?: return "引用消息"
+    return if(row.optBoolean("retracted")) "已撤回" else row.getJSONObject("event").txt("text").take(60)
+}
+
 @Composable
 private fun Message(m: ChatModel, room: JSONObject, msg: JSONObject) {
     val event=msg.getJSONObject("event")
@@ -48,7 +53,9 @@ private fun Message(m: ChatModel, room: JSONObject, msg: JSONObject) {
                     val targets=event.strings("recipients")
                     if(targets.isNotEmpty())Small((if(event.txt("kind")=="ask_summary")"首位汇总 · " else "")+
                         targets.joinToString("、"){"@"+m.display(it)})
-                    if (event.txt("reply_to").isNotEmpty()) Small("↳ 引用消息")
+                    if (event.txt("reply_to").isNotEmpty()&&!msg.optBoolean("retracted")) {
+                        Small("↳ "+m.excerpt(event.txt("reply_to")))
+                    }
                     SelectionContainer {
                         Text(if(msg.optBoolean("retracted")) "消息已撤回" else event.txt("text"))
                     }
@@ -145,6 +152,9 @@ private fun Composer(m: ChatModel){
     var confirmation by remember(m.selected) { mutableStateOf<SendSnapshot?>(null) }
     if(pick) SelectAgents(m,r){pick=false}
     confirmation?.let{ input-> ConfirmGroup(m,input){confirmation=null} }
+    if(m.parent.isNotEmpty() && m.mode!="edit") {
+        Text("↳ "+m.excerpt(m.parent),maxLines=2,overflow=TextOverflow.Ellipsis,style=MaterialTheme.typography.bodySmall)
+    }
     if(m.mode in targeted) {
         val labels=m.recipients.joinToString("、"){"@"+m.display(it)}
         Small((if(m.mode=="ask_summary")"首位汇总 · " else "")+labels+

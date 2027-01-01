@@ -327,6 +327,9 @@ async fn terminal_only_first_in_person_submission_can_request_a_reply() {
 #[path = "dispatch/replies.rs"]
 mod replies;
 
+#[path = "dispatch/quotes.rs"]
+mod quotes;
+
 #[path = "dispatch/tasks.rs"]
 mod tasks;
 

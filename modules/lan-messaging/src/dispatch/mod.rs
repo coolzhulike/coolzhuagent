@@ -2,6 +2,7 @@
 mod binding;
 mod execution;
 pub use execution::*;
+mod quote;
 mod routing;
 mod summary;
 pub use summary::Source;

@@ -119,6 +119,18 @@ def exercise(host, phone, device, exe, root):
         until(lambda: device.find("历史翻阅期间的新消息"), "主动返回最新消息")
         assert len(requests) == 4
         print("底部跟随、翻阅历史不跳位和主动返回通过", flush=True)
+        device.tap("回复")
+        device.tap("点名或询问")
+        device.tap("青竹")
+        device.tap("确定回答者")
+        until(lambda: device.find("回复消息"), "仅有引用时切换点名不丢失引用")
+        device.tap("class:EditText")
+        device.type("android-followup")
+        device.tap("发送")
+        until(lambda: len(requests) == 5, "明确追问只调用一次")
+        assert requests[-1].startswith("android-followup") and "引用片段" in requests[-1]
+        assert "android-normal" not in requests[-1]
+        print("引用后点名、保留上下文且不扩大收件人通过", flush=True)
         task_exercise(host, agents, requests, device, room)
 
 
@@ -162,5 +174,5 @@ def task_exercise(host, agents, requests, device, room):
     assert len(requests) == original + 1
     host.call("sync")
     assert host.call("activity") == []
-    assert len(host.call("history", room=room)["items"]) == 8
+    assert len(host.call("history", room=room)["items"]) == 10
     print("手机委派、Windows 审批和用量、取消零调用、群历史隔离通过", flush=True)

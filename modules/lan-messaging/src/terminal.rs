@@ -327,7 +327,7 @@ impl Local {
                 self.room(&room)?;
                 if original.kind != Kind::Normal
                     || !original.recipients.is_empty()
-                    || original.text.is_empty()
+                    || (original.text.is_empty() && original.reply_to.is_none())
                     || !matches!(kind, Kind::Mention | Kind::AskGroup | Kind::AskSummary)
                 {
                     return Err(Error::Invalid);

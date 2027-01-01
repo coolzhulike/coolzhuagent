@@ -322,6 +322,11 @@ async fn selecting_an_agent_moves_only_a_matching_draft_without_touching_the_out
     let save = |text: &str| json!({"op":"save_draft","room":"group","draft":content(text)});
     let target = |text: &str| json!({"op":"target_draft","room":"group","original":content(text),"kind":"mention"});
     let get = |kind: &str| json!({"op":"draft","room":"group","kind":kind});
+    call(user, save("")).await;
+    let mut only = target("");
+    only["kind"] = json!("ask_group");
+    assert_eq!(call(user, only).await["moved"], true);
+    assert_eq!(call(user, get("ask_group")).await["reply_to"], "old");
     call(user, save("新问题")).await;
     assert_eq!(call(user, target("旧版本")).await["moved"], false);
     assert_eq!(call(user, target("新问题")).await["moved"], true);

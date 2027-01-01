@@ -394,6 +394,11 @@ async function showHistory(reset=false,older=false) {
     state.more=cursor;
   }
   const items=[...state.older,...page.items];
+  if(state.quote){
+    const ref=items.find(m=>m.event.event_id===state.quote.id);
+    const title=!ref?'已保存的引用':ref.retracted?'已撤回':ref.event.text.slice(0,70);
+    if(state.quote.title!==title){state.quote.title=title;renderQuote();}
+  }
   const next=state.older.length?state.more:page.before;
   const hasPosition=page.items.some(m=>m.position>0);
   state.page={room:room.id,before:next,latest:hasPosition?Math.min(room.stats.cursor,room.latest):0};
@@ -510,7 +515,7 @@ async function switchComposer(next){
   try {
     await saveNow();
     if(state.room!==room)return;
-    if(old.kind==='normal'&&old.text&&lanAgents.targeted(next)){
+    if(old.kind==='normal'&&(old.text||old.reply_to)&&lanAgents.targeted(next)){
       const result=await invoke('target_draft',{room,original:old,kind:next});
       if(!result.moved)toast('已保留各模式原有草稿。');
     }
