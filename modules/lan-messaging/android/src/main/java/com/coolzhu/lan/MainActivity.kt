@@ -118,7 +118,7 @@ private fun LanApp(m: ChatModel) {
                     Text(if(paired)pages[m.tab] else "Coolzhu · 局域网",
                         Modifier.weight(1f),style=MaterialTheme.typography.titleLarge,fontWeight=FontWeight.Bold)
                     Small(displayStatus(m))
-                    if (paired && (m.tab==0||m.tab==2)) TextButton(
+                    if (paired && !m.dedicated && (m.tab==0||m.tab==2)) TextButton(
                         enabled=m.connected,onClick={creating=true}) { Text("＋ 建群") }
                 }
                 when {
@@ -213,7 +213,7 @@ private fun Rooms(m: ChatModel) {
             val prefs=stats.getJSONObject("preferences")
             val labels=buildList {
                 if(prefs.optBoolean("pinned")) add("置顶")
-                add(if(r.getBoolean("direct"))"私聊" else "群聊 · "+r.rows("members").size+" 人")
+                add(if(r.agentChat())"AI 私聊" else if(r.getBoolean("direct"))"真人私聊" else "群聊 · "+r.rows("members").size+" 位成员")
                 if(prefs.optBoolean("muted"))add("静音")
                 if(stats.optInt("unread")>0)add("未读 "+stats.getInt("unread"))
                 if(stats.optInt("pending")>0)add("待发 "+stats.getInt("pending"))
@@ -231,12 +231,12 @@ private fun Contacts(m: ChatModel) {
     if (options.isEmpty()) Text("暂时没有其他已配对设备。")
     LazyColumn {
         items(options) { p ->
-            Line(p.txt("label"),"人 · "+p.txt("device").take(12)){ choice=p }
+            Line(p.txt("label"),m.agentStatus(p)+" · "+p.txt("device").take(12)){ choice=p }
         }
     }
     choice?.let { user ->
         AlertDialog(onDismissRequest={choice=null}, title={Text(user.txt("label"))},text={Text(user.txt("device").fingerprint())},
-            confirmButton={TextButton(enabled=m.connected,onClick={choice=null;m.create("私聊",true,listOf(user.txt("device")))}){Text("发起私聊")}},
+            confirmButton={TextButton(enabled=m.connected&&!m.dedicated,onClick={choice=null;m.create("私聊",true,listOf(user.txt("device")))}){Text("发起私聊")}},
             dismissButton={TextButton(onClick={choice=null}){Text("返回")}})
     }
 }
@@ -249,7 +249,7 @@ private fun CreateRoom(m: ChatModel, close: ()->Unit) {
             OutlinedTextField(name,{name=it.take(30)},singleLine=true,label={Text("群名称")})
             m.overview.rows("contacts").filter { it.txt("device")!=m.info?.txt("device") }.forEach { c->
                 val id=c.txt("device")
-                Toggle(c.txt("label")+" · "+id.take(8),id in picked){ picked=if(it) picked+id else picked-id }
+                Toggle(c.txt("label")+" · "+m.agentStatus(c)+" · "+id.take(8),id in picked){ picked=if(it) picked+id else picked-id }
             }
         }
     },confirmButton={Button(enabled=name.isNotBlank()&&m.connected,onClick={m.create(name,false,picked.toList());close()}){Text("创建")}},

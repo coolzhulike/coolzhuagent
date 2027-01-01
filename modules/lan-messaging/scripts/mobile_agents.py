@@ -1,0 +1,121 @@
+"""专用 Android 模拟器通过受限客户端与 Windows 两个独立 AI 身份交互。"""
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import threading
+import time
+
+from mobile_verify import Host, until
+
+
+def counter(requests):
+    class Model(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            assert self.path == "/v1/chat/completions"
+            assert not self.headers.get("authorization")
+            data = json.loads(self.rfile.read(int(self.headers["content-length"])))
+            assert "tools" not in data and data["model"] == "mobile-lab"
+            assert len(data["messages"]) == 1 and data["messages"][0]["role"] == "user"
+            requests.append(data["messages"][0]["content"])
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.end_headers()
+            def write(chunk):
+                self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
+                self.wfile.flush()
+            write({"choices": [{"delta": {"content": "手机已核对", "reasoning_content": "内部字段"}}]})
+            time.sleep(.15)
+            write({"choices": [{"delta": {"content": "，完成。"}, "finish_reason": "stop"}],
+                   "usage": {"prompt_tokens": 14, "completion_tokens": 7}})
+            self.wfile.write(b"data: [DONE]\n\n")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def pair(host, agent, label, port):
+    preview = agent.local("preview", code=host.local("invite")["code"])
+    assert preview["fingerprint"] == host.info["fingerprint"]
+    pair_data = {k: preview[k] for k in ("ticket", "device")}
+    agent.local("join", **pair_data, trust=True, label=label)
+    host.local("pair_agent", **pair_data, config={"workspace": "android-lab", "tasks": True})
+    agent.local("start_agent", confirmed=True, config={"port": port, "model": "mobile-lab",
+                "workspace": "android-lab", "generation": 1, "accept_tasks": True})
+    state = agent.call("sync")
+    return preview["device"], state["actor"]
+
+
+def exercise(host, phone, device, exe, root):
+    requests = []
+    room = "mobile-ai"
+    with ExitStack() as cleanup:
+        provider = counter(requests)
+        cleanup.callback(provider.server_close)
+        cleanup.callback(provider.shutdown)
+        agents = []
+        ids = []
+        for i, name in enumerate(["青竹", "远山"]):
+            agent = Host(exe, root / ("model" + str(i)), create=False)
+            cleanup.callback(agent.close)
+            agents.append(agent)
+            ids.append(pair(host, agent, name, provider.server_port))
+        host.call("create", data={"room": room, "title": "手机协作组", "direct": False,
+                                  "others": [phone] + [d for d, _ in ids]})
+        host.call("policy", data={"room": room, "mode": "ask_group", "epoch": 1})
+        for i, (_, actor) in enumerate(ids):
+            host.call("permission", data={"room": room, "requester": phone, "agent": actor,
+                                          "epoch": 2+i, "allow": True})
+        device.tap("手机协作组")
+        until(lambda: device.find("点名或询问"), "手机显示群询问")
+        device.tap("class:EditText")
+        device.type("android-normal")
+        device.tap("发送")
+        until(lambda: device.find("未点名"), "普通群聊保持静默")
+        assert requests == []
+        device.tap("class:EditText")
+        device.type("android-mention")
+        device.tap("点名或询问")
+        device.tap("青竹")
+        device.tap("确定回答者")
+        until(lambda: device.find("android-mention"), "普通草稿转点名")
+        device.tap("发送")
+        until(lambda: device.find("手机已核对，完成。"), "收到一次点名回答")
+        assert requests == ["android-mention"]
+        print("模拟器普通消息零调用、切换点名保留草稿、单次回复通过", flush=True)
+        device.tap("点名或询问")
+        device.tap("群询问并汇总")
+        device.tap("远山")
+        device.tap("青竹")
+        device.tap("确定回答者")
+        device.tap("class:EditText")
+        device.type("android-group")
+        device.tap("发送")
+        until(lambda: device.find("远山 · 唯一汇总者"), "汇总顺序固定")
+        assert len(requests) == 1
+        device.tap("确认询问")
+        until(lambda: device.find("群询问汇总 · 已收 2/2"), "独立回答和单一汇总")
+        assert len(requests) == 4 and requests[1:3] == ["android-group"] * 2
+        assert "第 2 位的回答" in requests[-1]
+        host.call("sync")
+        items = host.call("history", room=room)["items"]
+        assert len(items) == 7 and "内部字段" not in str(items)
+        assert items[-1]["event"]["author"] == ids[1][1]
+        print("模拟器群询问确认和一次汇总通过，模型出口共 4 次", flush=True)
+        # 底部应跟随汇总。用户向上查看历史后，新消息不能抢走原来的位置。
+        size = device.run("shell", "wm", "size").splitlines()[-1].split()[-1]
+        width, height = map(int, size.split("x"))
+        device.run("shell", "input", "swipe", str(width//2), str(height//4),
+                   str(width//2), str(height*2//3), "450")
+        until(lambda: device.find("回到最新消息"), "阅读历史时可以返回底部")
+        host.call("send", room=room, epoch=4, event_id="check-scroll-anchor",
+                  draft={"kind": "normal", "text": "历史翻阅期间的新消息"})
+        host.call("sync")
+        time.sleep(4)
+        assert device.find("回到最新消息") and not device.find("历史翻阅期间的新消息")
+        device.tap("回到最新消息")
+        until(lambda: device.find("历史翻阅期间的新消息"), "主动返回最新消息")
+        assert len(requests) == 4
+        print("底部跟随、翻阅历史不跳位和主动返回通过", flush=True)

@@ -15,6 +15,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.json.JSONObject
+import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.Date
 
@@ -35,7 +36,7 @@ private fun Message(m: ChatModel, room: JSONObject, msg: JSONObject) {
     val mine=event.txt("device")==m.info?.txt("device")
     val author=room.rows("members").firstOrNull{it.txt("device")==event.txt("device")}
     val who=author?.txt("label") ?: event.txt("author")
-    val role=if (author?.txt("role")=="agent") "AI" else "人"
+    val role=if (author?.txt("role")=="agent"||event.txt("kind")=="answer") "AI" else "人"
     val time=DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(event.getLong("created_ms")))
     var confirm by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(vertical=6.dp),horizontalAlignment=if(mine)Alignment.End else Alignment.Start) {
@@ -44,6 +45,9 @@ private fun Message(m: ChatModel, room: JSONObject, msg: JSONObject) {
             Surface(shape=RoundedCornerShape(14.dp), color=if(mine)MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant) {
                 Column(Modifier.padding(horizontal=14.dp,vertical=9.dp)) {
                     if (event.txt("kind")=="notice") Small("群公告")
+                    val targets=event.strings("recipients")
+                    if(targets.isNotEmpty())Small((if(event.txt("kind")=="ask_summary")"首位汇总 · " else "")+
+                        targets.joinToString("、"){"@"+m.display(it)})
                     if (event.txt("reply_to").isNotEmpty()) Small("↳ 引用消息")
                     SelectionContainer {
                         Text(if(msg.optBoolean("retracted")) "消息已撤回" else event.txt("text"))
@@ -51,10 +55,14 @@ private fun Message(m: ChatModel, room: JSONObject, msg: JSONObject) {
                 }
             }
             if(mine)Small(delivery(room,msg))
-            if(msg.optLong("position")>0&&!msg.optBoolean("retracted")){
+            if(!msg.optBoolean("retracted")) ReplyStatus(m,room,event,msg.optLong("position"))
+            if(msg.optLong("position")>0&&!msg.optBoolean("retracted")&&!m.dedicated){
                 Row {
                     TextButton(onClick={m.quote(event,false)}){ Text("回复") }
-                    if(mine&&event.txt("kind") in listOf("normal","mention","notice","ask_group")){
+                    if(role=="AI"&&!room.optBoolean("direct")&&event.txt("author") in m.eligible(room)){
+                        TextButton(onClick={m.changeMode("mention",listOf(event.txt("author")))}){Text("点名")}
+                    }
+                    if(mine&&event.txt("kind") in listOf("normal","mention","notice","ask_group","ask_summary")){
                         TextButton(onClick={m.quote(event,true)}){ Text("编辑") }
                         TextButton(onClick={confirm=true}){ Text("撤回") }
                     }
@@ -75,6 +83,21 @@ internal fun Conversation(m: ChatModel) {
     var details by remember { mutableStateOf(false) }
     var search by remember { mutableStateOf(false) }
     val list=rememberLazyListState()
+    val scope=rememberCoroutineScope()
+    var follow by remember(m.selected){mutableStateOf(true)}
+    val latest=m.messages.lastOrNull()?.optJSONObject("event")?.txt("event_id")
+    // 稳定 key 会保留原锚点。只在用户实际滚动时改变跟随偏好，不能把新消息撑开的位移误认成上翻。
+    LaunchedEffect(list,m.selected) {
+        var scrolling=false
+        snapshotFlow { Triple(list.isScrollInProgress,list.firstVisibleItemIndex,list.firstVisibleItemScrollOffset) }
+            .collect { (active,index,offset)->
+                if(active||scrolling)follow=index==0&&offset<16
+                scrolling=active
+            }
+    }
+    LaunchedEffect(latest,search,m.selected){
+        if(follow && !search && !list.isScrollInProgress && latest!=null)list.scrollToItem(0)
+    }
     BackHandler {
         if(search){search=false;m.search("")}else m.chat("")
     }
@@ -95,10 +118,15 @@ internal fun Conversation(m: ChatModel) {
                 items(m.messages.asReversed(),key={it.getJSONObject("event").txt("event_id")}){Message(m,room,it)}
                 if(m.cursor!=null&&m.messages.size<450)item{TextButton(onClick={m.more()}){Text("加载更早的消息")}}
             }
-            if (!search) Composer(m)
+            if(!search && !follow && list.canScrollBackward){
+                TextButton(onClick={scope.launch{list.scrollToItem(0);follow=true}},modifier=Modifier.align(Alignment.End)){
+                    Text("回到最新消息")
+                }
+            }
+            if (!search && !m.dedicated) Composer(m)
         }
     }
-    val visible=list.firstVisibleItemIndex==0&&LocalWindowInfo.current.isWindowFocused&&!search&&!details
+    val visible=list.firstVisibleItemIndex==0&&list.firstVisibleItemScrollOffset<16&&LocalWindowInfo.current.isWindowFocused&&!search&&!details
     val pos=m.messages.maxOfOrNull { it.optLong("position") } ?: 0L
     LaunchedEffect(visible,pos,m.selected){
         if(visible&&pos>0L)m.markRead(pos)
@@ -108,7 +136,31 @@ internal fun Conversation(m: ChatModel) {
 
 @Composable
 private fun Composer(m: ChatModel){
-    Row(verticalAlignment=Alignment.CenterVertically){
+    val r=m.room ?: return
+    val ai=r.agents()
+    val direct=r.optBoolean("direct")
+    var pick by remember(m.selected) { mutableStateOf(false) }
+    var confirmation by remember(m.selected) { mutableStateOf<SendSnapshot?>(null) }
+    if(pick) SelectAgents(m,r){pick=false}
+    confirmation?.let{ input-> ConfirmGroup(m,input){confirmation=null} }
+    if(m.mode in targeted) {
+        val labels=m.recipients.joinToString("、"){"@"+m.display(it)}
+        Small((if(m.mode=="ask_summary")"首位汇总 · " else "")+labels+
+            if(!m.eligible(r).containsAll(m.recipients))" · 目标不可用" else " · 全群可见")
+    }else if(ai.isNotEmpty() && m.mode=="normal"){
+        Small(when{
+            !direct->"普通讨论 · AI 静默"
+            m.eligible(r).isNotEmpty()->"私聊 · AI 可回答"
+            else->"仅发送，不会补执行"
+        })
+    }
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),verticalAlignment=Alignment.CenterVertically){
+        if(ai.isNotEmpty()&&m.mode!="edit") {
+            if(!direct && m.mode!="notice") TextButton(onClick={pick=true},enabled=m.eligible(r).isNotEmpty()){
+                Text(if(r.txt("policy")=="ask_group")"点名或询问" else "点名 AI")
+            }
+            if(m.mode in targeted)TextButton(onClick={m.changeMode("normal")}){Text("普通讨论")}
+        }
         if(m.me?.txt("role")=="owner" && m.room?.optBoolean("direct")==false && m.mode!="edit"){
             TextButton(onClick={m.changeMode(if(m.mode=="notice")"normal" else "notice")}){Text(if(m.mode=="notice") "改发普通消息" else "发公告")}
         }
@@ -120,7 +172,9 @@ private fun Composer(m: ChatModel){
     Row(Modifier.fillMaxWidth().padding(bottom=8.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
         OutlinedTextField(m.body,{m.edit(it)},modifier=Modifier.weight(1f),
             placeholder={Text("输入消息")},maxLines=4,enabled=!m.sending)
-        Button(onClick=m::send,enabled=!m.sending&&maySend(m.mode,m.body,m.recipients,m.parent)) {
+        val input=m.snapshot()
+        Button(onClick={if(m.mode in groupModes)confirmation=input else m.send()},
+            enabled=!m.sending && dispatchOp(input,r.agentChat(),m.live,r.txt("policy"),m.eligible(r),input)!=null) {
             Text(if(m.mode=="edit")"保存" else if(!m.connected)"排队" else "发送")
         }
     }
@@ -132,12 +186,15 @@ private fun Members(m: ChatModel,r: JSONObject,close: ()->Unit){
     var confirm by remember { mutableStateOf<Pair<String,Boolean>?>(null) }
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal=20.dp,vertical=10.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
         Text(title(m,r),style=MaterialTheme.typography.titleLarge)
+        if(r.agents().isNotEmpty())ReplySettings(m,r)
         people.forEach { person->
             val label=(if(person.txt("role")=="agent")"AI" else "人")+" · "+person.txt("label")
             Row(verticalAlignment=Alignment.CenterVertically){
                 Column(Modifier.weight(1f)){
                     Text(label)
-                    Small((if(person.optBoolean("online")&&m.connected)"在线" else "连接未知")+" · "+person.txt("device").take(10))
+                    val status=if(person.txt("role")=="agent")m.contact(person.txt("actor"))?.let{m.agentStatus(it)}?:"AI"
+                        else if(person.optBoolean("online")&&m.connected)"在线" else "连接未知"
+                    Small(status+" · "+person.txt("device").take(10))
                 }
                 if(owner&&person.txt("device")!=m.info?.txt("device")){
                     TextButton(enabled=m.connected,onClick={confirm=person.txt("device") to false}){Text("移除")}
@@ -153,7 +210,7 @@ private fun Members(m: ChatModel,r: JSONObject,close: ()->Unit){
         listOf("pinned" to "置顶会话","muted" to "静音","share_read" to "分享已读进度").forEach { (key,text)->
             Toggle(text,settings.getBoolean(key)){m.preference(key,it)}
         }
-        if(!owner)TextButton(enabled=m.connected,onClick={confirm="" to false}){Text("退出会话")}
+        if(!owner&&!m.dedicated)TextButton(enabled=m.connected,onClick={confirm="" to false}){Text("退出会话")}
         Button(onClick=close,modifier=Modifier.fillMaxWidth()){Text("完成")}
     }
     confirm?.let{ (device,add)->

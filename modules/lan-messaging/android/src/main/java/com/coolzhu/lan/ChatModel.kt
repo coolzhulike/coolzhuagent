@@ -54,12 +54,15 @@ internal class ChatModel(private val app: Application) : AndroidViewModel(app) {
     var parent by mutableStateOf("")
     var sending by mutableStateOf(false)
     var recipients by mutableStateOf(emptyList<String>())
+    var runs by mutableStateOf<List<JSONObject>>(emptyList())
     var tab by mutableIntStateOf(0)
     var dark by mutableStateOf(prefs.getBoolean("dark", true))
     val rooms get() = overview.rows("rooms")
     val room get() = rooms.firstOrNull { it.txt("id") == selected }
     val me get() = room?.rows("members")?.firstOrNull { it.txt("device") == info?.txt("device") }
     val connected get() = allowed && overview.txt("status") in listOf("online", "limited")
+    val live get() = allowed && overview.txt("status")=="online"
+    val dedicated get() = overview.rows("contacts").any { it.txt("device")==info?.txt("device") && it.optBoolean("is_agent") }
     val requiresPermission get() = needsPermission(Build.VERSION.SDK_INT, app.applicationInfo.targetSdkVersion)
     private fun permitted() = enabled && (!requiresPermission || app.checkSelfPermission(LAN_PERMISSION) == PackageManager.PERMISSION_GRANTED)
     private fun execute(work: suspend () -> Unit) = viewModelScope.launch {
@@ -156,6 +159,14 @@ internal class ChatModel(private val app: Application) : AndroidViewModel(app) {
             selected = ""
         }
         if (room != null) history(false)
+        if (remote) refreshRuns() else if(!live) runs=emptyList()
+    }
+    private suspend fun refreshRuns() {
+        val r=room
+        runs=if (live && permitted() && r!=null && r.agents().isNotEmpty()) {
+            try { call("status","data" to json("room" to selected)).rows("items") }
+            catch (_:LanException) { emptyList() }
+        } else emptyList()
     }
     private suspend fun history(older: Boolean) {
         val old = if (older) cursor ?: return else 0L
@@ -230,6 +241,7 @@ internal class ChatModel(private val app: Application) : AndroidViewModel(app) {
         if (selected == draft.room && draft.content.toString() == content().toString()) dirty = false
     }
     private fun clearChat() {
+        runs = emptyList()
         messages = emptyList()
         cursor = null
         query = ""
@@ -257,13 +269,30 @@ internal class ChatModel(private val app: Application) : AndroidViewModel(app) {
             history(false)
             restore()
             tab = 0
+            refreshRuns()
         }
     }
     fun chat(id: String) = execute { switch(id) }
-    fun changeMode(kind: String) = execute {
+    fun changeMode(kind: String, targets: List<String>?=null) = execute {
+        val r = room ?: return@execute
+        if (kind in targeted && (r.optBoolean("direct") || targets?.any { it !in eligible(r) }==true))
+            throw LanException("目标已变，请重新选择")
         pending()?.let { writeDraft(it) }
+        if(mode=="normal" && kind in targeted && body.isNotEmpty()){
+            val transferred=call("target_draft","room" to selected,"original" to content(),"kind" to kind)
+            if(!transferred.optBoolean("moved")) error="已保留各模式原有草稿。"
+        }
         mode = kind
         restore()
+        if(targets!=null){
+            recipients=targets.toList()
+            edit(body)
+        }
+    }
+    fun policy(r:JSONObject, mode:String)=execute {
+        if(!live || !permitted() || selected!=r.txt("id")) throw LanException("需要重新连接房间")
+        overview=call("policy","data" to json("room" to selected,"epoch" to r.getLong("epoch"),"mode" to mode))
+        refreshRuns()
     }
     fun edit(value: String) {
         body = value
@@ -293,24 +322,30 @@ internal class ChatModel(private val app: Application) : AndroidViewModel(app) {
             "draft" to json("kind" to "retract","text" to "","reply_to" to id))
         load(true)
     }
-    fun send() {
-        if (sending || !maySend(mode,body,recipients,parent)) return
+    fun snapshot()=SendSnapshot(selected, room?.optLong("epoch")?:0, mode, body, recipients.toList(), parent)
+    fun send(confirmed: SendSnapshot?=null) {
+        if (sending || dedicated) return
         val r = room ?: return
+        val intent = snapshot()
         val payload = content()
         val eventId = sendId ?: UUID.randomUUID().toString().also { sendId = it }
         val dest = selected
         execute {
             sending = true
             try {
-                if (selected != dest || r.getLong("epoch") != room?.getLong("epoch")) throw LanException("成员变化，请重新核对")
+                if (snapshot()!=intent) throw LanException("内容或成员已变化，请重新核对")
+                val group=room ?: return@execute
+                val op=dispatchOp(intent,group.agentChat(),live && permitted(),group.txt("policy"),eligible(group),confirmed)
+                    ?: throw LanException("请重新核对回答者、权限和消息长度")
                 pending()?.let { writeDraft(it) }
-                call("send","room" to dest,"epoch" to r.getLong("epoch"),"event_id" to eventId,"draft" to payload)
+                val receipt=call(op,"room" to dest,"epoch" to r.getLong("epoch"),"event_id" to eventId,"draft" to payload)
+                if(op=="instant"&&!receipt.optBoolean("hub_received"))error="即时接纳未确认，仅补传原消息。请查原记录。"
                 if (selected == dest && content().toString() == payload.toString()) {
                     edit("")
                     dirty = false
                     parent = ""
                     recipients = emptyList()
-                    if (mode == "edit") { mode = "normal"; restore() }
+                    if (mode == "edit" || mode in targeted) { mode = "normal"; restore() }
                 }
                 load(false)
                 load(true)
@@ -320,16 +355,5 @@ internal class ChatModel(private val app: Application) : AndroidViewModel(app) {
     override fun onCleared() {
         discard()
         super.onCleared()
-    }
-}
-
-internal fun maySend(mode: String, body: String, targets: List<String>, parent: String): Boolean {
-    if (body.isBlank() || body.toByteArray().size > 32768 || targets.distinct().size != targets.size) return false
-    return when(mode) {
-        "normal","notice" -> targets.isEmpty()
-        "edit" -> parent.isNotEmpty() && targets.isEmpty()
-        "mention","task_request" -> targets.size == 1
-        "ask_group" -> targets.size in 1..3
-        else -> false
     }
 }

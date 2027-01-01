@@ -24,6 +24,7 @@ internal object Native {
 internal fun result(raw: String): JSONObject {
     val response = JSONObject(raw)
     if (!response.getBoolean("ok")) throw LanException(response.optString("error", "无法完成请求"))
+    response.optJSONArray("data")?.let { return JSONObject().put("items", it) }
     return response.optJSONObject("data") ?: JSONObject()
 }
 internal class LanException(message: String) : Exception(message)

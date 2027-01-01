@@ -18,19 +18,19 @@ PACKAGE = "com.coolzhu.lan"
 
 
 class Host:
-    def __init__(self, exe: Path, folder: Path):
+    def __init__(self, exe: Path, folder: Path, create=True):
         self.process = subprocess.Popen([str(exe), "--data", str(folder), "--print-url"],
                                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         try:
-            self.initialize()
+            self.initialize(create)
         except BaseException:
             if self.process.poll() is None:
                 self.process.kill()
                 self.process.wait()
             raise
 
-    def initialize(self):
+    def initialize(self, create):
         url = urllib.parse.urlsplit(self.process.stdout.readline().decode("ascii").strip())
         if url.hostname != "127.0.0.1" or not url.port or not re.fullmatch(r"[\w-]{43}", url.fragment):
             raise RuntimeError("无法启动独立测试端")
@@ -38,7 +38,7 @@ class Host:
         self.headers = {"Origin": "http://" + url.netloc, "Authorization": "Bearer " + url.fragment,
                         "Content-Type": "application/json"}
         self.info = self.local("info")
-        if not self.info["ready"]:
+        if not self.info["ready"] and create:
             self.info = self.local("start", address="127.0.0.1:0", trust=True, label="Windows 测试端")
 
     def local(self, op, **data):
@@ -144,6 +144,7 @@ def main():
     parser.add_argument("--exe", required=True, type=Path)
     parser.add_argument("--apk", required=True, type=Path)
     parser.add_argument("--serial", default="emulator-5572")
+    parser.add_argument("--agents", action="store_true", help="另启两个隔离的 Windows 文字宿主和计数模型")
     args = parser.parse_args()
     device = Device(args.serial)
     if "package:" + PACKAGE in device.run("shell", "pm", "list", "packages", PACKAGE):
@@ -223,6 +224,14 @@ def main():
         device.tap("跨端验收群")
         until(lambda: device.find("android-offline"), "离线历史")
         print("冷启动恢复、补传、搜索、仅本机历史通过", flush=True)
+        if args.agents:
+            from mobile_agents import exercise
+            device.tap("返回")
+            device.tap("我")
+            device.tap("label:允许局域网连接")
+            until(lambda: device.find("已连接"), "恢复连接")
+            device.tap("消息")
+            exercise(host, candidate["device"], device, exe, root)
     finally:
         try:
             host.close()
