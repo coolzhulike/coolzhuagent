@@ -152,10 +152,14 @@ def main():
     parser.add_argument("--agents", action="store_true", help="另启两个隔离的 Windows 文字宿主和计数模型")
     parser.add_argument("--receipt-fault", action="store_true",
                         help="用专用模拟器自带的 sqlite3 模拟本机收据写入故障，需调试 APK")
+    parser.add_argument("--lifecycle", action="store_true",
+                        help="在 API 31 专用模拟器验证休眠、提醒、执行端离线和撤权")
     args = parser.parse_args()
     if args.receipt_fault and not args.agents:
         parser.error("--receipt-fault 需配合 --agents")
     device = Device(args.serial)
+    if args.lifecycle and (not args.agents or device.run("shell", "getprop", "ro.build.version.sdk") != "31"):
+        parser.error("--lifecycle 需要 API 31 专用模拟器和 --agents")
     if "package:" + PACKAGE in device.run("shell", "pm", "list", "packages", PACKAGE):
         raise RuntimeError("此模拟器中已安装同名应用，请选择空白专用测试环境")
     if "Success" not in device.run("install", str(args.apk.resolve(strict=True))):
@@ -240,7 +244,10 @@ def main():
             device.tap("label:允许局域网连接")
             until(lambda: device.find("已连接"), "恢复连接")
             device.tap("消息")
-            exercise(host, candidate["device"], device, exe, root, args.receipt_fault)
+            exercise(host, candidate["device"], device, exe, root, args.receipt_fault, args.lifecycle)
+            if args.lifecycle:
+                from mobile_privacy import exercise as check_privacy
+                check_privacy(host, device, candidate["device"])
     finally:
         try:
             host.close()

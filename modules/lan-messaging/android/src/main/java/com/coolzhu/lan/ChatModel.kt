@@ -28,6 +28,21 @@ internal val empty = JSONObject()
 internal class ChatModel(private val app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("lan", 0)
     private val identity = LocalIdentity(app)
+    private val alerts = MessageAlerts(app)
+    var reminders by mutableStateOf(prefs.getBoolean("reminders", false))
+        private set
+    val unreadCount get() = unreadBadge(unreadRooms(rooms))
+    fun configureReminders(on: Boolean) {
+        reminders = on && alerts.allowed()
+        prefs.edit().putBoolean("reminders", reminders).apply()
+        alerts.update(unreadRooms(rooms), selected, false)
+        if (on && !reminders) error="系统通知未获允许。可在系统设置中开启，不影响消息和未读数。"
+    }
+    private fun refreshAlerts(remote: Boolean) {
+        if (reminders && !alerts.allowed()) configureReminders(false)
+        alerts.update(unreadRooms(rooms), selected,
+            foreground && remote && connected && permitted() && reminders)
+    }
     private val lock = Mutex()
     private var foreground = false
     private var generation = 0
@@ -84,6 +99,7 @@ internal class ChatModel(private val app: Application) : AndroidViewModel(app) {
     }
     fun setAccess(on: Boolean) {
         enabled = on
+        if(!on)alerts.clear()
         prefs.edit().putBoolean("online", on).apply()
         start()
     }
@@ -161,6 +177,7 @@ internal class ChatModel(private val app: Application) : AndroidViewModel(app) {
             clearChat()
             selected = ""
         }
+        refreshAlerts(remote)
         if (room != null) history(false)
         if (remote) refreshRuns() else if(!live) runs=emptyList()
         if(!live || (remote && (tab==1 || selectedRun!=null)))refreshTasks()
@@ -360,6 +377,7 @@ internal class ChatModel(private val app: Application) : AndroidViewModel(app) {
         clearChat()
         selected = id
         if (id.isNotEmpty()) {
+            alerts.clear()
             history(false)
             restore()
             tab = 0

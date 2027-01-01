@@ -48,7 +48,7 @@ def pair(host, agent, label, port):
     return preview["device"], state["actor"]
 
 
-def exercise(host, phone, device, exe, root, receipt_fault=False):
+def exercise(host, phone, device, exe, root, receipt_fault=False, lifecycle=False):
     requests = []
     room = "mobile-ai"
     with ExitStack() as cleanup:
@@ -150,10 +150,10 @@ def exercise(host, phone, device, exe, root, receipt_fault=False):
         assert requests[-1].startswith("android-followup") and "引用片段" in requests[-1]
         assert "android-normal" not in requests[-1]
         print("引用后点名、保留上下文且不扩大收件人通过", flush=True)
-        task_exercise(host, agents, requests, device, room, receipt_fault)
+        task_exercise(host, agents, requests, device, room, receipt_fault, lifecycle)
 
 
-def task_exercise(host, agents, requests, device, room, receipt_fault):
+def task_exercise(host, agents, requests, device, room, receipt_fault, lifecycle):
     def lab_db(sql):
         # 仅允许 mobile_verify 在新装的调试应用中调用，测试数据完全合成。
         return device.run("shell", "run-as", PACKAGE, "sqlite3", "no_backup/messages.db",
@@ -166,6 +166,16 @@ def task_exercise(host, agents, requests, device, room, receipt_fault):
         device.type(goal)
         device.tap("class:EditText", 1)
         device.type("short-answer")
+        if lifecycle and goal == "mobile-approved":
+            configs = [a.local("agent_state")["config"] for a in agents]
+            for agent in agents:
+                assert agent.local("stop_agent")["released"]
+            until(lambda: device.find("目标或权限已变化"), "目标掉线后选择失效")
+            assert device.find(goal) and device.find("short-answer")
+            for agent, config in zip(agents, configs):
+                agent.local("start_agent", confirmed=True, config=config)
+            device.tap("青竹 · android-lab")
+            print("目标离线保留任务及交付物，恢复后重新选择通过", flush=True)
         device.tap("核对委派")
         until(lambda: device.find("已确认本次范围"), "确认本次执行范围")
         assert not agents[0].local("agent_state")["reviews"]

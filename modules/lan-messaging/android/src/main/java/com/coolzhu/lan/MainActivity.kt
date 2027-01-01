@@ -1,5 +1,6 @@
 package com.coolzhu.lan
 
+import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -107,7 +108,12 @@ private fun LanApp(m: ChatModel) {
                 if (paired&&!chat) NavigationBar {
                     pages.forEachIndexed { i,title ->
                         NavigationBarItem(selected=m.tab==i,onClick={m.tab=i;if(i==1)m.sync()},icon={
-                            Text(listOf("≡","✓","◎","◇")[i],style=MaterialTheme.typography.titleLarge)
+                            val count=if(i==0)m.unreadCount else 0L
+                            BadgedBox(badge={
+                                if(count>0)Badge{Text(if(count>99)"99+" else count.toString())}
+                            }){
+                                Text(listOf("≡","✓","◎","◇")[i],style=MaterialTheme.typography.titleLarge)
+                            }
                         }, label={Text(title)})
                     }
                 }
@@ -264,6 +270,15 @@ private fun Me(m: ChatModel) {
         Text("可信 Hub · "+m.info?.txt("address"))
         Small(m.info?.txt("fingerprint")?.fingerprint().orEmpty())
         Toggle("深色外观",m.dark){m.theme()}
+        val permission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){granted->
+            m.configureReminders(granted)
+            if(!granted)m.error="未允许通知。仍可查看消息和未读数。"
+        }
+        Toggle("新消息通知",m.reminders){on->
+            if(on && Build.VERSION.SDK_INT>=33)permission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            else m.configureReminders(on)
+        }
+        Small("仅在前台同步后提醒其他未静音会话，不显示消息内容。休眠时不会持续接收。")
         Access(m)
         Button(onClick={m.sync()},enabled=m.allowed&&!m.loading){Text("立即同步")}
         Small("消息和草稿保存在本机私有目录。仅前台自动同步，不使用云推送。关闭局域网访问后保留本机历史与发件箱。")
