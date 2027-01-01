@@ -123,6 +123,24 @@ pub(super) async fn serve_panel(app: Arc<App>, print: bool) -> anyhow::Result<()
             }),
         )
         .route(
+            "/agents.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../../web/agents.js"),
+                )
+            }),
+        )
+        .route(
+            "/tasks.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../../web/tasks.js"),
+                )
+            }),
+        )
+        .route(
             "/lan.js",
             get(|| async {
                 (

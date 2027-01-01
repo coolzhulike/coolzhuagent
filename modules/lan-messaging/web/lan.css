@@ -9,7 +9,7 @@ button,select{cursor:pointer;min-height:38px;padding:6px 12px;transition:backgro
 button:hover:not(:disabled){border-color:var(--blue);color:var(--blue)}
 button:disabled{opacity:.48;cursor:default}
 :is(input,select,textarea,button):focus-visible,[tabindex]:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
-input:not([type=checkbox]),textarea{width:100%;padding:10px 12px;background:var(--bg);min-width:0}
+input:not([type=checkbox],[type=radio]),textarea{width:100%;padding:10px 12px;background:var(--bg);min-width:0}
 textarea{resize:vertical;max-height:28dvh}
 input[type=checkbox]{inline-size:18px;block-size:18px;flex-shrink:0;accent-color:#157bb5}
 button.primary,button.primary:hover:not(:disabled){background:var(--brand);color:#201b09;border-color:var(--brand);font-weight:700;padding-inline:23px}
@@ -128,3 +128,27 @@ dialog::backdrop{background:var(--veil)}
 .review-item{display:grid;text-align:left;gap:4px;padding:10px}
 .review-item strong{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .review-item small{color:var(--muted)}
+
+#dialog-body select,.tools select{max-width:100%;min-width:0;background-color:var(--bg)}
+#dialog-body select{padding:8px}
+#dialog-body .check{overflow-wrap:anywhere;min-width:0}
+input[type=radio]{accent-color:var(--blue);inline-size:18px;block-size:18px;margin:0;flex-shrink:0}
+.meta .chip,.tools .chip{max-width:100%;white-space:normal;word-break:break-word}
+#recipients,.tools{max-width:100%;min-width:0}
+.tools button.remove{color:var(--blue);background:var(--soft);padding:1px 7px}
+.post button.avatar{background:var(--out);color:var(--blue);font-size:14px}
+.post button.request-state{background:var(--pane);max-width:100%;padding:7px 10px;display:grid;gap:5px;border:1px solid var(--edge);text-align:left;overflow-wrap:anywhere}
+.run-status{color:var(--blue);font-size:13px;font-weight:600;overflow-wrap:anywhere}
+[data-state=succeeded] .run-status,.run-status[data-state=succeeded]{color:var(--green)}
+:is([data-state=unknown],[data-state=failed],[data-state=rejected],[data-state=expired]) .run-status,.run-status:is([data-state=unknown],[data-state=failed],[data-state=rejected],[data-state=expired]){color:var(--warn)}
+.request-state .preview{white-space:pre-wrap;line-height:1.6;max-height:7em;overflow:auto;color:var(--fg)}
+.review-item.task-row{background:var(--soft);max-width:100%;grid-template-columns:minmax(0,1fr)}
+.evidence{padding:9px 0;border-block:1px solid var(--edge)}
+.evidence summary{cursor:pointer}
+.evidence p{margin-top:7px}
+@media(max-width:480px){
+  .tools{gap:5px}
+  .tools select,.tools button{font-size:13px;padding-inline:5px}
+  .composer{max-height:51dvh;overflow:auto}
+  dialog{padding:18px}
+}

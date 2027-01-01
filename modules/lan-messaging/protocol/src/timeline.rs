@@ -63,6 +63,27 @@ impl Replica {
             )
             .optional()?)
     }
+    pub fn target_draft(
+        &self,
+        room: &str,
+        original: &str,
+        mode: &str,
+        updated: &str,
+    ) -> Result<bool> {
+        if !id(room)
+            || !matches!(mode, "mention" | "ask_group" | "ask_summary")
+            || updated.len() > FRAME_MAX
+            || updated.is_empty()
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(self.db.execute(
+            "UPDATE drafts SET mode=?3,content=?4
+            WHERE room=?1 AND mode='normal' AND content=?2
+            AND NOT EXISTS(SELECT 1 FROM drafts WHERE room=?1 AND mode=?3)",
+            params![room, original, mode, updated],
+        )? == 1)
+    }
     pub fn save_draft(&self, room: &str, mode: &str, content: &str) -> Result<()> {
         if !id(room) || !id(mode) || content.len() > FRAME_MAX {
             return Err(Error::Invalid);

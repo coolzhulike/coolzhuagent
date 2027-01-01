@@ -6,6 +6,8 @@
   <title>CoolzhuAgent · 局域网</title>
   <link rel="stylesheet" href="/lan.css">
   <script src="/host.js" defer></script>
+  <script src="/agents.js" defer></script>
+  <script src="/tasks.js" defer></script>
   <script src="/lan.js" defer></script>
 </head>
 <body>
@@ -61,7 +63,9 @@
         <div id="feed" class="scroll" role="log" aria-label="聊天记录" tabindex="0"></div>
         <div class="composer">
           <div class="tools">
-            <select id="kind" aria-label="发送方式"><option value="normal">普通消息</option><option value="notice">群公告</option></select>
+            <select id="kind" aria-label="发送方式"><option value="normal">普通消息</option><option value="mention">指定回答</option><option value="ask_group">群询问</option><option value="ask_summary">群询问并汇总</option><option value="notice">群公告</option></select>
+            <button type="button" id="pick" hidden>@ 点名</button>
+            <button type="button" id="new-task" hidden>委派任务</button>
             <span id="recipients"></span><span id="mode-note" class="small"></span>
           </div>
           <div id="quote" class="row" hidden></div>

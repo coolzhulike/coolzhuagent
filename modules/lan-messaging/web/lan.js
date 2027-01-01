@@ -241,8 +241,7 @@ function showSide() {
     nodes.push(...lanHost.nodes(),el('h3','','已配对设备'));
     for(const c of o.contacts)nodes.push(person(c.label,lanHost.status(c)+' · '+(c.device===info.device?'本机':c.device.slice(0,12)),!c.is_agent,()=>deviceOptions(c)));
     nodes.push(el('p','small','Hub 可读取消息。退出后保留本机身份和历史。'),button('退出本机服务',()=>confirmAction('退出本机服务',info.hosting?'其他设备将暂停同步，未发消息留在各自本机。':'本机将暂停收发消息。',stopPanel,'退出'),'danger'));
-  }else if(lanHost.dedicated())nodes.push(...lanHost.nodes());
-  else nodes.push(el('p','small','普通聊天不会执行本机操作。'));
+  }else nodes.push(...lanTasks.list());
   list.replaceChildren(...nodes);
   if(idx>=0)list.children[idx]?.focus({preventScroll:true});
   const self=byDevice(info.device);
@@ -253,6 +252,7 @@ function tabTo(tab) {
   $('shell').classList.remove('chat-open');
   $('inspector').classList.remove('open');
   showSide();
+  if(tab==='tasks')void guarded(refresh)();
 }
 document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>tabTo(b.dataset.tab));
 $('back').onclick=()=>tabTo('chats');
@@ -262,11 +262,14 @@ function details(r){
   $('room-name').textContent=titleOf(r);
   $('room-hint').textContent=(r.direct?'私聊':'群聊')+' · '+r.members.filter(m=>m.online).length+'/'+r.members.length+' 在线';
   const owner=me(r)?.role==='owner';
-  const nodes=[el('h3','','成员 · '+r.members.length)];
-  for(const m of r.members){
+  const ai=lanAgents.agents(r);
+  const people=r.members.filter(m=>m.role!=='agent');
+  const nodes=[el('h3','','真人 · '+people.length)];
+  for(const m of [...people,...ai]){
+    if(m===ai[0])nodes.push(el('h3','','AI · '+ai.length));
     const note=m.role==='agent'?lanHost.status(byDevice(m.device)):(m.role==='owner'?'群主 · ':'')+'人 · '+(m.online?'在线':'连接未知');
     const row=person(m.label,note,m.role!=='agent',()=>{
-      const tools=[finger(m.device)];
+      const tools=[finger(m.device),...lanAgents.actions(r,m)];
       if(!r.direct&&owner&&m.device!==state.info.device)tools.push(button('移除成员',()=>change(r,m,false),'danger'));
       modal(m.label,...tools);
     });
@@ -274,6 +277,7 @@ function details(r){
     nodes.push(row);
   }
   if(!r.direct&&owner)nodes.push(button('添加成员',()=>membersDialog(r)));
+  if(ai.length)nodes.push(...lanAgents.settings(r));
   nodes.push(el('h3','','本机偏好'));
   for(const [property,title] of [['pinned','置顶会话'],['muted','静音'],['share_read','分享已读进度']]){
     nodes.push(choice(title,r.stats.preferences[property],async value=>{
@@ -314,6 +318,10 @@ function postView(r,item,all) {
   const time=el('time','',date.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false}));
   time.title=date.toLocaleString();
   meta.append(el('strong','',name),el('span','chip',sender?.role==='agent'||e.kind==='answer'?'AI':'人'),time);
+  if(e.recipients.length){
+    if(lanAgents.multiple(e.kind))meta.append(el('span','chip',e.kind==='ask_summary'?'群询问并汇总':'群询问'));
+    for(const a of e.recipients)meta.append(el('span','chip','@'+lanHost.agentName(a)));
+  }
   if(e.kind==='notice')meta.append(el('span','chip','公告'));
   if(item.edited)meta.append(el('span','','已编辑'));
   const bubble=el('div','bubble');
@@ -327,14 +335,20 @@ function postView(r,item,all) {
   if(mine)foot.append(el('span','',receipt(r,item)));
   if(item.position>0&&!item.retracted&&!lanHost.dedicated()){
     foot.append(button('回复',()=>quote(item,false)));
-    if(mine&&['normal','mention','ask_group','notice'].includes(e.kind)){
+    if(mine&&['normal','mention','ask_group','ask_summary','notice'].includes(e.kind)){
       foot.append(button('编辑',()=>quote(item,true)),button('撤回',()=>confirmAction('撤回消息','会话视图将隐藏这条消息，已同步的原始记录仍可能存在。',async()=>{
         await deliver(r,{kind:'retract',reply_to:e.event_id,text:'',recipients:[]});
       })));
     }
   }
   content.append(meta,bubble,foot);
-  row.append(avatar(name,sender?.role!=='agent'),content);
+  if(!item.retracted)lanTasks.inline(r,item,foot,content);
+  let picture=avatar(name,sender?.role!=='agent'&&e.kind!=='answer');
+  if(sender?.role==='agent'&&!r.direct&&!lanHost.dedicated()&&lanAgents.enabled(r,sender.actor)){
+    picture=button(Array.from(name)[0]||'AI',()=>lanAgents.changeMode(current(),'mention',[sender.actor]),'avatar');
+    picture.setAttribute('aria-label','点名 '+name);
+  }
+  row.append(picture,content);
   return row;
 }
 let historySeq=0,lastRender='',reading=null;
@@ -383,7 +397,7 @@ async function showHistory(reset=false,older=false) {
   const next=state.older.length?state.more:page.before;
   const hasPosition=page.items.some(m=>m.position>0);
   state.page={room:room.id,before:next,latest:hasPosition?Math.min(room.stats.cursor,room.latest):0};
-  const signature=JSON.stringify([room.id,items,next,query,room.receipts,room.members.map(m=>m.label)]);
+  const signature=JSON.stringify([room.id,items,next,query,room.receipts,room.members.map(m=>m.label),room.decisions,lanTasks.snapshot(room),room.epoch]);
   if(signature!==lastRender||reset){
     lastRender=signature;
     const nodes=[];
@@ -440,7 +454,8 @@ function dirty() {
 }
 function valid(){
   const r=current();
-  const invalid=state.busy||state.loading||!r||!$('message').value.trim()||
+  if(r)lanAgents.prompt(r);
+  const invalid=state.busy||state.loading||!r||!lanAgents.available(r)||lanHost.dedicated()||!$('message').value.trim()||
     (editMode==='edit'&&!state.quote);
   $('send').disabled=!!invalid;
   $('send').textContent=editMode==='edit'?'保存编辑':state.overview?.status==='offline'?'排队发送':'发送';
@@ -454,7 +469,6 @@ function renderQuote(){
     }else{renderQuote();dirty();}
   },'subtle'));
   $('kind').disabled=editMode==='edit'||state.loading||state.busy;
-  $('mode-note').textContent=editMode==='notice'?'公告不会触发 AI':editMode==='edit'?'修改原消息':'仅发送消息';
   valid();
 }
 async function loadDraft(kind) {
@@ -489,21 +503,46 @@ async function quote(item,editing){
   state.quote={id:e.event_id,title:e.text.slice(0,70)};
   renderQuote();dirty();$('message').focus();
 }
-$('kind').onchange=guarded(async()=>{
-  const next=$('kind').value;await saveNow();await loadDraft(next);
-});
+// 点名前已经输入的问题跟随本次选择，重开时仍优先恢复目标模式原有草稿。
+async function switchComposer(next){
+  const room=state.room, old=draft();
+  $('message').disabled=true;
+  try {
+    await saveNow();
+    if(state.room!==room)return;
+    if(old.kind==='normal'&&old.text&&lanAgents.targeted(next)){
+      const result=await invoke('target_draft',{room,original:old,kind:next});
+      if(!result.moved)toast('已保留各模式原有草稿。');
+    }
+    if(state.room===room)await loadDraft(next);
+  } finally {
+    if(state.room===room&&!state.loading)$('message').disabled=false;
+  }
+}
+$('kind').onchange=guarded(()=>switchComposer($('kind').value));
+$('pick').onclick=guarded(()=>lanAgents.pick(current()));
+$('new-task').onclick=guarded(()=>lanTasks.create(current()));
 $('message').oninput=dirty;
 $('message').onkeydown=e=>{
   if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('send').click();}
 };
 async function deliver(room,payload,event_id=crypto.randomUUID()) {
-  return invoke('send',{room:room.id,epoch:room.epoch,event_id,draft:payload});
+  const live=lanAgents.instant(room,payload);
+  const result=await invoke(live?'instant':'send',{room:room.id,epoch:room.epoch,event_id,draft:payload});
+  if(live&&!result.hub_received)toast('即时接纳未确认。仅补传原消息，是否执行请查原记录。');
+  return result;
 }
 $('send').onclick=guarded(async()=>{
   const r=current();
   if(!r||$('send').disabled)return;
-  state.busy=true;valid();
   const payload=draft();
+  const send=()=>sendSnapshot(r,payload);
+  if(lanAgents.multiple(payload.kind))return lanAgents.confirmGroup(r,payload,send);
+  await send();
+});
+async function sendSnapshot(r,payload){
+  if(state.busy)return;
+  state.busy=true;renderQuote();
   const unchanged=()=>state.room===r.id&&JSON.stringify(payload)===JSON.stringify(draft());
   const id=state.attempt||crypto.randomUUID();state.attempt=id;
   try{
@@ -512,13 +551,13 @@ $('send').onclick=guarded(async()=>{
     if(unchanged()){
       $('message').value='';state.dirty=false;state.attempt=null;
       state.quote=null;state.selected=[];$('draft-state').textContent='已在本机保存';
-      if(editMode==='edit')await loadDraft('normal');
+      if(editMode==='edit'||lanAgents.targeted(editMode))await loadDraft('normal');
       renderQuote();$('message').focus();
     }
     if(state.room===r.id)await showHistory(true);
     void guarded(()=>refresh())();
   }finally{state.busy=false;renderQuote();}
-});
+}
 async function openRoom(id) {
   await saveNow();
   if(!state.overview.rooms.some(r=>r.id===id))return;
@@ -528,6 +567,10 @@ async function openRoom(id) {
   $('shell').classList.add('chat-open');$('inspector').classList.remove('open');
   renderShell();
   await Promise.all([loadDraft('normal'),showHistory(true)]);
+  if(current()?.id===id&&lanAgents.agents(current()).length){
+    await lanTasks.sync();
+    if(current()?.id===id)await showHistory();
+  }
 }
 
 function renderShell(){
@@ -568,6 +611,7 @@ async function refresh() {
     const o=await invoke('sync');
     state.overview=o;
     await lanHost.refreshLocal();
+    await lanTasks.sync();
     if(state.info.hosting)state.candidates=await post({op:'candidates'});
     const joining=state.candidates?.filter(c=>c.device).length;
     const newPending=joining>0&&joining!==state.pendingCount;

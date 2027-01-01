@@ -89,6 +89,7 @@ impl Session {
                             | Command::Read { .. }
                             | Command::Preferences { .. }
                             | Command::SaveDraft { .. }
+                            | Command::TargetDraft { .. }
                             | Command::Draft { .. }
                             | Command::Send { .. }
                     )

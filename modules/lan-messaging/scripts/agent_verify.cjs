@@ -83,6 +83,10 @@ run(async browser=>{
     await pair(p,q,'助理甲',server.address().port);
     await inspect(q,'ai-started');
     assert.deepEqual(requests,[]);
+    const second=await open(browser,'agent-b',1140);
+    await pair(p,second.page,'助理乙',server.address().port);
+    await require('./agent_flow.cjs')(p,q,second.page,requests);
+    await stop(second);
     await choose(q,'tasks');
     await named(q,'停止接单').click();
     await named(q,'停止').click();

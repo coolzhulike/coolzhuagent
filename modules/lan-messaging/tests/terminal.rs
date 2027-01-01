@@ -313,3 +313,28 @@ async fn committed_page_retries_only_missing_ack_after_connection_failure() {
         1
     );
 }
+
+#[tokio::test]
+async fn selecting_an_agent_moves_only_a_matching_draft_without_touching_the_outbox() {
+    let lab = Lab::new().await;
+    let user = &lab.nodes[0];
+    let content = |text: &str| json!({"kind":"normal","text":text,"reply_to":"old"});
+    let save = |text: &str| json!({"op":"save_draft","room":"group","draft":content(text)});
+    let target = |text: &str| json!({"op":"target_draft","room":"group","original":content(text),"kind":"mention"});
+    let get = |kind: &str| json!({"op":"draft","room":"group","kind":kind});
+    call(user, save("新问题")).await;
+    assert_eq!(call(user, target("旧版本")).await["moved"], false);
+    assert_eq!(call(user, target("新问题")).await["moved"], true);
+    assert!(call(user, get("normal")).await.is_null());
+    let moved = call(user, get("mention")).await;
+    assert_eq!(moved["reply_to"], "old");
+    assert_eq!(moved["recipients"], json!([]));
+    call(user, save("另一份普通草稿")).await;
+    assert_eq!(call(user, target("另一份普通草稿")).await["moved"], false);
+    assert_eq!(call(user, get("mention")).await["text"], "新问题");
+    assert_eq!(call(user, get("normal")).await["text"], "另一份普通草稿");
+    assert!(history(user, "").await["items"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}

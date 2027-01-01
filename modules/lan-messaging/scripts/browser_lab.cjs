@@ -75,7 +75,7 @@ async function panelTest(body) {
 }
 function run(body) {
   panelTest(body).catch(e=>{
-    console.error(e.message.replace(/#[\w-]{43}/g,'#***'),e.stack?.split('\n').filter(x=>x.includes('_verify')||x.includes('browser_lab')).join('\n'));
+    console.error(e.message.replace(/#[\w-]{43}/g,'#***'),e.stack?.split('\n').filter(x=>x.includes('_verify')||x.includes('browser_lab')||x.includes('agent_flow')).join('\n'));
     process.exitCode=1;
   });
 }

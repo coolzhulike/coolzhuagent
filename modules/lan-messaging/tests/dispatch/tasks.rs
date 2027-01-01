@@ -390,6 +390,25 @@ async fn human_client_can_only_issue_fresh_confirmed_in_scope_tasks_and_check_or
     assert_eq!(first["detail"]["goal"], data.goal);
     let visible = client.invoke(Command::Activity {}).await.unwrap();
     assert_eq!(visible[0]["slot"], first["slot"]);
+    for known in [true, false] {
+        let id = if known {
+            data.event_id.clone()
+        } else {
+            nonce().unwrap()
+        };
+        let rows = client
+            .invoke(Command::LookupTask {
+                room: data.room.clone(),
+                event_id: id,
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), usize::from(known));
+        if known {
+            assert_eq!(rows[0]["slot"], first["slot"])
+        }
+    }
+    assert_eq!(count(&lab), 1);
     for who in [&lab.owner, &lab.reader, &lab.bots[1]] {
         assert!(lab.hub.activity(&who.token).unwrap().is_empty());
     }

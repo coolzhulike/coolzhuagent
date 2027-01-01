@@ -103,6 +103,13 @@ impl Terminal {
         let mut results: Vec<Card> = self.client.call("status", &query).await?;
         Ok(serde_json::to_value(results.pop().ok_or(Error::Missing)?)?)
     }
+    pub(super) async fn status(&self, data: StatusQuery) -> anyhow::Result<Value> {
+        self.lock()?.room(&data.room)?;
+        Ok(serde_json::to_value(
+            self.client.call::<_, Vec<Card>>("status", &data).await?,
+        )?)
+    }
+
     pub(super) async fn cancel(
         &self,
         room: String,

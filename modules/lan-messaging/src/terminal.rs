@@ -108,6 +108,10 @@ pub enum Command {
         data: crate::dispatch::StatusQuery,
     },
     Activity {},
+    LookupTask {
+        room: String,
+        event_id: String,
+    },
     Overview {},
     History {
         room: String,
@@ -118,6 +122,11 @@ pub enum Command {
     },
     Draft {
         room: String,
+        kind: Kind,
+    },
+    TargetDraft {
+        room: String,
+        original: Draft,
         kind: Kind,
     },
     SaveDraft {
@@ -310,6 +319,26 @@ impl Local {
                     return Ok(serde_json::from_str(&s)?);
                 }
             }
+            Command::TargetDraft {
+                room,
+                original,
+                kind,
+            } => {
+                self.room(&room)?;
+                if original.kind != Kind::Normal
+                    || !original.recipients.is_empty()
+                    || original.text.is_empty()
+                    || !matches!(kind, Kind::Mention | Kind::AskGroup | Kind::AskSummary)
+                {
+                    return Err(Error::Invalid);
+                }
+                let before = serde_json::to_string(&original)?;
+                let after = serde_json::to_string(&Draft { kind, ..original })?;
+                let moved = self
+                    .view
+                    .target_draft(&room, &before, &mode(kind)?, &after)?;
+                return Ok(json!({"moved":moved}));
+            }
             Command::SaveDraft { room, draft } => {
                 self.room(&room)?;
                 if draft.text.len() > BODY_MAX
@@ -397,13 +426,17 @@ impl Terminal {
                 results.retain(|c| local.room(&c.slot.room).is_ok());
                 return Ok(serde_json::to_value(results)?);
             }
-            Command::Status { data } => {
-                self.lock()?.room(&data.room)?;
-                return Ok(serde_json::to_value(
-                    self.client
-                        .call::<_, Vec<crate::dispatch::Card>>("status", &data)
-                        .await?,
-                )?);
+            Command::Status { data } => return self.status(data).await,
+            Command::LookupTask { room, event_id } => {
+                if !id(&event_id) {
+                    return Err(Error::Invalid.into());
+                }
+                return self
+                    .status(crate::dispatch::StatusQuery {
+                        id: Some(crate::dispatch::task_key(&room, &event_id)),
+                        room,
+                    })
+                    .await;
             }
             Command::Instant {
                 room,
