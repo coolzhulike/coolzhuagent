@@ -129,7 +129,7 @@ async fn watch(
                 item=socket.recv()=>if !matches!(item,Some(Ok(Message::Ping(_)|Message::Pong(_)))){break},
                 change=changes.recv()=>{
                     let Ok(n)=change else{break};
-                    if !hub.authorized(&credential,&n.room){continue}
+                    if !hub.may_notify(&credential,&n){continue}
                     let Ok(payload)=serde_json::to_string(&n) else{break};
                     if !matches!(timeout(IO,socket.send(Message::Text(payload.into()))).await,Ok(Ok(()))){break}
                 }

@@ -105,8 +105,8 @@ impl RoomPolicy for Writer<'_> {
             let body: String = self
                 .db
                 .query_row(
-                    "SELECT body FROM events WHERE room=?1 AND event_id=?2 AND position>?3",
-                    params![e.room, original, self.grant.floor],
+                    "SELECT body FROM visible_events WHERE room=?1 AND event_id=?2 AND viewer=?3",
+                    params![e.room, original, self.who.device],
                     |r| r.get(0),
                 )
                 .optional()?
@@ -374,19 +374,22 @@ impl Hub {
         let mut more = false;
         {
             let mut query = tx.prepare(
-                "SELECT position,body,signature,public FROM events e JOIN devices d USING(device)
-                WHERE room=?1 AND position>?2 ORDER BY position LIMIT 101",
+                "SELECT position,body,signature,public FROM visible_events JOIN devices USING(device)
+                WHERE room=?1 AND position>?2 AND viewer=?3 ORDER BY position LIMIT 101",
             )?;
-            let rows = query.query_map(params![pull.room, pull.after.max(grant.floor)], |r| {
-                Ok(Delivery {
-                    position: r.get(0)?,
-                    public: r.get(3)?,
-                    envelope: Envelope {
-                        body: r.get(1)?,
-                        signature: r.get(2)?,
-                    },
-                })
-            })?;
+            let rows = query.query_map(
+                params![pull.room, pull.after.max(grant.floor), who.device],
+                |r| {
+                    Ok(Delivery {
+                        position: r.get(0)?,
+                        public: r.get(3)?,
+                        envelope: Envelope {
+                            body: r.get(1)?,
+                            signature: r.get(2)?,
+                        },
+                    })
+                },
+            )?;
             let mut size = 64;
             for row in rows {
                 let item = row?;
@@ -428,7 +431,7 @@ impl Hub {
             "UPDATE members SET durable=max(durable,?3),
             read_at=CASE WHEN ?4 THEN max(read_at,?3) ELSE read_at END
             WHERE room=?1 AND device=?2 AND delivered>=?3 AND floor<?3 AND
-            EXISTS(SELECT 1 FROM events WHERE room=?1 AND position=?3)",
+            EXISTS(SELECT 1 FROM visible_events WHERE room=?1 AND viewer=?2 AND position=?3)",
             params![ack.room, who.device, ack.position, ack.read],
         )?;
         if n != 1 {
@@ -437,7 +440,7 @@ impl Hub {
         db.execute(
             "UPDATE audience SET saved=1,opened=max(opened,?4)
             WHERE device=?1 AND opened=0 AND position>?5 AND position<=?3
-              AND position IN (SELECT position FROM events WHERE room=?2 AND position>?5 AND position<=?3)",
+              AND position IN (SELECT position FROM visible_events WHERE room=?2 AND viewer=?1 AND position>?5 AND position<=?3)",
             params![who.device, ack.room, ack.position, ack.read,previous],
         )?;
         db.commit()?;
@@ -453,7 +456,9 @@ impl Hub {
             params![who.device, now, now - 5000],
         )?;
         let mut query = db.prepare(
-            "SELECT id,title,direct,epoch,(SELECT coalesce(max(position),0) FROM events WHERE events.room=rooms.id)
+            "SELECT id,title,direct,epoch,coalesce(
+                (SELECT position FROM visible_events WHERE room=rooms.id AND viewer=?1
+                 ORDER BY position DESC LIMIT 1), members.floor)
             FROM rooms JOIN members ON room=id
             WHERE device=?1 ORDER BY id LIMIT 128",
         )?;
@@ -522,6 +527,21 @@ impl Hub {
             device: who.device,
             actor: who.actor,
             rooms,
+        })
+    }
+
+    pub(crate) fn may_notify(&self, token: &str, notice: &Notice) -> bool {
+        if notice.position == 0 {
+            return self.authorized(token, &notice.room);
+        }
+        self.connection().ok().is_some_and(|db| {
+            principal(&db, token).is_ok_and(|who| {
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM visible_events WHERE room=?1 AND position=?2 AND viewer=?3)",
+                    params![notice.room, notice.position, who.device],
+                    |r| r.get::<_,bool>(0),
+                ).unwrap_or(false)
+            })
         })
     }
 

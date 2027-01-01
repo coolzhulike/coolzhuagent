@@ -258,15 +258,31 @@ impl Replica {
         )?)
     }
     pub fn check_edit(&self, room: &str, floor: i64, original: &str) -> Result<()> {
-        let editable = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM timeline
-            WHERE room=?1 AND eid=?2 AND device=?3 AND position>?4
-            AND json_extract(body,'$.kind') IN ('normal','notice','mention','ask_group')
-            AND coalesce(json_extract(change_body,'$.kind'),'')<>'retract')",
-            params![room, original, self.owner, floor],
-            |r| r.get::<_, bool>(0),
-        )?;
-        if !editable {
+        let (original_frame, public) = self
+            .db
+            .query_row(
+                "SELECT body,signature,public FROM timeline
+             WHERE room=?1 AND eid=?2 AND device=?3 AND position>?4
+             AND coalesce(json_extract(change_body,'$.kind'),'')<>'retract'",
+                params![room, original, self.owner, floor],
+                |r| {
+                    Ok((
+                        Envelope {
+                            body: r.get(0)?,
+                            signature: r.get(1)?,
+                        },
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or(Error::Denied)?;
+        let prior = original_frame.open(&public)?;
+        if prior.room != room
+            || prior.device != self.owner
+            || prior.event_id != original
+            || !prior.kind.mutable_message()
+        {
             return Err(Error::Denied);
         }
         Ok(())

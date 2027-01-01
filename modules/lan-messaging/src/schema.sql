@@ -41,9 +41,23 @@ CREATE TABLE IF NOT EXISTS audience(
     PRIMARY KEY(position,device)
 );
 CREATE INDEX IF NOT EXISTS acknowledgements ON audience(device,position) WHERE opened=0;
-CREATE TRIGGER IF NOT EXISTS freeze_audience AFTER INSERT ON events
+-- 完整修订包含正文。接收端既要有权看见修订，也要有权看见它的原消息。
+-- 当前入群区间对分页、最新位置、通知、引用和确认使用同一个判定。
+CREATE VIEW IF NOT EXISTS visible_events AS
+SELECT e.*,m.device AS viewer
+FROM events e JOIN members m ON m.room=e.room AND e.position>m.floor
+WHERE e.kind NOT IN ('edit','retract') OR EXISTS(
+    SELECT 1 FROM events parent
+    WHERE parent.room=e.room AND parent.event_id=e.original AND parent.position>m.floor
+);
+
+BEGIN IMMEDIATE;
+DROP TRIGGER IF EXISTS freeze_audience;
+CREATE TRIGGER IF NOT EXISTS freeze_visible_audience AFTER INSERT ON events
 BEGIN
     INSERT INTO audience(position,device)
-      SELECT NEW.position,device FROM members WHERE room=NEW.room AND device<>NEW.device;
+      SELECT NEW.position,viewer FROM visible_events
+      WHERE position=NEW.position AND viewer<>NEW.device;
 END;
+COMMIT;
 CREATE INDEX IF NOT EXISTS sent_by_device ON events(room,device,position);

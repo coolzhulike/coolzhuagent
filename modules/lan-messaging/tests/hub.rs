@@ -259,6 +259,30 @@ async fn pinned_https_and_revoked_wss_never_expose_history() {
             .await
             .is_err()
     );
+    // 重新加入后保留成员变更提示，但不提示缺少原文权限的修订。
+    lab.hub
+        .change_member(&lab.tokens[0], ROOM, &lab.keys[1].device(), 2, true)
+        .unwrap();
+    let mut edit = sample(&lab.keys[0].device(), 4);
+    edit.kind = Kind::Edit;
+    edit.reply_to = Some(e.event_id);
+    edit.epoch = 3;
+    sender
+        .call::<_, Received>("events", &lab.frame(&edit))
+        .await
+        .unwrap();
+    let mut next = sample(&lab.keys[0].device(), 6);
+    next.epoch = 3;
+    let visible: Received = sender.call("events", &lab.frame(&next)).await.unwrap();
+    for expected in [0, visible.position] {
+        let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let n: Notice = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(n.position, expected);
+    }
     serve.close().await;
     let closed = tokio::time::timeout(Duration::from_secs(2), socket.next())
         .await
@@ -357,4 +381,75 @@ async fn reused_tls_session_waits_for_http_driver_between_back_to_back_requests(
     }
     assert_eq!(lab.pull(1).unwrap().items.len(), 1);
     server.close().await;
+}
+
+#[test]
+fn revisions_follow_the_original_membership_window_even_after_rejoining() {
+    let lab = Lab::new();
+    let alice = lab.keys[0].device();
+    let bob = lab.keys[1].device();
+    let new_member = lab.keys[2].device();
+    let hub = &lab.hub;
+    let t = &lab.tokens;
+    let first = hub.submit(&t[0], &lab.frame_at(0)).unwrap();
+    hub.change_member(&t[0], ROOM, &new_member, 1, true)
+        .unwrap();
+    let mut edit = sample(&alice, 2);
+    edit.epoch = 2;
+    edit.kind = Kind::Edit;
+    edit.reply_to = Some(first.event_id.clone());
+    let second = hub.submit(&t[0], &lab.frame(&edit)).unwrap();
+    assert_eq!(lab.pull(1).unwrap().items.len(), 2);
+    assert!(lab.pull(2).unwrap().items.is_empty());
+    assert_eq!(hub.snapshot(&t[2]).unwrap().rooms[0].latest, first.position);
+    assert_eq!(hub.snapshot(&t[0]).unwrap().rooms[0].receipts[0].total, 1);
+    let mut quote = sample(&new_member, 4);
+    quote.author = "outsider".into();
+    quote.epoch = 2;
+    quote.reply_to = Some(edit.event_id);
+    let submission = Submission {
+        envelope: lab.keys[2].seal(&quote).unwrap(),
+        live: None,
+    };
+    assert!(hub.submit(&t[2], &submission).is_err());
+
+    hub.change_member(&t[0], ROOM, &bob, 2, false).unwrap();
+    hub.change_member(&t[0], ROOM, &bob, 3, true).unwrap();
+    let mut retract = sample(&alice, 4);
+    retract.kind = Kind::Retract;
+    retract.epoch = 4;
+    retract.reply_to = Some(first.event_id);
+    retract.text.clear();
+    let hidden = hub.submit(&t[0], &lab.frame(&retract)).unwrap();
+    assert_eq!(hub.snapshot(&t[0]).unwrap().rooms[0].receipts[0].total, 0);
+    assert_eq!(
+        hub.snapshot(&t[1]).unwrap().rooms[0].latest,
+        second.position
+    );
+    let mut fresh = sample(&alice, 6);
+    fresh.epoch = 4;
+    let visible = hub.submit(&t[0], &lab.frame(&fresh)).unwrap();
+    for i in [1, 2] {
+        let page = lab.pull(i).unwrap();
+        assert!(!page.more);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].position, visible.position);
+        let ack = |position| {
+            hub.ack(
+                &t[i],
+                &Ack {
+                    room: ROOM.into(),
+                    position,
+                    read: true,
+                },
+            )
+        };
+        assert!(ack(hidden.position).is_err());
+        ack(visible.position).unwrap();
+    }
+    let snapshot = hub.snapshot(&t[0]).unwrap();
+    let receipts = &snapshot.rooms[0].receipts;
+    assert_eq!((receipts[0].saved, receipts[0].read), (2, 2));
+    assert_eq!(receipts[2].saved, 0);
+    assert_eq!(lab.pull(0).unwrap().items.len(), 4);
 }

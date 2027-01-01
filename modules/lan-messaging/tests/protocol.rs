@@ -179,3 +179,32 @@ fn aborted_outbox_and_page_leave_no_partial_view_or_cursor() {
         1
     );
 }
+
+#[test]
+fn group_summary_questions_follow_the_same_edit_rules_as_other_user_messages() {
+    let a = key();
+    let mut replica = Replica::open(":memory:".as_ref(), &a.device()).unwrap();
+    let mut question = sample(&a.device(), 0);
+    question.kind = Kind::AskSummary;
+    question.recipients = vec!["agent_a".into(), "agent_b".into()];
+    let original = &question.event_id;
+    let insert = |r: &mut Replica, pos, e| {
+        let signature = a.seal(e).unwrap();
+        r.persist(&a.device(), pos, &signature, &a.public())
+            .unwrap();
+    };
+    insert(&mut replica, 1, &question);
+    replica.check_edit(ROOM, 0, original).unwrap();
+    assert!(replica.check_edit(ROOM, 1, original).is_err());
+    let mut answer = sample(&a.device(), 2);
+    answer.kind = Kind::Answer;
+    answer.reply_to = Some(original.clone());
+    insert(&mut replica, 2, &answer);
+    assert!(replica.check_edit(ROOM, 0, &answer.event_id).is_err());
+    let mut retract = sample(&a.device(), 4);
+    retract.kind = Kind::Retract;
+    retract.reply_to = Some(original.clone());
+    retract.text.clear();
+    insert(&mut replica, 3, &retract);
+    assert!(replica.check_edit(ROOM, 0, original).is_err());
+}
