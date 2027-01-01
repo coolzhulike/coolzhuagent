@@ -264,3 +264,63 @@ async fn exhausted_root_budget_rejects_before_child_model_or_parent_synthesis() 
     assert_eq!(model.calls(), 0);
     server.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "显式指定本机隔离文本模型的端口"]
+async fn real_model_via_pinned_hub_and_three_separate_approvals() {
+    let port = std::env::var("LAN_TEST_MODEL_PORT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let lab = Lab::new();
+    let server = serve(lab.hub.clone(), lab.address, &lab.cert)
+        .await
+        .unwrap();
+    let a = lab.worker(&server, port, 0).await;
+    let b = lab.worker(&server, port, 1).await;
+    let c = lab.worker(&server, port, 2).await;
+    let mut event = lab.plan(true);
+    event.text = "计算 3 加 5，只需要结果。".into();
+    event.delegation.as_mut().unwrap().deliverable = "一个阿拉伯数字".into();
+    let request = lab.fresh(&event);
+    let first = lab.hub.task(&lab.owner.token, &request).unwrap();
+    let now = std::time::Instant::now();
+    async fn run(lab: &Lab, i: usize, worker: &Worker, expected: usize) {
+        lab.offered(i).await;
+        accept(worker, expected).await;
+        assert!(worker.cycle().await.unwrap());
+    }
+    tokio::join!(
+        run(&lab, 0, &a, 2),
+        run(&lab, 1, &b, 1),
+        run(&lab, 2, &c, 0)
+    );
+    let cards = lab.hub.activity(&lab.owner.token).unwrap();
+    assert_eq!(cards.len(), 3);
+    let charged: i64 = cards
+        .iter()
+        .map(|card| {
+            card.usage
+                .map_or(8192, |u| i64::from(u.input) + i64::from(u.output))
+        })
+        .sum();
+    for card in cards {
+        assert_eq!(card.state, State::Succeeded);
+        assert!(!card.text.trim().is_empty());
+        let d = card.detail.unwrap();
+        assert_eq!(d.root, event.event_id);
+        assert_eq!((d.calls, d.charged, d.approved), (3, charged, Some(true)));
+    }
+    println!(
+        "三宿主两层委派合计 3 次，根账本计入 {charged} Token，耗时 {}ms",
+        now.elapsed().as_millis()
+    );
+    let duplicate = lab.hub.task(&lab.owner.token, &request).unwrap();
+    assert_eq!(duplicate.slot, first.slot);
+    assert_eq!(duplicate.state, State::Succeeded);
+    for worker in [&a, &b, &c] {
+        assert!(!worker.cycle().await.unwrap());
+    }
+    assert!(lab.hub.activity(&lab.reader.token).unwrap().is_empty());
+    server.close().await;
+}

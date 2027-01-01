@@ -163,14 +163,14 @@ impl Terminal {
         let (envelope, new) = {
             let mut local = self.lock()?;
             let (_, r, _) = local.room(&room)?;
-            if local.status != "online"
-                || !matches!(
-                    draft.kind,
-                    Kind::Mention | Kind::AskGroup | Kind::AskSummary
-                ) && !(draft.kind == Kind::Normal
-                    && r.direct
-                    && r.members.iter().any(|m| m.role == "agent"))
-            {
+            let addressed = matches!(
+                draft.kind,
+                Kind::Mention | Kind::AskGroup | Kind::AskSummary
+            );
+            let direct_ai = draft.kind == Kind::Normal
+                && r.direct
+                && r.members.iter().any(|m| m.role == "agent");
+            if local.status != "online" || !(addressed || direct_ai) {
                 return Err(Error::Denied.into());
             }
             local.queue(&self.key, room.clone(), epoch, event_id.clone(), draft)?

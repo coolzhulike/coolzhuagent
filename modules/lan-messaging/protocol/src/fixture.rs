@@ -12,7 +12,7 @@ pub fn sample(device: &str, i: usize) -> Event {
         event_id: format!("m-{i:04}"),
         room: ROOM.into(),
         device: device.into(),
-        author: if i % 2 == 0 { "alice" } else { "bob" }.into(),
+        author: if i.is_multiple_of(2) { "alice" } else { "bob" }.into(),
         author_seq: (i / 2 + 1) as i64,
         epoch: 1,
         kind: Kind::Normal,

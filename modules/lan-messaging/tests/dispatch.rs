@@ -89,7 +89,7 @@ fn d02_realtime_claim_is_bound_to_one_body_device_membership_and_first_ingest() 
     let lab = Lab::new();
     let a = &lab.bots[0];
     let direct = lab.owner.event("direct", 1, 1, Kind::Normal, &[]);
-    assert_eq!(lab.publish(&direct).targets, [a.actor.clone()]);
+    assert_eq!(lab.publish(&direct).targets, std::slice::from_ref(&a.actor));
     let e = lab.owner.event("group", 1, 2, Kind::Mention, &[a]);
     let call = lab.fresh(&e);
     let mut tamper = e.clone();
@@ -116,7 +116,10 @@ fn d02_realtime_claim_is_bound_to_one_body_device_membership_and_first_ingest() 
     assert!(reopened.intent(&lab.owner.token, &call.envelope).is_err());
     let mut followup = lab.owner.event("group", 1, 3, Kind::Mention, &[a]);
     followup.reply_to = Some(e.event_id);
-    assert_eq!(lab.publish(&followup).targets, [a.actor.clone()]);
+    assert_eq!(
+        lab.publish(&followup).targets,
+        std::slice::from_ref(&a.actor)
+    );
     let history = lab.owner.event("group", 1, 4, Kind::Mention, &[a]);
     let ticket = lab.fresh(&history);
     lab.hub

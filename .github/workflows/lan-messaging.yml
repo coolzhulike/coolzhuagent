@@ -28,14 +28,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.96.0
-          components: rustfmt
+          components: rustfmt,clippy
       - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo build --locked --workspace
       - run: cargo test --locked --workspace --all-targets
       - run: cargo run --locked --example hub_review -- "$env:RUNNER_TEMP/lan-hub-review" 37
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
       - name: Test independent Windows panels over loopback
         shell: pwsh
         run: |
@@ -93,7 +94,7 @@ jobs:
         run: python3 scripts/android_build.py --app --ndk "$ANDROID_HOME/ndk/28.2.13676358"
       - name: Run JVM tests and check APK
         run: |
-          gradle --no-daemon -p android testDebugUnitTest assembleDebug
+          gradle --no-daemon -p android testDebugUnitTest lintDebug assembleDebug
           apk=android/build/outputs/apk/debug/CoolzhuLan-debug.apk
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
           "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$apk"

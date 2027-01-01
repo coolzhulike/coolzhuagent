@@ -19,7 +19,7 @@ fn input(i: usize) -> (Event, bool) {
         0..100 => {}
         100..200 => e.kind = Kind::Notice,
         200..220 => {
-            e.kind = if i % 2 == 0 {
+            e.kind = if i.is_multiple_of(2) {
                 Kind::TaskProgress
             } else {
                 Kind::TaskResult
