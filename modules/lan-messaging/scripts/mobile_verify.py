@@ -109,13 +109,24 @@ class Device:
     def start(self):
         self.run("shell", "am", "start", "-W", "-n", PACKAGE + "/.MainActivity")
 
-    def elements(self):
+    def app_nodes(self):
         data = self.run("exec-out", "uiautomator", "dump", "/dev/tty")
         start, end = data.find("<?xml"), data.find("</hierarchy>")
         if start < 0 or end < start:
             return []
         root = ElementTree.fromstring(data[start:end + len("</hierarchy>")])
-        return [n.attrib for n in root.iter("node") if n.get("package") == PACKAGE]
+        return [n for n in root.iter("node") if n.get("package") == PACKAGE]
+
+    def elements(self):
+        return [n.attrib for n in self.app_nodes()]
+
+    def message_button(self, text):
+        # Compose 的文字子节点即使在按钮不可用时也可能标记为 enabled。
+        for node in self.app_nodes():
+            if (node.get("clickable") == "true" and node.get("enabled") == "true"
+                    and any(child.get("text") == text for child in node)):
+                return node.attrib
+        return None
 
     def find(self, text, index=0):
         nodes = self.elements()
@@ -129,7 +140,21 @@ class Device:
         return found[index] if len(found) > index else None
 
     def tap(self, text, index=0):
-        node = until(lambda: self.find(text, index), text)
+        if text in ("发送", "保存", "排队", "确定回答者"):
+            # 输入法收起或选人提示出现时布局会移动。等位置稳定后只点击一次。
+            previous = None
+
+            def stable_button():
+                nonlocal previous
+                button = self.message_button(text)
+                bounds = button.get("bounds") if button else None
+                stable = bounds and bounds == previous
+                previous = bounds
+                return button if stable else None
+
+            node = until(stable_button, "可点击的" + text + "按钮")
+        else:
+            node = until(lambda: self.find(text, index), text)
         x, y, ex, ey = map(int, re.findall(r"\d+", node["bounds"]))
         self.run("shell", "input", "tap", str((x + ex) // 2), str((y + ey) // 2))
 
@@ -137,9 +162,10 @@ class Device:
         if not re.fullmatch(r"[\w.-]+", value, re.ASCII):
             raise ValueError("验证只接受合成测试内容")
         # 邀请只走子进程标准输入，不出现在命令行或测试报告。
-        # 避免低速模拟器在连续虚拟按键中丢字符，点击确认前先逐字核对。
-        for offset in range(0, len(value), 48):
-            self.run("shell", script="input text '" + value[offset:offset+48] + "'\n")
+        # 长配对码分小段注入，给低速模拟器留出处理按键的时间。确认前仍逐字核对。
+        chunk = 16 if len(value) > 48 else 48
+        for offset in range(0, len(value), chunk):
+            self.run("shell", script="input text '" + value[offset:offset+chunk] + "'\n")
         # 键盘切换时无障碍树可能短时不可用。只读回，不补按键，避免重复写入邀请或草稿。
         deadline = time.monotonic() + 8
         while True:

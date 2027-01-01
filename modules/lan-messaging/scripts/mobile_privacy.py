@@ -4,6 +4,16 @@ import time
 from mobile_verify import PACKAGE, until
 
 
+def assert_revoked_screen(device):
+    nodes = device.elements()
+    content = "\n".join(node.get("text", "") for node in nodes)
+    assert "本机授权已撤销" in content and "管理员" in content
+    assert not any(hint in content for hint in (
+        "等待管理端确认", "核对下方本机指纹", "配对码", "重新申请", "检查配对状态", "扫码"
+    )), "撤权后仍显示配对指引或操作"
+    assert not any(n.get("class") == "android.widget.EditText" for n in nodes)
+
+
 def exercise(host, device, phone):
     def alerts():
         keys = device.run("shell", "cmd", "notification", "list").splitlines()
@@ -70,9 +80,17 @@ def exercise(host, device, phone):
     print("深度休眠期间不伪报送达、恢复补齐、通知不含正文、静音不漏收通过", flush=True)
     host.local("revoke", device=phone)
     until(lambda: device.find("本机授权已撤销"), "移除设备并关闭活动权限")
+    assert_revoked_screen(device)
     device.run("shell", "am", "force-stop", PACKAGE)
     device.start()
     until(lambda: device.find("本机授权已撤销"), "重启后仍处于撤权状态")
+    assert_revoked_screen(device)
     assert not device.find("跨端验收群") and not alerts()
     device.capture("06-revoked")
-    print("设备撤权和冷启动后活动列表隔离通过", flush=True)
+    toggle("允许局域网连接", False)
+    device.run("shell", "am", "force-stop", PACKAGE)
+    device.start()
+    until(lambda: device.find("本机授权已撤销"), "仅本机启动仍保留撤权状态")
+    assert device.find("label:允许局域网连接")["checked"] == "false"
+    assert_revoked_screen(device)
+    print("撤权后重启、仅本机启动均隔离活动列表且不再提示申请配对", flush=True)
