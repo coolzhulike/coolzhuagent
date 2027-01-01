@@ -29,6 +29,15 @@ class MobileVerificationTests(unittest.TestCase):
         self.assertEqual(device.message_button.call_count, 5)
         device.run.assert_called_once_with("shell", "input", "tap", "75", "120")
 
+    def test_waits_for_final_position_of_responder_confirmation(self):
+        device = Mock(spec=Device)
+        before = {"bounds": "[591,1602][948,1746]"}
+        after = {"bounds": "[591,1640][948,1784]"}
+        device.message_button.side_effect = [None, before, after, after]
+        with patch("mobile_verify.time.sleep"):
+            Device.tap(device, "确定回答者")
+        device.run.assert_called_once_with("shell", "input", "tap", "769", "1712")
+
     def test_partial_long_input_is_never_retyped_or_logged(self):
         device = Mock(spec=Device)
         value = "synthetic-abcdef" * 4

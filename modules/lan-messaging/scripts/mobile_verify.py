@@ -140,8 +140,8 @@ class Device:
         return found[index] if len(found) > index else None
 
     def tap(self, text, index=0):
-        if text in ("发送", "保存", "排队"):
-            # 等输入法收起且按钮位置稳定，只点击一次，绝不重试提交。
+        if text in ("发送", "保存", "排队", "确定回答者"):
+            # 输入法收起或选人提示出现时布局会移动。等位置稳定后只点击一次。
             previous = None
 
             def stable_button():
