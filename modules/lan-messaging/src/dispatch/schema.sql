@@ -33,3 +33,13 @@ CREATE TABLE IF NOT EXISTS offers(
 CREATE INDEX IF NOT EXISTS host_queue ON offers(host,state,expires_ms);
 CREATE INDEX IF NOT EXISTS mine ON offers(sender,created_ms);
 CREATE INDEX IF NOT EXISTS room_offers ON offers(room,message);
+
+CREATE TABLE IF NOT EXISTS reports(
+    id TEXT PRIMARY KEY REFERENCES offers(id), host TEXT NOT NULL,
+    run TEXT NOT NULL, turn TEXT NOT NULL, seq INTEGER NOT NULL, recorded_ms INTEGER NOT NULL,
+    record TEXT NOT NULL, proof TEXT NOT NULL, UNIQUE(host,run), UNIQUE(host,turn)
+);
+CREATE TABLE IF NOT EXISTS cancellations(
+    id TEXT PRIMARY KEY REFERENCES offers(id), requested_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS offer_view ON offers(room,sender,created_ms);

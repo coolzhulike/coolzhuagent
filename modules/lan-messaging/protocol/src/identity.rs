@@ -112,7 +112,7 @@ fn verify(public: &str, body: &[u8], proof: &str) -> Result<String> {
     Ok(digest(key))
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Envelope {
     pub body: String,
@@ -130,5 +130,38 @@ impl Envelope {
         }
         event.validate()?;
         Ok(event)
+    }
+}
+
+/// 运行凭据不能作为事件或配对申请重放。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Attestation {
+    pub body: String,
+    pub signature: String,
+}
+fn control_body(body: &str) -> Result<Vec<u8>> {
+    if body.len() > BODY_MAX {
+        return Err(Error::Invalid);
+    }
+    let mut data = b"coolzhu-lan-control-v1\0".to_vec();
+    data.extend_from_slice(body.as_bytes());
+    Ok(data)
+}
+impl Identity {
+    pub fn attest<T: Serialize>(&self, data: &T) -> Result<Attestation> {
+        let body = serde_json::to_string(data)?;
+        Ok(Attestation {
+            signature: self.sign(&control_body(&body)?)?,
+            body,
+        })
+    }
+}
+impl Attestation {
+    pub fn read<T: serde::de::DeserializeOwned>(&self, device: &str, public: &str) -> Result<T> {
+        if verify(public, &control_body(&self.body)?, &self.signature)? != device {
+            return Err(Error::Identity);
+        }
+        Ok(serde_json::from_str(&self.body)?)
     }
 }

@@ -5,14 +5,14 @@ use std::net::SocketAddr;
 
 /// 生成真实签名身份和独立的临时 Hub，仅供本机验收。
 pub struct Device {
-    pub key: Identity,
+    pub key: std::sync::Arc<Identity>,
     pub token: String,
     pub actor: String,
 }
 impl Device {
     pub fn new(actor: &str) -> Self {
         Self {
-            key: Identity::open(&Identity::generate().unwrap()).unwrap(),
+            key: std::sync::Arc::new(Identity::open(&Identity::generate().unwrap()).unwrap()),
             token: nonce().unwrap(),
             actor: actor.into(),
         }

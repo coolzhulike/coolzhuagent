@@ -91,6 +91,9 @@ fn mode(kind: Kind) -> Result<String> {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     Sync {},
+    Status {
+        data: crate::dispatch::StatusQuery,
+    },
     Overview {},
     History {
         room: String,
@@ -370,6 +373,14 @@ impl Terminal {
     pub async fn invoke(&self, command: Command) -> anyhow::Result<Value> {
         match command {
             Command::Sync {} => {}
+            Command::Status { data } => {
+                self.lock()?.room(&data.room)?;
+                return Ok(serde_json::to_value(
+                    self.client
+                        .call::<_, Vec<crate::dispatch::Card>>("status", &data)
+                        .await?,
+                )?);
+            }
             Command::Instant {
                 room,
                 epoch,

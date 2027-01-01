@@ -1,5 +1,7 @@
 //! 即时派发只在首次接纳消息的事务中运行。同步和回执没有执行入口。
 mod binding;
+mod execution;
+pub use execution::*;
 mod routing;
 
 use crate::{

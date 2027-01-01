@@ -323,3 +323,6 @@ async fn terminal_only_first_in_person_submission_can_request_a_reply() {
     assert_eq!(count(&lab), 1);
     listener.close().await;
 }
+
+#[path = "dispatch/replies.rs"]
+mod replies;

@@ -55,10 +55,17 @@ impl Hub {
     }
 
     pub fn heartbeat(&self, token: &str, pulse: &Heartbeat) -> Result<Host> {
-        let db = self.connection()?;
+        let mut conn = self.connection()?;
+        let db = conn.transaction()?;
         let who = principal(&db, token)?;
         let now = now_ms();
         let until = if pulse.stop { 0 } else { now + LEASE_MS };
+        if pulse.stop || !binding(&db, &who.device, now)?.is_some_and(|b| b.online) {
+            db.execute(
+                "UPDATE offers SET state='expired' WHERE host=?1 AND state='offered'",
+                [&who.device],
+            )?;
+        }
         if db.execute(
             "UPDATE agent_hosts SET until_ms=?4,accepts_tasks=(tasks AND ?5)
             WHERE device=?1 AND workspace=?2 AND generation=?3 AND active=1",
@@ -73,7 +80,9 @@ impl Hub {
         {
             return Err(Error::Denied);
         }
-        binding(&db, &who.device, now)?.ok_or(Error::Denied)
+        let result = binding(&db, &who.device, now)?.ok_or(Error::Denied)?;
+        db.commit()?;
+        Ok(result)
     }
 
     pub fn set_policy(&self, token: &str, policy: &Policy) -> Result<()> {

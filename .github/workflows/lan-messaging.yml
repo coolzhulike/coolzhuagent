@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - "modules/lan-messaging/**"
+      - "modules/core-runtime/packages/core-runtime/src/submission_dedup.rs"
       - ".github/workflows/lan-messaging.yml"
   workflow_dispatch:
 
