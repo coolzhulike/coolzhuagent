@@ -46,6 +46,15 @@ coolzhu/
     gui-desktop/
       INTERFACE.md
       packages/desktop-console/
+    lan-messaging/
+      INTERFACE.md
+      src/
+      protocol/
+      web/
+      android/
+      probes/panda/
+      scripts/
+      tests/
     cli/
       INTERFACE.md
       packages/command-line/

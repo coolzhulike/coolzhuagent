@@ -19,6 +19,7 @@
 | gui-web | `modules/gui-web/INTERFACE.md` | 用户、集成测试 |
 | gui-desktop | `modules/gui-desktop/INTERFACE.md` | 用户 |
 | cli | `modules/cli/INTERFACE.md` | 用户、自动化脚本 |
+| lan-messaging | `modules/lan-messaging/INTERFACE.md` | 独立 LAN 服务、桌面与手机消息客户端、测试夹具 |
 | diagnostics | `modules/diagnostics/INTERFACE.md` | 全模块 |
 
 ## 审查清单

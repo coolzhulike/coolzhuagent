@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>CoolzhuAgent · 局域网</title>
+  <link rel="stylesheet" href="/lan.css">
+  <script src="/host.js" defer></script>
+  <script src="/agents.js" defer></script>
+  <script src="/tasks.js" defer></script>
+  <script src="/lan.js" defer></script>
+</head>
+<body>
+  <header class="bar">
+    <div class="logo" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M7 19v-6a9 9 0 0 1 18 0v6a7 7 0 0 1-7 7h-8l-5 3 2-7Z"/><path d="M12 14v3m8-3v3"/></svg></div>
+    <strong>CoolzhuAgent</strong><span class="edition">局域网</span>
+    <span id="connection" role="status">初始化</span>
+    <button id="sync" title="立即同步" hidden>同步</button>
+    <button id="theme" aria-label="切换浅色或深色外观">外观</button>
+  </header>
+  <main id="setup" class="stage">
+    <section class="setup-card">
+      <div class="eyebrow">COOLZHU LAN</div>
+      <h1>局域网聊天</h1>
+      <p>在自己的设备间私聊、建群，离线时也能保存消息。</p>
+      <div class="tabs"><button id="start-tab" aria-pressed="true">创建 Hub</button><button id="join-tab" aria-pressed="false">加入已有 Hub</button></div>
+      <label>本机名称<input id="label" maxlength="30" autocomplete="off" value="我的电脑"></label>
+      <div id="host-fields">
+        <label>监听地址<input id="address" value="127.0.0.1:0" spellcheck="false"></label>
+        <p class="small">默认仅限本机。在其他设备连接前，填写本机的私网 IP 和端口，例如 192.168.1.20:7348。</p>
+      </div>
+      <div id="join-fields" hidden>
+        <label>一次性配对码<textarea id="code" rows="3" maxlength="2048" autocomplete="off" spellcheck="false" placeholder="粘贴管理端提供的 czlan1. 配对码"></textarea></label>
+        <button id="preview">检查地址与指纹</button>
+        <div id="proof" class="stack"></div>
+      </div>
+      <label class="check"><input id="trust" type="checkbox"><span>我已核对信息并信任此 Hub。主机可读取消息，聊天库以明文存储。主机离线时只能读历史和排队发送。</span></label>
+      <button id="begin" class="primary" disabled>创建并启动</button>
+    </section>
+  </main>
+  <main id="shell" hidden>
+    <nav class="sidebar">
+      <div class="tabs">
+        <button data-tab="chats" aria-pressed="true">消息</button>
+        <button data-tab="tasks">任务</button>
+        <button data-tab="contacts">联系人</button>
+        <button data-tab="devices">设备</button>
+      </div>
+      <div class="row"><h2 id="side-title">会话</h2><button id="new" class="subtle">＋ 新建</button></div>
+      <div id="side-content" class="scroll"></div>
+      <div id="profile"></div>
+    </nav>
+    <section class="thread" aria-label="消息">
+      <div id="empty" class="empty"></div>
+      <div id="conversation" hidden>
+        <div class="thread-title">
+          <button id="back" class="mobile" aria-label="返回会话列表">‹</button>
+          <div class="grow"><h2 id="room-name"></h2><div id="room-hint" class="small"></div></div>
+          <button id="search" aria-expanded="false">搜索</button>
+          <button id="details" class="compact">成员</button>
+        </div>
+        <div id="search-bar" class="row" hidden><input type="search" id="query" placeholder="搜索已同步的消息" aria-label="匹配当前会话"><button id="clear">完成</button></div>
+        <div id="feed" class="scroll" role="log" aria-label="聊天记录" tabindex="0"></div>
+        <div class="jump-wrap"><button id="jump" hidden>回到最新消息 ↓</button></div>
+        <div class="composer">
+          <div class="tools">
+            <select id="kind" aria-label="发送方式"><option value="normal">普通消息</option><option value="mention">指定回答</option><option value="ask_group">群询问</option><option value="ask_summary">群询问并汇总</option><option value="notice">群公告</option></select>
+            <button type="button" id="pick" hidden>@ 点名</button>
+            <button type="button" id="new-task" hidden>委派任务</button>
+            <span id="recipients"></span><span id="mode-note" class="small"></span>
+          </div>
+          <div id="quote" class="row" hidden></div>
+          <textarea id="message" rows="3" aria-label="消息正文" placeholder="输入消息，Enter 发送，Shift + Enter 换行"></textarea>
+          <div class="actions"><span id="draft-state" class="small" role="status"></span><button id="send" class="primary" disabled>发送</button></div>
+        </div>
+      </div>
+    </section>
+    <aside class="inspector scroll" id="inspector"><div class="row"><h2>会话详情</h2><button class="compact" id="hide-details">收起</button></div><div id="room-info" class="stack"></div></aside>
+  </main>
+  <dialog id="dialog" aria-labelledby="dialog-title">
+    <div class="row"><h2 id="dialog-title"></h2><button id="close" aria-label="关闭对话框">✕</button></div>
+    <div id="dialog-body" class="stack"></div>
+    <div id="dialog-error" role="alert"></div>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>

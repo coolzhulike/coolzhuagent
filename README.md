@@ -11,6 +11,7 @@ coolzhu agent 是一个面向 Windows 桌面环境的 Rust Agent 工作区，提
 - `modules/computer-use`：鼠标、键盘、坐标映射和输入安全控制。
 - `modules/gui-web`：Web 控制台、实时语音、浏览器桥接与微信连接。
 - `modules/gui-desktop`：桌面控制台、桌宠和 Tauri shell。
+- [局域网消息](modules/lan-messaging/README.md) 提供独立启动的 Windows 面板、Android 客户端和需逐次审批的文字任务。须主动信任能读取正文的 Hub。
 - `modules/cli`、`modules/diagnostics`：命令行与诊断工具。
 
 完整结构见 [仓库结构](docs/repository-structure.md)，安装与交互方法见
