@@ -193,7 +193,13 @@ pub fn prompt(event: &Event) -> Result<String> {
         "{}\n\n交付物要求（仅文字）\n{}",
         event.text, task.deliverable
     );
-    if text.len() > PROMPT_LIMIT {
+    let limit = if task.assistants.is_empty() {
+        PROMPT_LIMIT
+    } else {
+        // 多方协作还需为下级交付物预留输入空间。
+        2048
+    };
+    if text.len() > limit || task.deliverable.contains('\0') {
         return Err(Error::Invalid);
     }
     Ok(text)
@@ -214,7 +220,6 @@ pub(super) fn validate(
         || d.parent.is_some()
         || d.root != d.task
         || d.task != e.event_id
-        || d.deliverable.contains('\0')
         || e.epoch != grant.epoch
         || policy(db, &e.room)? == Mode::Paused
     {
@@ -227,8 +232,8 @@ pub(super) fn validate(
     {
         return Err(Error::Stale);
     }
-    tree::check_plan(db, e, &who.device, now)?;
     prompt(e)?;
+    tree::check_plan(db, e, &who.device, now)?;
     let host = host_for(db, &e.room, &e.recipients[0])?;
     let cfg = binding(db, &host, now)?.ok_or(Error::Denied)?;
     if !has(db, &e.room, &who.device, &host)?

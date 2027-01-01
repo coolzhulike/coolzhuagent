@@ -26,24 +26,32 @@ impl Terminal {
             || room.epoch != data.epoch
             || room.policy == Mode::Paused
             || me.role == "agent"
-            || !room
-                .permissions
-                .iter()
-                .any(|p| p.requester == me.device && p.agent == data.target)
         {
             return Err(Error::Denied);
         }
-        let host = cache
-            .contacts
-            .iter()
-            .find(|p| p.actor == data.target)
-            .and_then(|p| p.host.as_ref())
-            .ok_or(Error::Missing)?;
-        if !host.accepts_tasks
-            || host.workspace != data.workspace
-            || host.generation != data.generation
+        // 在占用原号前核对全部执行端。缓存只能提前排除无效计划，Hub 仍须独立复核。
+        for (actor, generation) in std::iter::once((&data.target, data.generation))
+            .chain(data.assistants.iter().map(|a| (&a.agent, a.generation)))
         {
-            return Err(Error::Stale);
+            if !room
+                .permissions
+                .iter()
+                .any(|p| p.requester == me.device && &p.agent == actor)
+            {
+                return Err(Error::Denied);
+            }
+            let host = cache
+                .contacts
+                .iter()
+                .find(|p| &p.actor == actor)
+                .and_then(|p| p.host.as_ref())
+                .ok_or(Error::Missing)?;
+            if !host.accepts_tasks
+                || host.workspace != data.workspace
+                || host.generation != generation
+            {
+                return Err(Error::Stale);
+            }
         }
         let now = now_ms();
         let mut event = Event {

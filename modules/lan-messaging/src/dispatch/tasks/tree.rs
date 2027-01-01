@@ -66,9 +66,6 @@ pub(super) fn owner(db: &Connection, id: &str) -> Result<String> {
 }
 pub(super) fn check_plan(db: &Connection, e: &Event, owner: &str, now: i64) -> Result<()> {
     let d = e.delegation.as_ref().ok_or(Error::Invalid)?;
-    if !d.assistants.is_empty() && prompt(e)?.len() > 2048 {
-        return Err(Error::Invalid);
-    }
     for a in &d.assistants {
         let device = host_for(db, &e.room, &a.agent)?;
         let cfg = binding(db, &device, now)?.ok_or(Error::Denied)?;

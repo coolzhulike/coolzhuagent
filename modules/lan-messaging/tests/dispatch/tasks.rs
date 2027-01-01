@@ -378,6 +378,77 @@ async fn paired_request(
 }
 
 #[tokio::test]
+async fn invalid_delegation_does_not_consume_the_request_number_or_create_a_recovery_hint() {
+    use coolzhu_lan::terminal::{Command, Terminal};
+    let lab = Lab::new();
+    let server = serve(lab.hub.clone(), lab.address, &lab.cert)
+        .await
+        .unwrap();
+    let (user, mut data) = paired_request(&lab, &server).await;
+    let path = lab.dir.path().join("preflight.db");
+    let client = Terminal::open(&path, &user).unwrap();
+    client.sync().await.unwrap();
+    data.confirmed = true;
+    data.assistants = vec![Assistant {
+        agent: lab.bots[1].actor.clone(),
+        generation: 1,
+        via: None,
+    }];
+    let empty = || {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let counts: (i64,i64) = db.query_row(
+            "SELECT (SELECT count(*) FROM task_submissions), (SELECT count(*) FROM task_pending)",
+            [], |r| Ok((r.get(0)?, r.get(1)?))
+        ).unwrap();
+        assert_eq!(counts, (0, 0));
+        assert_eq!(count(&lab), 0);
+    };
+    // 协作者尚未获准。没有实际提交，就不能留下一条待查提示。
+    assert!(client
+        .invoke(Command::Task { data: data.clone() })
+        .await
+        .is_err());
+    empty();
+    lab.hub
+        .permission(
+            &lab.owner.token,
+            &Permission {
+                room: data.room.clone(),
+                epoch: data.epoch,
+                requester: user.device().unwrap(),
+                agent: data.assistants[0].agent.clone(),
+                allow: true,
+            },
+        )
+        .unwrap();
+    data.epoch += 1;
+    client.sync().await.unwrap();
+    let mut changed = data.clone();
+    changed.assistants[0].generation += 1;
+    assert!(client
+        .invoke(Command::Task { data: changed })
+        .await
+        .is_err());
+    empty();
+    // 使用 UTF-8 字节边界，加入协作者的任务需要给后续回答留出汇总空间。
+    let mut long = data.clone();
+    long.goal = "审".repeat(700);
+    assert!(client.invoke(Command::Task { data: long }).await.is_err());
+    empty();
+    let mut invalid = data.clone();
+    invalid.deliverable = "说明\0文字".into();
+    assert!(client
+        .invoke(Command::Task { data: invalid })
+        .await
+        .is_err());
+    empty();
+    let receipt = client.invoke(Command::Task { data }).await.unwrap();
+    assert_eq!(receipt["state"], "offered");
+    assert_eq!(count(&lab), 1);
+    server.close().await;
+}
+
+#[tokio::test]
 async fn human_client_can_only_issue_fresh_confirmed_in_scope_tasks_and_check_original() {
     use coolzhu_lan::{
         dispatch::StatusQuery,
