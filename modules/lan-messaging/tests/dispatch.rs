@@ -329,3 +329,6 @@ mod replies;
 
 #[path = "dispatch/tasks.rs"]
 mod tasks;
+
+#[path = "dispatch/tree.rs"]
+mod tree;

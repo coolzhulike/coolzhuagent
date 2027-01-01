@@ -23,6 +23,7 @@ impl Lab {
             .owner
             .event("group", epoch, seq, Kind::TaskRequest, &[&self.bots[0]]);
         e.delegation = Some(Delegation {
+            assistants: vec![],
             root: e.event_id.clone(),
             parent: None,
             task: e.event_id.clone(),
@@ -365,6 +366,7 @@ async fn human_client_can_only_issue_fresh_confirmed_in_scope_tasks_and_check_or
     let client = Terminal::open(&path, &user).unwrap();
     client.sync().await.unwrap();
     let mut data = TaskDraft {
+        assistants: vec![],
         room: "group".into(),
         epoch: 3,
         event_id: nonce().unwrap(),

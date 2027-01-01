@@ -1,6 +1,8 @@
 //! 任务是独立受众的签名请求，不能走群消息与补传接口。
 use super::*;
+mod tree;
 use crate::api::Submission;
+pub use tree::child;
 
 const RESERVE: i64 = 8192;
 const TOKEN_LIMIT: i64 = 32768;
@@ -24,6 +26,8 @@ pub struct Scope {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskView {
+    pub assistants: Vec<Assistant>,
+    pub owner: String,
     pub goal: String,
     pub deliverable: String,
     pub root: String,
@@ -127,8 +131,8 @@ fn has(db: &Connection, room: &str, user: &str, host: &str) -> Result<bool> {
         |r| r.get(0),
     )?)
 }
-pub(super) fn authorized(db: &Connection, slot: &Slot, _now: i64) -> Result<bool> {
-    has(db, &slot.room, &slot.sender, &slot.host)
+pub(super) fn authorized(db: &Connection, slot: &Slot, now: i64) -> Result<bool> {
+    tree::active(db, slot, now)
 }
 
 impl Hub {
@@ -211,6 +215,7 @@ pub(super) fn validate(
     {
         return Err(Error::Stale);
     }
+    tree::check_plan(db, e, &who.device, now)?;
     prompt(e)?;
     let host = host_for(db, &e.room, &e.recipients[0])?;
     let cfg = binding(db, &host, now)?.ok_or(Error::Denied)?;
@@ -323,7 +328,8 @@ impl Hub {
         let now = now_ms();
         let (s, state) = execution::slot(&tx, &request.id)?;
         if request.requester != who.device
-            || s.sender != who.device
+            || (s.sender != who.device
+                && (s.role != Role::Task || tree::owner(&tx, &s.id)? != who.device))
             || request.epoch != s.epoch
             || request.room != s.room
             || membership(&tx, &s.room, &who.device)?.epoch != s.epoch
@@ -339,6 +345,9 @@ impl Hub {
             return Err(Error::Conflict);
         }
         if !state.terminal() {
+            if s.role == Role::Task {
+                tree::cancel_descendants(&tx, &s, now)?;
+            }
             tx.execute(
                 "INSERT OR IGNORE INTO cancellations VALUES(?1,?2)",
                 params![s.id, now],
@@ -385,6 +394,8 @@ pub(super) fn view(db: &Connection, s: &Slot) -> Result<TaskView> {
         })
         .optional()?;
     Ok(TaskView {
+        assistants: d.assistants,
+        owner: tree::owner(db, &s.id)?,
         goal: e.text,
         deliverable: d.deliverable,
         root: d.root,
@@ -397,7 +408,11 @@ pub(super) fn view(db: &Connection, s: &Slot) -> Result<TaskView> {
 }
 
 pub(super) fn account(db: &Connection, s: &Slot, prior: State, r: &Report, now: i64) -> Result<()> {
+    if r.state.terminal() {
+        tree::finish(db, s, r.state)?
+    }
     if r.state == State::Running && prior != State::Running {
+        tree::concurrency(db, s)?;
         let approved = db
             .query_row("SELECT allowed FROM approvals WHERE id=?1", [&s.id], |r| {
                 r.get::<_, bool>(0)

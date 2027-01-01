@@ -174,6 +174,7 @@ fn router(hub: Hub, stop: shutdown::Receiver<()>, limits: Arc<crate::limits::Lim
         .route("/lan/v1/status", action(Hub::status))
         .route("/lan/v1/permission", action(Hub::permission))
         .route("/lan/v1/tasks", action(Hub::task))
+        .route("/lan/v1/child", action(Hub::child))
         .route("/lan/v1/approval", action(Hub::approve))
         .route("/lan/v1/cancel", action(Hub::cancel))
         .route("/lan/v1/policy", action(Hub::set_policy))

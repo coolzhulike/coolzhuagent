@@ -4,6 +4,8 @@ use crate::dispatch::{task_key, Cancel, Card, Intent, Mode, StatusQuery, TASK_MS
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskDraft {
+    #[serde(default)]
+    pub assistants: Vec<Assistant>,
     pub event_id: String,
     pub room: String,
     pub epoch: i64,
@@ -58,6 +60,7 @@ impl Terminal {
             text: data.goal.clone(),
             created_ms: now,
             delegation: Some(Delegation {
+                assistants: data.assistants.clone(),
                 root: data.event_id.clone(),
                 parent: None,
                 task: data.event_id.clone(),

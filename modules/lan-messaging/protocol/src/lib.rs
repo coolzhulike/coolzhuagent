@@ -86,7 +86,19 @@ impl Kind {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Assistant {
+    pub agent: String,
+    pub generation: i64,
+    /// 空值表示由当前目标直接指派，非空只能引用同份名单上的直接协作者。
+    #[serde(default)]
+    pub via: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Delegation {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assistants: Vec<Assistant>,
     pub root: String,
     pub parent: Option<String>,
     pub task: String,
@@ -159,7 +171,26 @@ impl Event {
             return Err(Error::Invalid);
         }
         if let Some(d) = &self.delegation {
-            if !id(&d.root)
+            let targets = &d.assistants;
+            if targets.len() > 4
+                || targets
+                    .iter()
+                    .map(|t| &t.agent)
+                    .collect::<HashSet<_>>()
+                    .len()
+                    != targets.len()
+                || targets.iter().any(|t| {
+                    !id(&t.agent)
+                        || t.generation < 1
+                        || self.recipients.contains(&t.agent)
+                        || t.via.as_ref().is_some_and(|via| {
+                            via == &t.agent
+                                || !targets
+                                    .iter()
+                                    .any(|root| root.via.is_none() && root.agent == *via)
+                        })
+                })
+                || !id(&d.root)
                 || !id(&d.task)
                 || !id(&d.workspace)
                 || d.generation <= 0

@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(Serialize, Clone)]
 pub struct Review {
+    pub assistants: Vec<Assistant>,
     pub challenge: Challenge,
     pub goal: String,
     pub deliverable: String,
@@ -29,6 +30,7 @@ impl Worker {
                     .verify(&self.key.device(), &self.actor, &self.config.heartbeat())?;
             let d = event.delegation.ok_or(Error::Invalid)?;
             reviews.push(Review {
+                assistants: d.assistants,
                 challenge: entry.work.challenge(&entry.report)?,
                 goal: event.text,
                 deliverable: d.deliverable,

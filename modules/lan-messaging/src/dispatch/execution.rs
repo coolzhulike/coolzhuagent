@@ -353,7 +353,7 @@ impl Hub {
         let who = principal(&db, token)?;
         let grant = membership(&db, &query.room, &who.device)?;
         let mut q=db.prepare("SELECT id FROM offers
-            WHERE room=?1 AND (sender=?2 OR host=?2) AND (?3 IS NULL OR id=?3)
+            WHERE room=?1 AND (sender=?2 OR host=?2 OR EXISTS(SELECT 1 FROM task_requests t WHERE t.id=offers.id AND t.owner=?2)) AND (?3 IS NULL OR id=?3)
             AND ((role='task' AND epoch=?5) OR (role<>'task' AND EXISTS(SELECT 1 FROM events WHERE room=?1 AND event_id=offers.message AND position>?4)))
             ORDER BY created_ms DESC,id LIMIT 32")?;
         let ids = q.query_map(

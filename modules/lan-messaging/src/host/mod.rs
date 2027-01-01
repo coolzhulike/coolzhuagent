@@ -1,4 +1,5 @@
 //! 本地、显式启用的文本宿主。网络消息不持有本机模型配置和执行命令。
+mod children;
 mod ledger;
 mod model;
 mod review;
@@ -248,15 +249,51 @@ impl Worker {
 
     async fn execute(&self, entry: &mut Entry, prompt: String) -> anyhow::Result<()> {
         let s = entry.work.slot.clone();
-        let remaining = (s.deadline() - now_ms()).clamp(0, RUN_MS);
+        let remaining = (s.deadline() - now_ms()).clamp(0, 600_000);
         let deadline = Instant::now() + Duration::from_millis(remaining as u64);
         entry.report.started = true;
-        if self.update(entry, State::Running).await?.state != State::Running
-            || Instant::now() >= deadline
-        {
-            self.update(entry, State::Unknown).await?;
-            return Ok(());
+        let claim = self.update(entry, State::Running).await;
+        match claim {
+            Ok(card) if card.state == State::Running && Instant::now() < deadline => {}
+            Err(ref err)
+                if matches!(
+                    err.downcast_ref::<Failure>(),
+                    Some(Failure::Refused(403 | 429))
+                ) =>
+            {
+                // 明确拒绝，未消费执行权。断连或不确定时不可据此宣称未开始。
+                entry.report.started = false;
+                entry.report.stopped = true;
+                let state = if self.state(&s).await? == State::CancelRequested {
+                    State::Cancelled
+                } else {
+                    State::Rejected
+                };
+                self.update(entry, state).await?;
+                return Ok(());
+            }
+            _ => {
+                self.update(entry, State::Unknown).await?;
+                return Ok(());
+            }
         }
+        let prompt = if s.role == Role::Task {
+            match self
+                .gather(entry, prompt, deadline)
+                .await
+                .unwrap_or(children::Gather::Ended(State::Unknown))
+            {
+                children::Gather::Ready(text) => text,
+                children::Gather::Ended(state) => {
+                    entry.report.stopped = state != State::Unknown;
+                    self.update(entry, state).await?;
+                    return Ok(());
+                }
+            }
+        } else {
+            prompt
+        };
+        let deadline = deadline.min(Instant::now() + Duration::from_millis(RUN_MS as u64));
         let (send, changes) = watch::channel(String::new());
         let mut timer = tokio::time::interval(Duration::from_millis(700));
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
