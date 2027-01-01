@@ -24,6 +24,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - name: Verify isolated proposal review and shared retry limits
+        run: python -B -X utf8 -m unittest -v scripts.testing.harness_review.test_proposals scripts.testing.harness_review.test_ledger
       - name: Test web console interactions
         shell: pwsh
         run: node --test (Get-ChildItem -LiteralPath modules/gui-web/packages/web-console/tests -Filter '*.test.cjs').FullName

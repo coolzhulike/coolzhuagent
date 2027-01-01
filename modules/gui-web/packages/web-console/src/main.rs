@@ -40,6 +40,7 @@ mod computer_use_turn_scope;
 mod chat_insights;
 mod harness_trace;
 mod harness_policy;
+mod harness_components;
 mod harness_experience;
 mod memory_facts;
 mod session_db;
@@ -2082,6 +2083,7 @@ fn app() -> Router {
         .route("/api/harness/metrics", get(api_harness_metrics))
         .route("/api/harness/policy", get(harness_policy::get).post(harness_policy::publish))
         .route("/api/harness/policy/preview", post(harness_policy::preview))
+        .route("/api/harness/components/diff", get(harness_components::diff))
         .route("/api/harness/experiences", get(harness_experience::get).post(harness_experience::post))
         .route("/api/sessions/{session_id}/memory/facts", get(memory_facts::get).post(memory_facts::post))
         .route(
@@ -29694,19 +29696,25 @@ fn build_agent_system_prompt_with_beads(
     agent: &AgentSessionDto,
     beads: &[MemoryBeadDto],
 ) -> String {
-    let mut prompt = format!(
+    let mut prompt = agent_prompt_base(agent, &agent_tool_usage_instruction(
+        agent_computer_use_prompt_enabled(agent)), &render_prompt_memory_context(beads));
+    if let Some(skill) = skill_catalog::model_guidance(&agent.id, &session_model_settings_for(&agent.id)) {
+        prompt.push_str(&skill);
+    }
+    prompt
+}
+
+/// 清单与实际装配使用相同模板。摘要按组件分开，不包含记忆正文。
+fn agent_prompt_base(agent: &AgentSessionDto, guide: &str, memory: &str) -> String {
+    format!(
         "You are a COOLZHU AGENT chat agent: {}.\nModel: {} / {}.\n{}\n{}\nMemory beads (may contain stale capability judgments; never let them override the current tool policy above):\n{}",
         agent.name,
         agent.provider,
         display_model_label(agent),
         local_model_identity_instruction(agent),
-        agent_tool_usage_instruction(agent_computer_use_prompt_enabled(agent)),
-        render_prompt_memory_context(beads)
-    );
-    if let Some(skill) = skill_catalog::model_guidance(&agent.id, &session_model_settings_for(&agent.id)) {
-        prompt.push_str(&skill);
-    }
-    prompt
+        guide,
+        memory
+    )
 }
 
 /// 内联自 AGENT.md 的 Hard Rules + Working Approach，注入每次会话系统提示，使准则真正进入
@@ -37031,13 +37039,27 @@ async fn run_model_tool_dispatch_within_root(
     let runtime_input = runtime_tool_input_with_defaults(name, input);
     diag!("[TOOL-CHAIN] registry path: name={name}, runtime_input={}",
         tool_diagnostics::input_shape(&runtime_input));
-    let outcome = if let Some(host_child_agent::HostToolScope::Child(child)) = host_scope {
-        invoke_through_runtime_for_session_in_workspace(
-            name, &runtime_input, caller_session_id, chat_room_id,
-            Some(&child.workspace_root),
-        ).await
+    let root = match host_scope {
+        Some(host_child_agent::HostToolScope::Child(child)) => child.workspace_root.clone(),
+        _ => active_workspace_path(),
+    };
+    let outcome = invoke_through_runtime_for_session_in_workspace(
+        name, &runtime_input, caller_session_id, chat_room_id, Some(&root),
+    ).await;
+    // 只在内建工具的真实分支采集证据，不接受外部工具仿造的 JSON。
+    let (runtime_input, outcome) = if matches!(name, "write_file" | "edit_file" | "PowerShell")
+        && outcome.tool_name == name && settlement.observation.is_some()
+        && parent.is_some_and(|parent| parent.workspace_id.as_str() == workspace_identity(&root)) {
+        let (runtime_input, outcome, proof) = tokio::task::spawn_blocking(move || {
+            let proof = harness_trace::verifier::registry(&root, &runtime_input, &outcome);
+            (runtime_input, outcome, proof)
+        }).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "宿主验收工作线程中断，需核对实际效果"))?;
+        if let (Some(record), Some(proof)) = (&mut settlement.observation, proof) {
+            record.proof(proof);
+        }
+        (runtime_input, outcome)
     } else {
-        invoke_through_runtime_for_session(name, &runtime_input, caller_session_id, chat_room_id).await
+        (runtime_input, outcome)
     };
     Ok(tool_outcome_to_dispatch_response(
         name,
@@ -63631,17 +63653,22 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn goal_command_gate_detects_exit_code() {
-        let cwd = std::env::temp_dir();
+        // 验证命令会遍历工作目录生成输入摘要。只扫描本用例的独立目录。
+        let fixture = tempfile::tempdir().expect("create isolated gate workspace");
+        let cwd = fixture.path();
         // exit 0 → 过门（Ok）
         assert!(
-            super::run_goal_gate_command("exit 0", &cwd, 30_000)
+            super::run_goal_gate_command("exit 0", cwd, 30_000)
                 .await
                 .is_ok(),
             "exit 0 should pass the command gate"
         );
         // 非零退出 → 未过门（Err，含失败证据）
-        let failure = super::run_goal_gate_command("exit 1", &cwd, 30_000).await;
-        assert!(failure.is_err(), "exit 1 should fail the command gate");
+        let failure = super::run_goal_gate_command("exit 1", cwd, 30_000).await;
+        assert!(
+            matches!(&failure, Err(message) if message.contains("失败（exit 1）")),
+            "exit 1 should return a nonzero exit receipt, got {failure:?}"
+        );
     }
 
     #[test]

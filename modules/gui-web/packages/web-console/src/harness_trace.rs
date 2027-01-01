@@ -1,4 +1,6 @@
 //! 轨迹从宿主登记、派发收尾和动作验收联合读取。只读投影，不授予重试资格。
+pub(crate) mod host;
+pub(crate) mod verifier;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -14,6 +16,9 @@ pub(super) fn migrate(db: &Connection) -> rusqlite::Result<()> {
                 "ALTER TABLE tool_calls ADD COLUMN {field} INTEGER"
             ))?;
         }
+    }
+    if !columns.iter().any(|name| name == "host_check") {
+        db.execute_batch("ALTER TABLE tool_calls ADD COLUMN host_check TEXT")?;
     }
     db.execute_batch("CREATE INDEX IF NOT EXISTS idx_cu_host_call
         ON computer_use_runs(provider_tool_call_id, workspace_id, chat_room_id, session_id, turn_id);")?;
@@ -100,6 +105,8 @@ struct Verification {
     output_bytes: Option<usize>,
     elapsed_ms: Option<i64>,
     steps: Vec<Step>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host: Option<host::View>,
 }
 
 // 旧版本的 provider 原始编号可以重复。关联使用宿主执行编号并复核整个运行作用域。
@@ -174,7 +181,8 @@ impl Call {
     }
 }
 
-const CALL_SQL: &str = "SELECT tool_call_id,tool_name,status,created_at_unix_ms,updated_at_unix_ms,input_fields,output_bytes
+const CALL_SQL: &str = "SELECT tool_call_id,tool_name,status,created_at_unix_ms,updated_at_unix_ms,input_fields,output_bytes,
+         arguments_digest, CASE WHEN typeof(host_check)='text' AND length(CAST(host_check AS BLOB))<=1024 THEN host_check END
          FROM tool_calls WHERE run_id=?1";
 
 fn read_call(db: &Connection, run: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<Call> {
@@ -193,10 +201,29 @@ fn read_call(db: &Connection, run: &str, row: &rusqlite::Row<'_>) -> rusqlite::R
     } else {
         (false, None, vec![])
     };
+    let host = host::project(
+        db,
+        run,
+        &id,
+        &name,
+        &status,
+        &row.get::<_, String>(7)?,
+        row.get(8)?,
+    )?;
+    let proof = host.as_ref().and_then(|entry| entry.proof);
+    let criteria_count = criteria_count.or_else(|| proof.map(|_| 1));
     let last = steps.last().map(|s| s.verdict);
     let verdict = match (status.as_str(), last) {
         ("unknown" | "timed_out_outcome_unknown" | "cancelled_outcome_unknown", _) => {
             DeliveryUnknown
+        }
+        _ if proof.is_some_and(|check| check.interrupted) => DeliveryUnknown,
+        ("completed", None) if !cu && end >= start && proof.is_some() => {
+            if proof.is_some_and(|check| check.passed) {
+                Verified
+            } else {
+                GoalFailed
+            }
         }
         (_, Some(v @ (StaleObservation | WrongTarget))) => v,
         _ if steps.iter().any(|s| !s.delivery_settled) => DeliveryUnknown,
@@ -213,6 +240,13 @@ fn read_call(db: &Connection, run: &str, row: &rusqlite::Row<'_>) -> rusqlite::R
     let verification = Verification {
         expected: if cu {
             "computer_use_goal"
+        } else if let Some(check) = proof {
+            match check.check {
+                verifier::Check::FileContent => "file_content",
+                verifier::Check::ArtifactVersion => "artifact_version",
+                verifier::Check::ProcessExit => "process_exit",
+                verifier::Check::TestExit => "test_exit",
+            }
         } else {
             "independent_check"
         },
@@ -222,6 +256,7 @@ fn read_call(db: &Connection, run: &str, row: &rusqlite::Row<'_>) -> rusqlite::R
         output_bytes: row.get(6)?,
         elapsed_ms: elapsed(start, (!pending).then_some(end)),
         steps,
+        host,
     };
 
     Ok(Call {
@@ -249,5 +284,7 @@ pub(super) fn calls(db: &Connection, run: &str) -> rusqlite::Result<Vec<Value>> 
     rows.collect()
 }
 
+#[cfg(test)]
+mod host_tests;
 #[cfg(test)]
 mod tests;

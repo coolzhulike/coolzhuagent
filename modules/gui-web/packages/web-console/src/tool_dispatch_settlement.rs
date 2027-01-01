@@ -90,13 +90,17 @@ pub(crate) struct ToolDispatchSettlement {
     root_budget: Option<RootExecutionBudget>,
     settled: bool,
     // 只记录形状和长度，与状态在同一个有归属条件的 UPDATE 中发布。
+    pub(crate) observation: Option<crate::harness_trace::host::Observation>,
     pub(crate) input_fields: Option<usize>,
     pub(crate) output_bytes: Option<usize>,
 }
 impl ToolDispatchSettlement {
     pub(crate) fn is_settled(&self) -> bool { self.settled }
     /// 先持久化审批等待，再暴露审批事件；原派发不得覆盖随后审批领取/执行的投影。
-    pub(crate) fn handoff_approval(&mut self) -> Result<(), String> { self.finish("awaiting_approval") }
+    pub(crate) fn handoff_approval(&mut self) -> Result<(), String> {
+        if let Some(observation) = &mut self.observation { observation.approval(); }
+        self.finish("awaiting_approval")
+    }
     /// 首次登记成功才返回收尾所有权；失败者不能执行，也不能收尾另一调用的记录。
     pub(crate) fn admit(path: PathBuf, tool_call_id: String, run_id: Option<String>,
         tool_name: String, arguments_digest: String, root_budget: Option<RootExecutionBudget>) -> Result<Self, String> {
@@ -119,7 +123,7 @@ impl ToolDispatchSettlement {
             }
             return Err(format!("工具登记失败，未执行：{error}"));
         }
-        Ok(Self { path, tool_call_id, run_id, tool_name, arguments_digest, root_budget, settled: false, input_fields: None, output_bytes: None })
+        Ok(Self { path, tool_call_id, run_id, tool_name, arguments_digest, root_budget, settled: false, observation: None, input_fields: None, output_bytes: None })
     }
     pub(crate) fn finish(&mut self, status: &str) -> Result<(), String> {
         let status = if status == "failed" && self.root_budget.as_ref().is_some_and(RootExecutionBudget::is_expired) {
@@ -132,8 +136,11 @@ impl ToolDispatchSettlement {
     fn record(&self, status: &str) -> Result<(), String> {
         let connection = crate::open_session_connection(&self.path).map_err(|error| error.to_string())?;
         // 超时、取消和迟到结果不可覆盖已经结束的投影；真实迟到输入/进程事实走各自追加日志。
-        let changed = connection.execute("UPDATE tool_calls SET status=?1,updated_at_unix_ms=?2,input_fields=?7,output_bytes=?8 WHERE tool_call_id=?3 AND run_id IS ?4 AND tool_name=?5 AND arguments_digest=?6 AND status='dispatched'",
-            rusqlite::params![status, crate::unix_timestamp_millis() as i64, self.tool_call_id, self.run_id, self.tool_name, self.arguments_digest, self.input_fields, self.output_bytes])
+        let check = self.observation.as_ref().and_then(|facts| {
+            facts.encode(self.run_id.as_deref()?, &self.tool_call_id, &self.tool_name, &self.arguments_digest)
+        });
+        let changed = connection.execute("UPDATE tool_calls SET status=?1,updated_at_unix_ms=?2,input_fields=?7,output_bytes=?8,host_check=?9 WHERE tool_call_id=?3 AND run_id IS ?4 AND tool_name=?5 AND arguments_digest=?6 AND status='dispatched'",
+            rusqlite::params![status, crate::unix_timestamp_millis() as i64, self.tool_call_id, self.run_id, self.tool_name, self.arguments_digest, self.input_fields, self.output_bytes, check])
             .map_err(|error| error.to_string())?;
         if changed != 1 { return Err("工具收尾归属或状态已改变，未覆盖原记录".to_string()); }
         Ok(())

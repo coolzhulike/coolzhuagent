@@ -427,8 +427,37 @@ window.CoolzhuWorkspacePanels = (() => {
     const source = stamp.fallback ? " · 已回退到内建基线" : stamp.revision === 0 ? " · 内建基线" : "";
     return `策略 v${stamp.revision}${source}`;
   }
+  const hostChecks = new Map([
+    ["file_content", "文件内容"], ["artifact_version", "编辑产物"],
+    ["process_exit", "进程退出码"], ["test_exit", "测试命令退出码"],
+  ]);
   function verdictLabel(call) {
+    const check = call.verification?.host;
+    const label = hostChecks.get(check?.check);
+    if (label && check.check === call.verification.expected && call.status === "completed" && !check.interrupted) {
+      if (check.passed === true && call.verification.verdict === "verified") return label + "已核对";
+      if (check.passed === false && call.verification.verdict === "goal_failed") return label + "不符";
+    }
+    if (call.verification?.verdict === "verified" && call.verification.expected !== "computer_use_goal") return "目标未验证";
     return verificationLabels.get(call.verification?.verdict) || "目标未验证";
+  }
+  function appendComponents(row, manifest) {
+    if (manifest?.version !== 1 || !manifest.targets || !/^[0-9a-f]{64}$/.test(manifest.digest)) return;
+    const names = new Map([["system_prompt","系统提示"],["rules","规则"],["memory_policy","记忆策略"],
+      ["tool_guidance","工具指导"],["skills","技能目录"],["subagent","子任务配置"],["scripts","工具钩子"],["plugins","插件接口"]]);
+    const boundaries = new Map([["bounded_policy","限额可调"],["read_only","只读"],["review_required","需审核"]]);
+    for (const [agent, entries] of Object.entries(manifest.targets)) {
+      if (!Array.isArray(entries) || entries.length !== 8 ||
+          entries.some((item, i) => item?.component !== Array.from(names.keys())[i])) continue;
+      const details = element("details");
+      details.append(element("summary", "组件来源 · " + agent));
+      for (const item of entries) {
+        const id = item.state === "active" && /^[0-9a-f]{64}$/.test(item.digest) ? item.digest.slice(0, 12) :
+          item.state === "inactive" ? "未启用" : "来源不可核对";
+        details.append(element("small", [names.get(item.component), id, boundaries.get(item.boundary) || "只读"].join(" · ")));
+      }
+      row.append(details);
+    }
   }
   function showExperienceReview(host, data, run, scope) {
     host.replaceChildren();
@@ -462,6 +491,17 @@ window.CoolzhuWorkspacePanels = (() => {
     const steps = Array.isArray(result?.steps) ? result.steps : [];
     const last = steps.at(-1);
     const fields = [];
+    const host = result?.host;
+    if (host) {
+      if (Number.isInteger(host.exit_code)) fields.push("退出码 " + host.exit_code);
+      if (host.interrupted === true) fields.push("进程中断");
+      if (typeof host.saved_artifact === "boolean") fields.push(host.saved_artifact ? "结果原文已核对" : "结果原文不符");
+      if (host.approval_id === call.call_id) fields.push("审批关联 " + call.call_id);
+      if (host.child_id === "child-execution:" + call.call_id) {
+        const state = new Map([["completed","已完成"],["failed","失败"],["running","运行中"]]).get(host.child_state) || "结果未知";
+        fields.push("子任务" + state + " " + host.child_id);
+      }
+    }
     if (Number.isInteger(result?.criteria_count)) fields.push(`成功条件 ${result.criteria_count} 项`);
     if (last) fields.push(`末步证据 ${Number(!!last.before_evidence) + Number(!!last.after_evidence)}/2`);
     if (Number.isInteger(result?.input_fields)) fields.push(`输入 ${result.input_fields} 个字段`);
@@ -552,6 +592,7 @@ window.CoolzhuWorkspacePanels = (() => {
           verdicts, new Date(run.created_at).toLocaleString("zh-CN")].filter(Boolean).join(" · ")));
         const stamp = policyLabel(run.harness_policy);
         if (stamp) row.append(element("small", stamp));
+        appendComponents(row, run.harness_components);
         row.append(element("small",`轮次 ${run.turn_id || "未记录"} · ${run.run_id}`));
         if (run.source_message_id) {
           const locate=element("button","定位本轮提问"); locate.type="button";

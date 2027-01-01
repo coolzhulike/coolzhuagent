@@ -7,7 +7,7 @@ use super::{
     dsh_execution, host_child_agent, random_hex_identifier,
     register_tool_call_at_dispatch, root_execution_budget, run_model_tool_dispatch_within_root,
     tool_invocation_identity, tool_loop_coordinator, tool_turn_cancellation_registry,
-    truncate_tool_result_for_context, ApiResult, ChatTurnCancellation, FrozenParentContext,
+    ApiResult, ChatTurnCancellation, FrozenParentContext,
     JsonValue, ToolDispatchResponse, ToolTurnCancellationScope, CHAT_CANCELLATION,
 };
 
@@ -85,6 +85,8 @@ impl ToolDispatchService {
     };
     let mut settlement = register_tool_call_at_dispatch(&registry_path, &registration_id, name, input,
         parent.and_then(|parent| parent.parent_run_id.as_deref()), budget.clone(), source.as_ref())?;
+    settlement.observation = crate::harness_trace::host::Observation::capture(
+        parent, chat_room_id, caller_session_id, turn_id, &registration_id);
     let _scope = if existing.is_none() { turn_id.map(|trace| ToolTurnCancellationScope::install(trace, cancellation.clone())) } else { None };
     // CU/事实层的既有 provider_tool_call_id 字段兼容保存宿主执行id；raw值只作关联并已单独持久化。
     let execution_call_id = source.as_ref().map(|source| source.execution_id.as_str());
@@ -144,15 +146,19 @@ impl ToolDispatchService {
         Ok(result) if !tool_loop_coordinator::terminal_status_is_error(&result.status) => "completed",
         _ => "failed",
     }};
-    if !settlement.is_settled() {
-        settlement.finish(status).map_err(|error| terminal_error(api_error(StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("工具已结束等待，但终态记录未确认：{error}；不可自动重试"))))?;
-    }
     if let Ok(response) = outcome.as_mut() {
         if let Some(text) = response.tool_result_text.take() {
             // 此入口没有本轮实际声明的读取能力证明，不能默认交回未开放的续读指针。
-            response.tool_result_text = Some(truncate_tool_result_for_context(text, parent, false));
+            response.tool_result_text = Some(match settlement.observation.as_mut() {
+                Some(record) => crate::tool_result_spill::with_observation(text,
+                    super::frozen_tool_results_db_path(parent), false, Some(record)),
+                None => super::truncate_tool_result_for_context(text, parent, false),
+            });
         }
+    }
+    if !settlement.is_settled() {
+        settlement.finish(status).map_err(|error| terminal_error(api_error(StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("工具已结束等待，但终态记录未确认：{error}；不可自动重试"))))?;
     }
     outcome
 

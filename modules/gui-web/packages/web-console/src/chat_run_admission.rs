@@ -107,6 +107,7 @@ pub(crate) fn accept(result: &PreparedChatDispatch, entry: &'static str) -> ApiR
         parent.host_model_snapshots = Arc::new(snapshots);
         crate::dsh_web::capture_target_permissions(&mut parent.dsh_permission, &parent.dsh_bindings,
             &workspace_id, &result.targets, &result.chat_room_id, &db_path);
+        crate::harness_components::record(parent, &result.targets, &claim_token)?;
     }
     crate::execution_service::ExecutionService::bind_chat(&db_path, &workspace_id, &run_id,
         Arc::clone(&cancellation)).map_err(|error|crate::api_error(crate::StatusCode::CONFLICT,&error))?;

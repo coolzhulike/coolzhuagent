@@ -401,3 +401,49 @@ test("预览只显示已选规则的来源，旧版上下文和缺失字段可�
   assert.doesNotMatch(node.textContent,/策略 v0|msg-123|undefined/);
   assert.match(node.textContent,/上下文快照/);
 });
+
+test("普通工具只展示独立验收范围，未知取消和结果落盘均不能通过目标验收", async () => {
+  const data = harnessRun();
+  const call = data.runs[0].calls[0];
+  Object.assign(call,{tool_name:"PowerShell",verification:{verdict:"verified",expected:"test_exit",
+    host:{check:"test_exit",passed:true,exit_code:0,saved_artifact:true},steps:[]}});
+  data.runs[0].calls.push({call_id:"delegate",tool_name:"Agent",status:"cancelled_outcome_unknown",
+    verification:{verdict:"delivery_unknown",host:{child_id:"child-execution:delegate",child_state:"unknown"}}},
+    {call_id:"dsh",tool_name:"dsh__x",status:"awaiting_approval",verification:{verdict:"unverified",host:{approval_id:"dsh"}}},
+    {call_id:"bad",tool_name:"edit_file",status:"completed",verification:{verdict:"goal_failed",expected:"artifact_version",
+      host:{check:"artifact_version",passed:false,approval_id:"PRIVATE",child_id:"PRIVATE"}}});
+  const fixture = makeTraceFixture(async () => data);
+  await fixture.button("reply-h").click();
+  const text = fixture.items.querySelector(".chat-trace-entry").textContent;
+  assert.match(text,/测试命令退出码已核对/);
+  assert.match(text,/退出码 0/);
+  assert.match(text,/结果原文已核对/);
+  assert.match(text,/编辑产物不符/);
+  assert.match(text,/子任务结果未知 child-execution:delegate/);
+  assert.match(text,/审批关联 dsh/);
+  assert.doesNotMatch(text,/目标已验证|查阅经验|PRIVATE/);
+});
+
+test("运行清单仅展示已知组件的摘要和审核范围，旧运行或缺项不补造",async () => {
+  for (const intact of [true,false]) {
+    const data = harnessRun("verified");
+    const entries = ["system_prompt","rules","memory_policy","tool_guidance","skills","subagent","scripts","plugins"]
+      .map(component => ({component, state:"active", digest:"b".repeat(64),boundary:"read_only",raw:"PRIVATE"}));
+    entries[2].boundary = "bounded_policy";
+    entries[6].boundary = "review_required";
+    entries[6].state = "inactive";
+    entries[7].state = "unavailable";
+    if (!intact) entries.pop();
+    data.runs[0].harness_components = {version:1, digest:"a".repeat(64), targets:{"agent-a":entries}};
+    const fixture = makeTraceFixture(async () => data);
+    await fixture.button("reply-h").click();
+    const text = fixture.items.querySelector(".chat-trace-entry").textContent;
+    if (intact) {
+      assert.match(text,/组件来源 · agent-a/);
+      assert.match(text,/记忆策略 · b{12} · 限额可调/);
+      assert.match(text,/工具钩子 · 未启用 · 需审核/);
+      assert.match(text,/插件接口 · 来源不可核对/);
+    } else assert.doesNotMatch(text,/组件来源/);
+    assert.doesNotMatch(text,/PRIVATE|b{13}/);
+  }
+});

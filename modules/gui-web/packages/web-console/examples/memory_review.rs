@@ -1,8 +1,10 @@
-//! CZ-M02。仅使用临时数据库、合成数据和本地词袋向量。输出每组的可复查结果。
+//! CZ-M02。固定基准使用临时数据库和本地词袋向量。--local-review 只接收合成集的本地向量。
 #[path = "memory_review/fixture.rs"]
 mod fixture;
 #[path = "memory_review/hot.rs"]
 mod hot;
+#[path = "memory_review/local.rs"]
+mod local;
 #[path = "../src/memory_selection.rs"]
 mod memory_selection;
 #[path = "memory_review/retrieval.rs"]
@@ -139,6 +141,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => Err("缓存容量应为 128 或 512 KiB"),
         };
     let cache = match args.next().as_deref().and_then(|s| s.to_str()) {
+        Some("--local-review") => {
+            return local::serve(
+                args.next()
+                    .as_deref()
+                    .and_then(|s| s.to_str())
+                    .ok_or("缺少语料类型")?,
+            )
+        }
         Some("--cache") => Some(capacity(args.next())?),
         Some("--verify-restart") => {
             let path = args.next().ok_or("缺少回放库")?;

@@ -214,6 +214,8 @@ pub(super) struct Request {
     workspace_id: String,
     expected_revision: i64,
     change: Change,
+    #[serde(default)]
+    source: Option<crate::harness_components::Dependency>,
 }
 
 fn changes(old: &Policy, new: &Policy) -> Vec<Value> {
@@ -230,7 +232,12 @@ fn changes(old: &Policy, new: &Policy) -> Vec<Value> {
     result
 }
 
-fn transition(db: &mut Connection, ws: &str, request: Request, publish: bool) -> ApiResult<Value> {
+pub(super) fn transition(
+    db: &mut Connection,
+    ws: &str,
+    request: Request,
+    publish: bool,
+) -> ApiResult<Value> {
     if ws != request.workspace_id {
         return Err(api_error(
             StatusCode::CONFLICT,
@@ -250,6 +257,9 @@ fn transition(db: &mut Connection, ws: &str, request: Request, publish: bool) ->
     let before = read(&tx, ws, None)?;
     if before.stamp.revision != request.expected_revision {
         return Err(api_error(StatusCode::CONFLICT, "策略已变化，请重新比较"));
+    }
+    if let Some(source) = request.source.as_ref() {
+        source.verify(&tx, ws, &before.stamp)?;
     }
     let (policy, restore) = match request.change {
         Change::Replace(policy) => (policy, None),

@@ -76,6 +76,30 @@ fn rank(docs: &[Record], policy: Policy) -> Vec<Packed<'_>> {
     entries
 }
 
+/// 在本地向量对照中复用旧 FIFO / 价值排序。增强档提高可靠代码历史和唯一长期事实权重。
+pub(super) fn local_order(docs: &[Record], fifo: bool, protected: bool) -> Vec<usize> {
+    let mut priority = rank(docs, if fifo { Policy::Fifo } else { Policy::Value });
+    if protected {
+        let score = |item: &Packed<'_>| {
+            let [trust, freshness, density, unique] = item.terms;
+            let stable = if item.item.source == "code" { 1.0 } else { 0.0 };
+            2.0 * trust + 0.25 * freshness + density + 1.5 * unique + stable
+        };
+        priority.sort_by(|a, b| {
+            b.item
+                .pinned()
+                .cmp(&a.item.pinned())
+                .then(score(b).total_cmp(&score(a)))
+                .then(a.item.id.cmp(&b.item.id))
+        });
+    }
+    let index: BTreeMap<_, _> = docs.iter().enumerate().map(|(i, d)| (&d.id, i)).collect();
+    priority
+        .into_iter()
+        .map(|row| index[&row.item.id])
+        .collect()
+}
+
 struct Hot<'a> {
     db: &'a Connection,
     policy: Policy,
