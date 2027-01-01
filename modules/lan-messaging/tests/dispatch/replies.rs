@@ -258,14 +258,8 @@ async fn running_crash_reconciles_unknown_without_restarting_model() {
     server.close().await;
 }
 
-#[test]
-fn signed_reports_check_target_digest_sequence_and_terminal_proof() {
-    let lab = Lab::new();
-    let a = &lab.bots[0];
-    let b = &lab.bots[1];
-    lab.publish(&lab.ask_a(1));
-    let work = lab.hub.work(&a.token, &Lab::beat()).unwrap().remove(0);
-    let mut r = Report {
+fn acceptance(work: &Work) -> Report {
+    Report {
         id: work.slot.id.clone(),
         fingerprint: work.fingerprint().unwrap(),
         run: nonce().unwrap(),
@@ -277,7 +271,45 @@ fn signed_reports_check_target_digest_sequence_and_terminal_proof() {
         answer: None,
         started: false,
         stopped: false,
-    };
+    }
+}
+
+#[test]
+fn pending_cancellation_cannot_mask_a_timed_out_run() {
+    let lab = Lab::new();
+    let a = &lab.bots[0];
+    lab.publish(&lab.ask_a(1));
+    let work = lab.hub.work(&a.token, &Lab::beat()).unwrap().remove(0);
+    let mut r = acceptance(&work);
+    let send = |r: &Report| lab.hub.report(&a.token, &a.key.attest(r).unwrap()).unwrap();
+    send(&r);
+    r.state = State::Running;
+    r.started = true;
+    r.seq += 1;
+    let running = send(&r);
+    assert_eq!(
+        lab.cancel_as(&lab.owner, &running).unwrap().state,
+        State::CancelRequested
+    );
+
+    // 只推进运行时钟，宿主租约仍有效，尚无终止证据。
+    lab.db()
+        .execute(
+            "UPDATE offers SET created_ms=?1, expires_ms=?2 WHERE id=?3",
+            rusqlite::params![now_ms() - RUN_MS - 1, now_ms() - 1, r.id],
+        )
+        .unwrap();
+    assert_eq!(lab.cards("group")[0].state, State::Unknown);
+}
+
+#[test]
+fn signed_reports_check_target_digest_sequence_and_terminal_proof() {
+    let lab = Lab::new();
+    let a = &lab.bots[0];
+    let b = &lab.bots[1];
+    lab.publish(&lab.ask_a(1));
+    let work = lab.hub.work(&a.token, &Lab::beat()).unwrap().remove(0);
+    let mut r = acceptance(&work);
     let offer = |d: &Device, r: &Report| lab.hub.report(&d.token, &d.key.attest(r).unwrap());
     let accepted = a.key.attest(&r).unwrap();
     assert!(offer(b, &r).is_err());

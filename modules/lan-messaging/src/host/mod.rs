@@ -271,10 +271,10 @@ impl Worker {
                 // 明确拒绝，未消费执行权。断连或不确定时不可据此宣称未开始。
                 entry.report.started = false;
                 entry.report.stopped = true;
-                let state = if self.state(&s).await? == State::CancelRequested {
-                    State::Cancelled
-                } else {
-                    State::Rejected
+                let state = match self.state(&s).await? {
+                    State::CancelRequested => State::Cancelled,
+                    State::Expired => State::Expired,
+                    _ => State::Rejected,
                 };
                 self.update(entry, state).await?;
                 return Ok(());

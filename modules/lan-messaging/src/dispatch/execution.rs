@@ -333,7 +333,8 @@ pub(super) fn card(db: &Connection, slot: Slot, mut state: State, now: i64) -> R
         ) && now >= slot.expires_ms
         {
             State::Expired
-        } else if pending_cancel(db, &slot.id)?
+        } else if now < slot.deadline()
+            && pending_cancel(db, &slot.id)?
             && binding(db, &slot.host, now)?
                 .is_some_and(|h| h.online && h.generation == slot.generation)
         {
@@ -568,8 +569,11 @@ fn check_report(
         }
         Running => {
             (prior == Running
-                || (slot.role == Role::Task && prior == WaitingApproval)
-                || (slot.role != Role::Task && prior == Accepted))
+                || (now < slot.expires_ms
+                    && match slot.role {
+                        Role::Task => prior == WaitingApproval,
+                        Role::Reply | Role::Summary => prior == Accepted,
+                    }))
                 && r.started
                 && !r.stopped
         }
@@ -615,4 +619,52 @@ fn store_answer(
         room: e.room,
         position: db.last_insert_rowid(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admission_deadline_blocks_late_starts_but_not_existing_progress() {
+        for role in [Role::Reply, Role::Summary, Role::Task] {
+            let slot = Slot {
+                id: "id".into(),
+                room: "room".into(),
+                message: "message".into(),
+                sender: "sender".into(),
+                target: "target".into(),
+                host: "host".into(),
+                role,
+                task: (role == Role::Task).then(|| "task".into()),
+                workspace: "work".into(),
+                generation: 1,
+                epoch: 1,
+                created_ms: 1,
+                expires_ms: 100,
+            };
+            let waiting = if role == Role::Task {
+                State::WaitingApproval
+            } else {
+                State::Accepted
+            };
+            let report = Report {
+                id: slot.id.clone(),
+                fingerprint: "digest".into(),
+                run: nonce().unwrap(),
+                turn: nonce().unwrap(),
+                seq: 3,
+                state: State::Running,
+                text: String::new(),
+                usage: None,
+                answer: None,
+                started: true,
+                stopped: false,
+            };
+            let submit = |prior, now| check_report(&slot, None, &report, prior, now, true, false);
+            assert!(submit(waiting, 99).is_ok());
+            assert!(submit(waiting, 100).is_err(), "{role:?}");
+            assert!(submit(State::Running, 101).is_ok());
+        }
+    }
 }
