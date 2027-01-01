@@ -112,6 +112,8 @@ cargo +1.96.0 test --locked --manifest-path "$lan/Cargo.toml" --test dispatch --
 
 ### Windows 与 Android 隔离联调
 
+在仓库根目录可先运行 `python -B -m unittest discover -s modules/lan-messaging/scripts -p "test_mobile_verify.py"`。这组测试只用合成界面树，核对输入完整性、按钮状态和撤权页断言，不启动 ADB。下面的联调才会安装并操作 Android 应用。
+
 另建空白的 `CoolzhuLanLab` 模拟器，启动端口 5572，完整流程使用 API 31 x86_64、带 `sqlite3` 的开发镜像和默认中文显示所需的系统字体。准备上述 APK、Windows 可执行文件、ADB 和仓库根目录下的 `tmp`。脚本仅接受指定名称的模拟器，发现同包名应用会停止。用 `--serial` 指定其他模拟器端口。测试结束保留合成数据以便复查，重复运行建议使用新建的空白模拟器。
 
 ```powershell

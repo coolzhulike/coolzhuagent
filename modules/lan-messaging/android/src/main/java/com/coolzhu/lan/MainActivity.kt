@@ -165,13 +165,17 @@ private fun PairPage(m: ChatModel) {
         if(it) launchScan() else m.error="未获相机权限，仍可手工粘贴配对码。"
     }
     val details=m.info ?: m.proof
+    val revoked = m.overview.txt("status") == "revoked"
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom=28.dp),verticalArrangement=Arrangement.spacedBy(12.dp)) {
-        Text(if (m.info==null) "连接局域网设备" else "等待管理端确认", style=MaterialTheme.typography.headlineSmall)
-        Small(if(m.info==null)"在桌面端打开「设备」，创建有效期五分钟的邀请。" else "请在管理端核对下方本机指纹。过期后可用同一 Hub 的新配对码重新申请。")
+        val (heading, guidance) = when {
+            revoked -> "本机授权已撤销" to "此设备已停止收发消息。如需恢复访问，请联系管理员。"
+            m.info == null -> "连接局域网设备" to "在桌面端打开「设备」，创建有效期五分钟的邀请。"
+            else -> "等待管理端确认" to "请在管理端核对下方本机指纹。过期后可用同一 Hub 的新配对码重新申请。"
+        }
+        Text(heading, style=MaterialTheme.typography.headlineSmall)
+        Small(guidance)
         Access(m)
-        if(m.overview.txt("status")=="revoked") {
-            Text("本机授权已撤销。请由管理员处理。")
-        } else {
+        if (!revoked) {
             OutlinedTextField(label={Text("设备名称")},value=label,onValueChange={label=it.take(30)},
                 modifier=Modifier.fillMaxWidth(),singleLine=true)
             OutlinedTextField(label={Text("一次性配对码")},value=code,
