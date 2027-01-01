@@ -10,17 +10,17 @@ use tokio::{net::TcpStream, sync::watch};
 #[derive(Debug)]
 pub(super) enum End {
     Complete(String, Option<Usage>),
-    Failed,
+    Failed(Option<Usage>),
     Unknown,
 }
 
 pub(super) async fn infer(config: &Config, text: String, progress: watch::Sender<String>) -> End {
     let addr = (std::net::Ipv4Addr::LOCALHOST, config.port);
     let Ok(socket) = TcpStream::connect(addr).await else {
-        return End::Failed;
+        return End::Failed(None);
     };
     let Ok((mut sender, conn)) = http1::handshake(TokioIo::new(socket)).await else {
-        return End::Failed;
+        return End::Failed(None);
     };
     let io = tokio::spawn(conn);
     // 超时、断网或关闭宿主导致推理 future 被丢弃时，也关闭连接驱动。
@@ -44,7 +44,7 @@ pub(super) async fn infer(config: &Config, text: String, progress: watch::Sender
     let result = async {
         let res = sender.send_request(request).await.map_err(|_| ())?;
         if res.status() != StatusCode::OK {
-            return Ok(End::Failed);
+            return Ok(End::Failed(None));
         }
         let mut body = res.into_body();
         let mut parser = StreamParser::default();
@@ -66,12 +66,17 @@ pub(super) async fn infer(config: &Config, text: String, progress: watch::Sender
     result.unwrap_or(End::Unknown)
 }
 
+enum Finish {
+    Stop,
+    Length,
+}
+
 #[derive(Default)]
 struct StreamParser {
     received: usize,
     line: Vec<u8>,
     reply: String,
-    finished: bool,
+    finish: Option<Finish>,
     usage: Option<Usage>,
     done: bool,
 }
@@ -123,7 +128,7 @@ impl StreamParser {
             if choices.is_empty() {
                 continue;
             }
-            if choices.len() != 1 || self.finished {
+            if choices.len() != 1 || self.finish.is_some() {
                 return Err(());
             }
             let choice = &choices[0];
@@ -154,19 +159,27 @@ impl StreamParser {
                 }
             }
             if !choice["finish_reason"].is_null() {
-                if choice["finish_reason"] != "stop" {
-                    return Err(());
-                }
-                self.finished = true;
+                self.finish = Some(match choice["finish_reason"].as_str() {
+                    Some("stop") => Finish::Stop,
+                    Some("length") => Finish::Length,
+                    _ => return Err(()),
+                });
             }
         }
         Ok(())
     }
     fn end(self) -> std::result::Result<End, ()> {
-        if !self.finished || !self.done || self.reply.trim().is_empty() {
+        if !self.done {
             return Err(());
         }
-        Ok(End::Complete(self.reply, self.usage))
+        match self.finish {
+            Some(Finish::Stop) if !self.reply.trim().is_empty() => {
+                Ok(End::Complete(self.reply, self.usage))
+            }
+            // 限长终止后仍会收到用量帧。只有读到完整流尾才能确认已停止，截断的文字不能签发。
+            Some(Finish::Length) => Ok(End::Failed(self.usage)),
+            _ => Err(()),
+        }
     }
 }
 

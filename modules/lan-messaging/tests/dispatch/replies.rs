@@ -27,6 +27,9 @@ impl Drop for Counter {
 }
 impl Counter {
     pub async fn start(delay_ms: u64) -> Self {
+        Self::with_finish(delay_ms, "stop", true).await
+    }
+    async fn with_finish(delay_ms: u64, reason: &'static str, done: bool) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let calls = Arc::new(AtomicUsize::new(0));
@@ -46,8 +49,9 @@ impl Counter {
                 counter.fetch_add(1,Ordering::SeqCst);
                 let chunk=|v|format!("data: {v}\r\n\r\n");
                 let one=chunk(json!({"choices":[{"delta":{"content":"第一段","reasoning_content":"私密调试内容"}}]}));
-                let two=chunk(json!({"choices":[{"delta":{"content":"已完成"},"finish_reason":"stop"}]}))+
-                    &chunk(json!({"choices":[],"usage":{"prompt_tokens":14,"completion_tokens":7}}))+"data: [DONE]\n\n";
+                let mut two=chunk(json!({"choices":[{"delta":{"content":"已完成"},"finish_reason":reason}]}))+
+                    &chunk(json!({"choices":[],"usage":{"prompt_tokens":14,"completion_tokens":7}}));
+                if done {two.push_str("data: [DONE]\n\n");}
                 Body::from_stream(futures_util::stream::unfold((0,one,two),move |(i,one,two)|async move{
                     if i>1{return None}
                     if i==1 {tokio::time::sleep(Duration::from_millis(delay_ms)).await}
@@ -69,6 +73,44 @@ impl Counter {
     }
     pub fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[tokio::test]
+async fn output_limit_preserves_usage_without_signing_a_partial_answer_or_retrying() {
+    for (done, expected) in [(false, State::Unknown), (true, State::Failed)] {
+        let lab = Lab::new();
+        let provider = Counter::with_finish(0, "length", done).await;
+        let server = serve(lab.hub.clone(), lab.address, &lab.cert)
+            .await
+            .unwrap();
+        let worker = lab.worker(&server, provider.port, 0).await;
+        lab.publish(&lab.ask_a(1));
+        assert!(worker.cycle().await.unwrap());
+        let card = lab.cards("group").remove(0);
+        assert_eq!(card.state, expected);
+        assert_eq!(
+            card.usage,
+            done.then_some(Usage {
+                input: 14,
+                output: 7
+            })
+        );
+        assert!(card.text.is_empty());
+        assert!(!worker.cycle().await.unwrap());
+        assert_eq!(provider.calls(), 1);
+        let page = lab
+            .hub
+            .pull(
+                &lab.owner.token,
+                &Pull {
+                    room: "group".into(),
+                    after: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        server.close().await;
     }
 }
 

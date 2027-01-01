@@ -332,8 +332,9 @@ impl Worker {
             model::End::Unknown => {
                 self.update(entry, State::Unknown).await?;
             }
-            model::End::Failed => {
+            model::End::Failed(usage) => {
                 entry.report.stopped = true;
+                entry.report.usage = usage;
                 self.update(
                     entry,
                     if cancel {
