@@ -1,0 +1,235 @@
+"""在专用空白模拟器上测试本机 Windows 客户端和 Android APK，不连接物理设备。"""
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import time
+import urllib.parse
+import uuid
+from xml.etree import ElementTree
+
+
+PACKAGE = "com.coolzhu.lan"
+
+
+class Host:
+    def __init__(self, exe: Path, folder: Path):
+        self.process = subprocess.Popen([str(exe), "--data", str(folder), "--print-url"],
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        try:
+            self.initialize()
+        except BaseException:
+            if self.process.poll() is None:
+                self.process.kill()
+                self.process.wait()
+            raise
+
+    def initialize(self):
+        url = urllib.parse.urlsplit(self.process.stdout.readline().decode("ascii").strip())
+        if url.hostname != "127.0.0.1" or not url.port or not re.fullmatch(r"[\w-]{43}", url.fragment):
+            raise RuntimeError("无法启动独立测试端")
+        self.port = url.port
+        self.headers = {"Origin": "http://" + url.netloc, "Authorization": "Bearer " + url.fragment,
+                        "Content-Type": "application/json"}
+        self.info = self.local("info")
+        if not self.info["ready"]:
+            self.info = self.local("start", address="127.0.0.1:0", trust=True, label="Windows 测试端")
+
+    def local(self, op, **data):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        try:
+            conn.request("POST", "/local", json.dumps({"op": op, **data}), self.headers)
+            response = conn.getresponse()
+            body = json.loads(response.read())
+            if response.status != 200:
+                raise RuntimeError(f"{op} 失败，状态 {response.status}")
+            return body
+        finally:
+            conn.close()
+
+    def call(self, op, **data):
+        return self.local("terminal", command={"op": op, **data})
+
+    def close(self):
+        if self.process.poll() is None:
+            try:
+                self.local("stop")
+                self.process.wait(timeout=8)
+            finally:
+                if self.process.poll() is None:
+                    self.process.kill()
+                    self.process.wait()
+
+
+def until(fn, description, seconds=35):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        result = fn()
+        if result:
+            return result
+        time.sleep(.45)
+    raise RuntimeError("超时，未观察到" + description)
+
+
+class Device:
+    def __init__(self, serial):
+        if not re.fullmatch(r"emulator-\d+", serial):
+            raise RuntimeError("请仅使用专用模拟器")
+        self.serial = serial
+        if (self.run("shell", "getprop", "ro.kernel.qemu") != "1"
+                or self.run("emu", "avd", "name").splitlines()[0] != "CoolzhuLanLab"):
+            raise RuntimeError("只允许测试 AVD CoolzhuLanLab")
+
+    def run(self, *cmd, script=None):
+        result = subprocess.run(["adb", "-s", self.serial, *cmd],
+                                input=script.encode() if script else None, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, timeout=100)
+        if result.returncode:
+            raise RuntimeError("模拟器操作失败 " + cmd[0])
+        return result.stdout.decode("utf8", errors="replace").strip()
+
+    def start(self):
+        self.run("shell", "am", "start", "-W", "-n", PACKAGE + "/.MainActivity")
+
+    def elements(self):
+        data = self.run("exec-out", "uiautomator", "dump", "/dev/tty")
+        start, end = data.find("<?xml"), data.find("</hierarchy>")
+        if start < 0 or end < start:
+            return []
+        root = ElementTree.fromstring(data[start:end + len("</hierarchy>")])
+        return [n.attrib for n in root.iter("node") if n.get("package") == PACKAGE]
+
+    def find(self, text, index=0):
+        nodes = self.elements()
+        if text.startswith("label:"):
+            found = [n for n in nodes if n.get("content-desc") == text[6:]]
+        elif text.startswith("class:"):
+            found = [n for n in nodes if n.get("class") == "android.widget." + text[6:]]
+        else:
+            exact = [n for n in nodes if n.get("text") == text]
+            found = exact or [n for n in nodes if text in n.get("text", "")]
+        return found[index] if len(found) > index else None
+
+    def tap(self, text, index=0):
+        node = until(lambda: self.find(text, index), text)
+        x, y, ex, ey = map(int, re.findall(r"\d+", node["bounds"]))
+        self.run("shell", "input", "tap", str((x + ex) // 2), str((y + ey) // 2))
+
+    def type(self, value):
+        if not re.fullmatch(r"[\w.-]+", value, re.ASCII):
+            raise ValueError("验证只接受合成测试内容")
+        # 邀请只走子进程标准输入，不出现在命令行或测试报告。
+        # 避免低速模拟器在连续虚拟按键中丢字符，点击确认前先逐字核对。
+        for offset in range(0, len(value), 48):
+            self.run("shell", script="input text '" + value[offset:offset+48] + "'\n")
+        typed = [n["text"] for n in self.elements() if n["class"].endswith("EditText")]
+        if value not in typed:
+            raise RuntimeError(f"未完整输入测试数据，期望长度 {len(value)}，实际长度 {list(map(len, typed))}")
+        if re.search(r"(?:mInputShown|isInputViewShown)=true", self.run("shell", "dumpsys", "input_method")):
+            self.run("shell", "input", "keyevent", "KEYCODE_BACK")
+
+    def scroll(self):
+        size = self.run("shell", "wm", "size").splitlines()[-1]
+        w, h = map(int, re.search(r"(\d+)x(\d+)", size).groups())
+        self.run("shell", "input", "swipe", str(w//2), str(h*3//4), str(w//2), str(h//3), "350")
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--exe", required=True, type=Path)
+    parser.add_argument("--apk", required=True, type=Path)
+    parser.add_argument("--serial", default="emulator-5572")
+    args = parser.parse_args()
+    device = Device(args.serial)
+    if "package:" + PACKAGE in device.run("shell", "pm", "list", "packages", PACKAGE):
+        raise RuntimeError("此模拟器中已安装同名应用，请选择空白专用测试环境")
+    if "Success" not in device.run("install", str(args.apk.resolve(strict=True))):
+        raise RuntimeError("测试 APK 安装失败")
+    device.start()
+    root = Path(tempfile.mkdtemp(dir="tmp", prefix="android-lan-"))
+    print("合成测试目录", root.name, flush=True)
+    exe = args.exe.resolve(strict=True)
+    host = Host(exe, root)
+    forward = None
+    try:
+        port = host.info["address"].split(":")[-1]
+        device.run("reverse", "--no-rebind", "tcp:" + port, "tcp:" + port)
+        forward = "tcp:" + port
+        invitation = host.local("invite")
+        device.tap("class:EditText", 1)
+        device.type(invitation["code"])
+        print("手输配对码内容核对通过", flush=True)
+        device.tap("检查指纹")
+        device.scroll()
+        expected = host.info["fingerprint"]
+        proof = until(lambda: device.find(expected[:8]), "服务端指纹")
+        assert "".join(proof["text"].split()) == expected
+        device.tap("label:核对并信任此 Hub")
+        device.tap("发送配对申请")
+        candidate = until(lambda: next((r for r in host.local("candidates") if r["device"]), None), "签名申请")
+        fingerprint = until(lambda: device.find(candidate["device"][:8]), "客户端指纹")
+        assert "".join(fingerprint["text"].split()) == candidate["device"]
+        host.local("decide", ticket=candidate["ticket"], approve=candidate["device"])
+        print("设备双向指纹匹配，已核对一次性配对", flush=True)
+        room = "lab"
+        host.call("create", data={"room": room, "title": "跨端验收群", "direct": False,
+                                  "others": [candidate["device"]]})
+        host.call("send", room=room, epoch=1, event_id=uuid.uuid4().hex,
+                  draft={"kind": "normal", "text": "桌面发往手机"})
+        host.call("sync")
+        device.tap("跨端验收群")
+        until(lambda: device.find("桌面发往手机"), "Android 收到桌面消息")
+        device.tap("class:EditText")
+        device.type("android-reply")
+        device.tap("发送")
+
+        def converged(total):
+            cards = host.call("sync")["rooms"]
+            page = host.call("history", room=room)
+            if len(page["items"]) != total or cards[0]["receipts"][0]["saved"] != 1:
+                return None
+            return [row["event"]["text"] for row in page["items"]]
+
+        assert until(lambda: converged(2), "双向收发和入库回执") == ["桌面发往手机", "android-reply"]
+        print("双向消息、设备入库确认通过", flush=True)
+        host.close()
+        until(lambda: device.find("连接未知"), "主机离线")
+        device.tap("class:EditText")
+        device.type("android-offline")
+        device.tap("排队")
+        until(lambda: device.find("仅本机"), "离线发件箱")
+        device.run("shell", "input", "keyevent", "KEYCODE_HOME")
+        device.run("shell", "am", "force-stop", PACKAGE)
+        host = Host(exe, root)
+        device.start()
+        assert until(lambda: converged(3), "冷启动补传") == ["桌面发往手机", "android-reply", "android-offline"]
+        device.tap("跨端验收群")
+        until(lambda: device.find("android-offline"), "冷启动后恢复本地副本")
+        device.tap("搜索")
+        device.tap("class:EditText")
+        device.type("offline")
+        until(lambda: device.find("android-offline") and not device.find("android-reply"), "离线消息搜索")
+        device.tap("完成")
+        device.tap("返回")
+        device.tap("我")
+        device.tap("label:允许局域网连接")
+        until(lambda: device.find("仅本机"), "关闭网络访问")
+        device.tap("消息")
+        device.tap("跨端验收群")
+        until(lambda: device.find("android-offline"), "离线历史")
+        print("冷启动恢复、补传、搜索、仅本机历史通过", flush=True)
+    finally:
+        try:
+            host.close()
+        finally:
+            if forward:
+                device.run("reverse", "--remove", forward)
+
+
+if __name__ == "__main__":
+    main()

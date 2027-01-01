@@ -339,3 +339,22 @@ fn direct_room_has_exactly_two_bound_participants_and_separate_history() {
         Err(Error::Missing)
     ));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reused_tls_session_waits_for_http_driver_between_back_to_back_requests() {
+    let lab = Lab::new();
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let cert = Certificate::generate(addr.ip()).unwrap();
+    let server = transport::serve(lab.hub.clone(), addr, &cert)
+        .await
+        .unwrap();
+    let client = Client::new(server.addr, &cert.der, lab.tokens[0].clone()).unwrap();
+    let frame = lab.frame_at(0);
+    for i in 0..512 {
+        let result: Received = client.call("events", &frame).await.unwrap();
+        assert_eq!(result.position, 1);
+        assert_eq!(result.duplicate, i != 0);
+    }
+    assert_eq!(lab.pull(1).unwrap().items.len(), 1);
+    server.close().await;
+}

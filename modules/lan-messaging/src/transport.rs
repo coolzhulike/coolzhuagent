@@ -328,6 +328,8 @@ impl Client {
                     sender
                 }
             };
+            // 读完上一个响应时驱动线程可能仍在回收连接。先等背压解除，禁止盲重发。
+            sender.ready().await.map_err(|_| Failure::Unknown)?;
             let res = sender
                 .send_request(request)
                 .await

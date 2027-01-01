@@ -1,0 +1,166 @@
+package com.coolzhu.lan
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import org.json.JSONObject
+import java.text.DateFormat
+import java.util.Date
+
+internal fun delivery(room: JSONObject, message: JSONObject): String {
+    val ack=room.rows("receipts").find { it.getLong("position")==message.getLong("position") }
+    return when(message.txt("state")){
+        "pending" -> "仅本机 · 待同步"
+        "stale" -> "成员已变化 · 停止发送"
+        "denied" -> "对端已拒绝"
+        "accepted" -> if (ack==null||ack.optInt("total")==0) "Hub 已接收" else
+            "已送达 "+ack.optInt("saved")+"/"+ack.optInt("total")+(if (ack.optInt("read")>0) " · 已读 "+ack.optInt("read") else "")
+        else -> "待核对"
+    }
+}
+@Composable
+private fun Message(m: ChatModel, room: JSONObject, msg: JSONObject) {
+    val event=msg.getJSONObject("event")
+    val mine=event.txt("device")==m.info?.txt("device")
+    val author=room.rows("members").firstOrNull{it.txt("device")==event.txt("device")}
+    val who=author?.txt("label") ?: event.txt("author")
+    val role=if (author?.txt("role")=="agent") "AI" else "人"
+    val time=DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(event.getLong("created_ms")))
+    var confirm by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().padding(vertical=6.dp),horizontalAlignment=if(mine)Alignment.End else Alignment.Start) {
+        Column(Modifier.fillMaxWidth(.92f),horizontalAlignment=if(mine)Alignment.End else Alignment.Start) {
+            Small(who+" · "+role+" · "+time+if(msg.optBoolean("edited"))" · 已编辑" else "")
+            Surface(shape=RoundedCornerShape(14.dp), color=if(mine)MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant) {
+                Column(Modifier.padding(horizontal=14.dp,vertical=9.dp)) {
+                    if (event.txt("kind")=="notice") Small("群公告")
+                    if (event.txt("reply_to").isNotEmpty()) Small("↳ 引用消息")
+                    SelectionContainer {
+                        Text(if(msg.optBoolean("retracted")) "消息已撤回" else event.txt("text"))
+                    }
+                }
+            }
+            if(mine)Small(delivery(room,msg))
+            if(msg.optLong("position")>0&&!msg.optBoolean("retracted")){
+                Row {
+                    TextButton(onClick={m.quote(event,false)}){ Text("回复") }
+                    if(mine&&event.txt("kind") in listOf("normal","mention","notice","ask_group")){
+                        TextButton(onClick={m.quote(event,true)}){ Text("编辑") }
+                        TextButton(onClick={confirm=true}){ Text("撤回") }
+                    }
+                }
+            }
+        }
+    }
+    if(confirm)AlertDialog(onDismissRequest={confirm=false}, title={Text("撤回消息")},
+        text={Text("会话将隐藏这条消息，已同步的原始记录仍可能存在。")},
+        confirmButton={TextButton(onClick={confirm=false;m.retract(event.txt("event_id"))}){Text("确认撤回")}},
+        dismissButton={TextButton(onClick={confirm=false}){Text("取消")}})
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun Conversation(m: ChatModel) {
+    val room=m.room ?: return
+    var details by remember { mutableStateOf(false) }
+    var search by remember { mutableStateOf(false) }
+    val list=rememberLazyListState()
+    BackHandler {
+        if(search){search=false;m.search("")}else m.chat("")
+    }
+    Row(verticalAlignment=Alignment.CenterVertically) {
+        TextButton(onClick={m.chat("")}){Text("返回")}
+        Column(Modifier.weight(1f)){
+            Text(title(m,room),maxLines=1,overflow=TextOverflow.Ellipsis,fontWeight=FontWeight.Bold)
+            Small(displayStatus(m)+" · "+room.rows("members").size+" 位成员")
+        }
+        TextButton(onClick={search=!search;if(!search)m.search("")}){Text(if(search)"完成" else "搜索")}
+        TextButton(onClick={details=true}){Text("成员")}
+    }
+    if(search)OutlinedTextField(m.query,{m.search(it.take(64))},label={Text("搜索本机历史")},singleLine=true,modifier=Modifier.fillMaxWidth())
+    Box(Modifier.fillMaxSize()){
+        Column(Modifier.fillMaxSize()){
+            LazyColumn(Modifier.weight(1f).fillMaxWidth(),state=list,reverseLayout=true) {
+                if(m.messages.isEmpty())item { Small(if(search)"本机没有匹配消息" else "还没有消息",Modifier.padding(16.dp)) }
+                items(m.messages.asReversed(),key={it.getJSONObject("event").txt("event_id")}){Message(m,room,it)}
+                if(m.cursor!=null&&m.messages.size<450)item{TextButton(onClick={m.more()}){Text("加载更早的消息")}}
+            }
+            if (!search) Composer(m)
+        }
+    }
+    val visible=list.firstVisibleItemIndex==0&&LocalWindowInfo.current.isWindowFocused&&!search&&!details
+    val pos=m.messages.maxOfOrNull { it.optLong("position") } ?: 0L
+    LaunchedEffect(visible,pos,m.selected){
+        if(visible&&pos>0L)m.markRead(pos)
+    }
+    if(details)ModalBottomSheet(onDismissRequest={details=false}){Members(m,room){details=false}}
+}
+
+@Composable
+private fun Composer(m: ChatModel){
+    Row(verticalAlignment=Alignment.CenterVertically){
+        if(m.me?.txt("role")=="owner" && m.room?.optBoolean("direct")==false && m.mode!="edit"){
+            TextButton(onClick={m.changeMode(if(m.mode=="notice")"normal" else "notice")}){Text(if(m.mode=="notice") "改发普通消息" else "发公告")}
+        }
+        if(m.parent.isNotEmpty()){
+            Small(if(m.mode=="edit")"编辑消息" else "回复消息")
+            TextButton(onClick={m.unquote()}){Text("取消")}
+        }else if(m.mode=="notice")Small("群公告")
+    }
+    Row(Modifier.fillMaxWidth().padding(bottom=8.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
+        OutlinedTextField(m.body,{m.edit(it)},modifier=Modifier.weight(1f),
+            placeholder={Text("输入消息")},maxLines=4,enabled=!m.sending)
+        Button(onClick=m::send,enabled=!m.sending&&maySend(m.mode,m.body,m.recipients,m.parent)) {
+            Text(if(m.mode=="edit")"保存" else if(!m.connected)"排队" else "发送")
+        }
+    }
+}
+@Composable
+private fun Members(m: ChatModel,r: JSONObject,close: ()->Unit){
+    val people=r.rows("members")
+    val owner=m.me?.txt("role")=="owner"&&!r.getBoolean("direct")
+    var confirm by remember { mutableStateOf<Pair<String,Boolean>?>(null) }
+    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal=20.dp,vertical=10.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
+        Text(title(m,r),style=MaterialTheme.typography.titleLarge)
+        people.forEach { person->
+            val label=(if(person.txt("role")=="agent")"AI" else "人")+" · "+person.txt("label")
+            Row(verticalAlignment=Alignment.CenterVertically){
+                Column(Modifier.weight(1f)){
+                    Text(label)
+                    Small((if(person.optBoolean("online")&&m.connected)"在线" else "连接未知")+" · "+person.txt("device").take(10))
+                }
+                if(owner&&person.txt("device")!=m.info?.txt("device")){
+                    TextButton(enabled=m.connected,onClick={confirm=person.txt("device") to false}){Text("移除")}
+                }
+            }
+        }
+        if(owner) {
+            m.overview.rows("contacts").filter{p->people.none{it.txt("device")==p.txt("device")}}.forEach { c->
+                TextButton(enabled=m.connected,onClick={confirm=c.txt("device") to true}){Text("添加 "+c.txt("label"))}
+            }
+        }
+        val settings=r.getJSONObject("stats").getJSONObject("preferences")
+        listOf("pinned" to "置顶会话","muted" to "静音","share_read" to "分享已读进度").forEach { (key,text)->
+            Toggle(text,settings.getBoolean(key)){m.preference(key,it)}
+        }
+        if(!owner)TextButton(enabled=m.connected,onClick={confirm="" to false}){Text("退出会话")}
+        Button(onClick=close,modifier=Modifier.fillMaxWidth()){Text("完成")}
+    }
+    confirm?.let{ (device,add)->
+        AlertDialog(onDismissRequest={confirm=null},
+            title={Text(if(device.isEmpty())"确认退出会话" else if(add)"确认添加成员" else "确认移除成员")},
+            text={Text(if(device.isEmpty())"退出后将停止收发本会话消息。" else device.fingerprint())},
+            confirmButton={TextButton(onClick={confirm=null;if(device.isEmpty()){m.leave();close()}else m.change(device,add)}){Text("确认")}},
+            dismissButton={TextButton(onClick={confirm=null}){Text("取消")}})
+    }
+}

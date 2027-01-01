@@ -31,7 +31,7 @@ python modules/lan-messaging/scripts/android_build.py
 python modules/lan-messaging/scripts/android_build.py --abi x86_64 --emulator
 ```
 
-第一行只构建两种 ABI。第二行只选择一个已连接的模拟器，在其测试目录中分别运行 Hub、短消息批量和逐条 P2P 探针。三轮均使用种子 37，核对原事件数与两份副本摘要。这里的客户端与服务端都在模拟器内，跨端测试另行执行。
+第一行只构建两种 ABI。第二行选择专用模拟器 `emulator-5572`，可用 `--serial` 指定其他模拟器，在其测试目录中分别运行 Hub、短消息批量和逐条 P2P 探针。三轮均使用种子 37，核对原事件数与两份副本摘要。这里的客户端与服务端都在模拟器内，跨端测试另行执行。
 
 ## Windows 使用
 
@@ -48,3 +48,31 @@ cargo build --locked --manifest-path modules/lan-messaging/Cargo.toml
 默认目录为 `%LOCALAPPDATA%\CoolzhuAgent\LAN`。可传 `--data` 指定其他本机目录，例如第二个测试端用 `--data .\tmp\lan-second`。不同设备不能共用数据库。DPAPI 封存私钥、设备凭据和证书私钥。消息、搜索和草稿保存在本机 SQLite 明文库中。请勿将设备目录同步到共享盘。丢失设备时在管理端撤销，不能保证远端已有副本被清除。
 
 面板是独立的回环页面。内置浏览器端不加载外部资源。自动化测试才使用 `--print-url` 取得一次性的本机入口，该链接包含本进程访问凭据，不能分享。用 Node 22、`playwright-core@1.57.0` 和 Chromium 运行 `node modules/lan-messaging/scripts/windows_verify.cjs <exe>`，测试脚本在 `tmp` 下生成合成数据和布局快照。自选可执行文件时设置 `LAN_TEST_CHROMIUM`。
+
+## Android 客户端
+
+使用 JDK 17、Gradle 8.14.5、Android SDK 36、Build Tools 36.0.0、NDK r28c 及前述两个 Rust 目标。APK 包含 x86_64 和 arm64-v8a 两种原生库。最低 API 26，当前以 API 36 为目标。切换架构或执行 Gradle `clean` 后先重建两个原生库。
+
+```powershell
+$lan = 'modules/lan-messaging'
+python "$lan/scripts/android_build.py" --app
+gradle -p "$lan/android" testDebugUnitTest assembleDebug
+$apk = "$lan/android/build/outputs/apk/debug/CoolzhuLan-debug.apk"
+& "$env:ANDROID_HOME/build-tools/36.0.0/apksigner.bat" verify $apk
+& "$env:ANDROID_HOME/build-tools/36.0.0/zipalign.exe" -c -P 16 4 $apk
+```
+
+1. 在 Windows 管理端生成邀请，手机打开「允许局域网连接」。扫码或手工输入一次性配对码。相机授权被拒后可继续手工输入。
+2. 对照服务器和手机显示的完整证书指纹，确认信任后发送申请。管理端核对手机设备指纹并批准，然后选择房间和成员。若邀请已过期，用同一主机重新发码。不要把配对码发到工单或截图。
+3. 在「消息」查看本机副本，从「联系人」发起私聊或建群。在「我」关闭局域网访问可暂停同步。应用退到后台不保持监听，回到前台后补传。设备身份由 Android Keystore 保护。应用私有目录含明文历史、草稿和待发消息。卸载或清除数据可能永久丢失未发内容与设备身份。
+4. 如果连不上，请先核对地址、权限、证书和同网段可达性。路由器的访客 Wi-Fi 隔离、跨 VLAN 和主机防火墙都可能阻断连接。不会自动穿透公网或回退到微信。
+
+### Windows 与 Android 隔离联调
+
+另建空白的 `CoolzhuLanLab` 模拟器，启动端口 5572，系统镜像可选 API 31 x86_64。准备上述 APK、Windows 可执行文件、ADB 和仓库根目录下的 `tmp`。脚本仅接受指定名称的模拟器，发现同包名应用会停止。用 `--serial` 指定其他模拟器端口。测试结束保留合成数据以便复查，重复运行建议使用新建的空白模拟器。
+
+```powershell
+python "$lan/scripts/mobile_verify.py" --exe target/debug/coolzhu-lan.exe --apk $apk
+```
+
+脚本使用本机合成身份和专用端口映射，实际走证书固定的 TLS、独立数据库、Android Keystore 和 Compose 页面。它能验证跨进程收发、关闭 Hub 和强停测试应用后的恢复，无法验证实际无线网络、相机成像或真机能耗。调试 APK 仅用于测试。

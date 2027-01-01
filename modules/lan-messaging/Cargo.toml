@@ -5,7 +5,7 @@ edition = "2021"
 publish = false
 
 [workspace]
-members = ["protocol"]
+members = ["protocol","android/bridge"]
 exclude = ["probes/panda"]
 
 [dependencies]
