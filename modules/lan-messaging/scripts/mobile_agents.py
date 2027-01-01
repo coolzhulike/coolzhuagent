@@ -119,3 +119,48 @@ def exercise(host, phone, device, exe, root):
         until(lambda: device.find("历史翻阅期间的新消息"), "主动返回最新消息")
         assert len(requests) == 4
         print("底部跟随、翻阅历史不跳位和主动返回通过", flush=True)
+        task_exercise(host, agents, requests, device, room)
+
+
+def task_exercise(host, agents, requests, device, room):
+    def submit(goal):
+        device.tap("委派任务")
+        device.tap("青竹 · android-lab")
+        device.tap("class:EditText")
+        device.type(goal)
+        device.tap("class:EditText", 1)
+        device.type("short-answer")
+        device.tap("核对委派")
+        until(lambda: device.find("已确认本次范围"), "确认本次执行范围")
+        assert not agents[0].local("agent_state")["reviews"]
+        device.tap("已确认本次范围")
+        device.tap("确认委派")
+        review = until(lambda: agents[0].local("agent_state")["reviews"], "执行端等待审批")[0]
+        until(lambda: device.find("任务 · 等待审批"), "手机不提前展示成功")
+        assert not agents[1].local("agent_state")["reviews"]
+        return review["challenge"]
+
+    original = len(requests)
+    challenge = submit("mobile-approved")
+    assert len(requests) == original
+    agents[0].local("decide_task", data={"challenge": challenge, "allow": True})
+    until(lambda: device.find("任务 · 已完成"), "手机显示实际终态")
+    until(lambda: device.find("手机已核对，完成。"), "查看文字交付物")
+    assert len(requests) == original + 1 and "mobile-approved" in requests[-1]
+    device.tap("查看依据")
+    if not device.find("输出 7 Token"):
+        device.scroll()
+    until(lambda: device.find("输出 7 Token"), "手机查看真实用量")
+    device.tap("完成")
+    device.tap("消息")
+    device.tap("手机协作组")
+    challenge = submit("mobile-cancel")
+    device.tap("请求取消")
+    device.tap("确认取消")
+    until(lambda: device.find("任务 · 已取消"), "执行端确认停止")
+    until(lambda: not agents[0].local("agent_state")["reviews"], "撤销旧的待审请求")
+    assert len(requests) == original + 1
+    host.call("sync")
+    assert host.call("activity") == []
+    assert len(host.call("history", room=room)["items"]) == 8
+    print("手机委派、Windows 审批和用量、取消零调用、群历史隔离通过", flush=True)

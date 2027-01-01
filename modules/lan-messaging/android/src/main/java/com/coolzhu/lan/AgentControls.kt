@@ -104,6 +104,7 @@ internal fun ReplyStatus(m:ChatModel,room:JSONObject,event:JSONObject,position:L
         if(slot.txt("role")=="task" || slot.txt("message")!=event.txt("event_id") || slot.txt("room")!=room.txt("id"))continue
         val stage=run.txt("state")
         Small((if(slot.txt("role")=="summary")"汇总" else "回答")+" · "+m.display(slot.txt("target"))+" · "+(stateNames[stage]?:"未知"))
+        TextButton(onClick={m.selectedRun=slot.txt("id")}){Text("查看运行")}
         if(stage=="running"&&run.txt("text").isNotBlank())Text(run.txt("text"),maxLines=4)
     }
 }

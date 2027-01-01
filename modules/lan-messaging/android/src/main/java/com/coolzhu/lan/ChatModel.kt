@@ -110,6 +110,9 @@ internal class ChatModel(private val app: Application) : AndroidViewModel(app) {
     }
     fun pause() {
         foreground = false
+        activity=emptyList()
+        runs=emptyList()
+        tasksKnown=false
         generation++
         loop?.cancel()
         saving?.cancel()
@@ -160,6 +163,11 @@ internal class ChatModel(private val app: Application) : AndroidViewModel(app) {
         }
         if (room != null) history(false)
         if (remote) refreshRuns() else if(!live) runs=emptyList()
+        if(!live || (remote && (tab==1 || selectedRun!=null || unconfirmed!=null)))refreshTasks()
+        else if(tab!=1 && selectedRun==null) {
+            activity=emptyList()
+            tasksKnown=false
+        }
     }
     private suspend fun refreshRuns() {
         val r=room
@@ -229,6 +237,87 @@ internal class ChatModel(private val app: Application) : AndroidViewModel(app) {
         val p = room?.getJSONObject("stats")?.getJSONObject("preferences") ?: return@execute
         call("preferences","room" to selected,"value" to JSONObject(p.toString()).put(key,value))
         load(false)
+    }
+
+    var activity by mutableStateOf<List<JSONObject>>(emptyList())
+    var tasksKnown by mutableStateOf(false)
+    var selectedRun by mutableStateOf<String?>(null)
+    var unconfirmed by mutableStateOf<Unconfirmed?>(null)
+    var taskBusy by mutableStateOf(false)
+    val draftTasks = mutableMapOf<String,Pair<String,String>>()
+
+    private suspend fun refreshTasks() {
+        val visible=rooms.map { it.txt("id") }.toSet()
+        if(live) {
+            draftTasks.keys.retainAll(visible)
+            if(unconfirmed?.room !in visible)unconfirmed=null
+        }
+        if(!live || !permitted()){
+            activity=emptyList()
+            tasksKnown=false
+            return
+        }
+        try {
+            val data=call("activity").rows("items")
+            activity=data.filter { it.slot().txt("room") in visible }
+            tasksKnown=true
+            val request=unconfirmed
+            if(request!=null&&activity.any { it.slot().txt("message")==request.id && it.slot().txt("room")==request.room }){
+                draftTasks.remove(request.room)
+                unconfirmed=null
+            }
+        }catch (_:LanException){
+            activity=emptyList()
+            tasksKnown=false
+        }
+    }
+    fun submitTask(input:TaskInput) = execute {
+        val r = room ?: return@execute
+        if(taskBusy || !permitted() || !input.valid(candidates(r),selected,r.getLong("epoch")))
+            throw LanException("成员、权限或目标已变化，请重新核对")
+        taskBusy=true
+        try{
+            pending()?.let { writeDraft(it) }
+            unconfirmed=Unconfirmed(input.id,input.room)
+            val receipt=try { call("task","data" to input.payload()) }
+            catch (_:LanException) {
+                error="任务接纳未确认，请到任务页查证原号，不会自动重发。"
+                null
+            }
+            if(receipt!=null) {
+                draftTasks.remove(input.room)
+                unconfirmed=null
+                selectedRun=receipt.slot().txt("id")
+            }
+            clearChat()
+            selected=""
+            tab=1
+            refreshTasks()
+        } finally {taskBusy=false}
+    }
+    fun lookup(item:Unconfirmed) = execute {
+        if(!live || !permitted() || unconfirmed!=item) return@execute
+        val card=call("lookup_task","room" to item.room,"event_id" to item.id).rows("items").firstOrNull()
+            ?: throw LanException("暂未查到原记录，请稍后核对。")
+        selectedRun=card.slot().txt("id")
+        unconfirmed=null
+        draftTasks.remove(item.room)
+        refreshTasks()
+        if(activity.none{it.slot().txt("id")==selectedRun})activity=listOf(card)+activity
+    }
+    fun cancel(card:JSONObject) = execute {
+        if(!live || !permitted() || !card.canCancel(info?.txt("device").orEmpty()))return@execute
+        call("cancel","room" to card.slot().txt("room"),"id" to card.slot().txt("id"),
+            "run" to card.txt("run").takeIf{it.isNotEmpty()})
+        refreshRuns()
+        refreshTasks()
+    }
+    fun grant(r:JSONObject, device:String, actor:String, allow:Boolean)=execute {
+        if(!live || !permitted() || selected!=r.txt("id"))throw LanException("需要重新连接房间")
+        overview=call("permission","data" to json("room" to selected,"epoch" to r.getLong("epoch"),
+            "requester" to device,"agent" to actor,"allow" to allow))
+        refreshRuns()
+        refreshTasks()
     }
 
     private var dirty = false

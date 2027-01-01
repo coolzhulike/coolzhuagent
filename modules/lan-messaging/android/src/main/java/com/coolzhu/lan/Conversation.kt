@@ -126,7 +126,7 @@ internal fun Conversation(m: ChatModel) {
             if (!search && !m.dedicated) Composer(m)
         }
     }
-    val visible=list.firstVisibleItemIndex==0&&list.firstVisibleItemScrollOffset<16&&LocalWindowInfo.current.isWindowFocused&&!search&&!details
+    val visible=list.firstVisibleItemIndex==0&&list.firstVisibleItemScrollOffset<16&&LocalWindowInfo.current.isWindowFocused&&!search&&!details&&m.selectedRun==null
     val pos=m.messages.maxOfOrNull { it.optLong("position") } ?: 0L
     LaunchedEffect(visible,pos,m.selected){
         if(visible&&pos>0L)m.markRead(pos)
@@ -139,6 +139,8 @@ private fun Composer(m: ChatModel){
     val r=m.room ?: return
     val ai=r.agents()
     val direct=r.optBoolean("direct")
+    var task by remember(m.selected){mutableStateOf(false)}
+    if(task)TaskForm(m,r){task=false}
     var pick by remember(m.selected) { mutableStateOf(false) }
     var confirmation by remember(m.selected) { mutableStateOf<SendSnapshot?>(null) }
     if(pick) SelectAgents(m,r){pick=false}
@@ -159,6 +161,7 @@ private fun Composer(m: ChatModel){
             if(!direct && m.mode!="notice") TextButton(onClick={pick=true},enabled=m.eligible(r).isNotEmpty()){
                 Text(if(r.txt("policy")=="ask_group")"点名或询问" else "点名 AI")
             }
+            if(m.mode=="normal")TextButton(onClick={task=true},enabled=!m.taskBusy){Text("委派任务")}
             if(m.mode in targeted)TextButton(onClick={m.changeMode("normal")}){Text("普通讨论")}
         }
         if(m.me?.txt("role")=="owner" && m.room?.optBoolean("direct")==false && m.mode!="edit"){
@@ -182,6 +185,10 @@ private fun Composer(m: ChatModel){
 @Composable
 private fun Members(m: ChatModel,r: JSONObject,close: ()->Unit){
     val people=r.rows("members")
+    var permission by remember(m.selected){mutableStateOf<String?>(null)}
+    val manager=m.me?.txt("role")=="owner"
+    val requested=r.agents().find { it.txt("actor")==permission }
+    if(requested!=null&&manager)PermissionSheet(m,r,requested){permission=null}
     val owner=m.me?.txt("role")=="owner"&&!r.getBoolean("direct")
     var confirm by remember { mutableStateOf<Pair<String,Boolean>?>(null) }
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal=20.dp,vertical=10.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
@@ -195,6 +202,9 @@ private fun Members(m: ChatModel,r: JSONObject,close: ()->Unit){
                     val status=if(person.txt("role")=="agent")m.contact(person.txt("actor"))?.let{m.agentStatus(it)}?:"AI"
                         else if(person.optBoolean("online")&&m.connected)"在线" else "连接未知"
                     Small(status+" · "+person.txt("device").take(10))
+                }
+                if(manager && person.txt("role")=="agent"&&m.host(person.txt("actor"))?.optBoolean("tasks")==true){
+                    TextButton(enabled=m.live,onClick={permission=person.txt("actor")}){Text("授权")}
                 }
                 if(owner&&person.txt("device")!=m.info?.txt("device")){
                     TextButton(enabled=m.connected,onClick={confirm=person.txt("device") to false}){Text("移除")}

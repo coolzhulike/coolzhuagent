@@ -106,7 +106,7 @@ private fun LanApp(m: ChatModel) {
             bottomBar={
                 if (paired&&!chat) NavigationBar {
                     pages.forEachIndexed { i,title ->
-                        NavigationBarItem(selected=m.tab==i,onClick={m.tab=i},icon={
+                        NavigationBarItem(selected=m.tab==i,onClick={m.tab=i;if(i==1)m.sync()},icon={
                             Text(listOf("≡","✓","◎","◇")[i],style=MaterialTheme.typography.titleLarge)
                         }, label={Text(title)})
                     }
@@ -126,12 +126,13 @@ private fun LanApp(m: ChatModel) {
                     !paired -> PairPage(m)
                     chat -> Conversation(m)
                     m.tab==0 -> Rooms(m)
-                    m.tab==1 -> Text("任务接纳已关闭，普通聊天不会执行本机操作。")
+                    m.tab==1 -> TaskPage(m)
                     m.tab==2 -> Contacts(m)
                     else -> Me(m)
                 }
             }
             if (creating && paired) CreateRoom(m){creating=false}
+            if(paired)RunDialog(m)
             if (m.error.isNotEmpty()) AlertDialog(onDismissRequest={m.error=""},
                 title={Text("操作提示")},text={Text(m.error)},
                 confirmButton={TextButton(onClick={m.error=""}){Text("知道了")}})
