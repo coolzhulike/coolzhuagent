@@ -46,6 +46,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Path tmp -Force | Out-Null
           node scripts/windows_verify.cjs target/debug/coolzhu-lan.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/agent_verify.cjs target/debug/coolzhu-lan.exe
 
   panda:
     name: Independent p2panda probe

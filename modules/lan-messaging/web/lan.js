@@ -148,7 +148,9 @@ function review(p) {
       await post({op:'decide',ticket:p.ticket,approve:p.device});dismiss();await refresh();
     },'primary');
     approve.disabled=true;
-    nodes.push(finger(p.device),choice('已与申请端核对完整设备指纹。批准后还需要单独邀请入群。',false,v=>approve.disabled=!v),approve);
+    const ai=button('登记为专用 AI',()=>lanHost.bind(p));
+    ai.disabled=true;
+    nodes.push(finger(p.device),choice('已与申请端核对完整设备指纹。批准后还需要单独邀请入群。',false,v=>{approve.disabled=ai.disabled=!v}),approve,ai);
   }
   modal('核对配对请求',...nodes,reject);
 }
@@ -170,7 +172,7 @@ function createDialog(peer=null) {
     if(existing)return openRoom(existing.id);
   }
   const name=el('input');name.placeholder='例如，产品讨论';name.maxLength=32;
-  const picks=available.map(c=>choice(c.label+' · '+c.device.slice(0,8)));
+  const picks=available.map(c=>choice(c.label+' · '+lanHost.status(c)+' · '+c.device.slice(0,8)));
   const room=crypto.randomUUID();
   const action=button(peer?'开始私聊':'创建群聊',async e=>{
     const title=peer?'私聊':name.value.trim();
@@ -182,12 +184,12 @@ function createDialog(peer=null) {
       dismiss();await openRoom(room);await refresh();
     } finally{e.target.disabled=false;}
   },'primary');
-  if(peer)modal('私聊',person(peer.label,peer.device.slice(0,12),true),action);
+  if(peer)modal('私聊',person(peer.label,lanHost.status(peer)+' · '+peer.device.slice(0,12),!peer.is_agent),action);
   else modal('新建群聊',label('群名称',name),el('p','small','可先创建群聊，稍后加入已配对的成员。'),...picks,action);
 }
 function membersDialog(r) {
   const people=state.overview.contacts.filter(c=>!r.members.some(m=>m.device===c.device));
-  const options=people.map(c=>person(c.label,'从加入后开始接收 · '+c.device.slice(0,8),true,()=>change(r,c,true)));
+  const options=people.map(c=>person(c.label,lanHost.status(c)+' · 从加入后开始接收 · '+c.device.slice(0,8),!c.is_agent,()=>change(r,c,true)));
   modal('添加成员',...(options.length?options:[el('p','','没有其他已配对的设备。')]));
 }
 function change(r,person,add) {
@@ -196,9 +198,9 @@ function change(r,person,add) {
   });
 }
 function deviceOptions(c) {
-  const nodes=[finger(c.device)];
+  const nodes=[finger(c.device),...lanHost.controls(c)];
   if(c.device!==state.info.device){
-    nodes.push(button('发起私聊',()=>{dismiss();return createDialog(c);},'primary'));
+    if(!lanHost.dedicated())nodes.push(button('发起私聊',()=>{dismiss();return createDialog(c);},'primary'));
     if(state.info.hosting)nodes.push(button('撤销设备',()=>confirmAction('撤销设备',c.label+' 将失去此 Hub 的全部权限，其创建的会话会冻结。已送到设备的历史仍可能保留。',()=>post({op:'revoke',device:c.device}),'确认撤销'),'danger'));
   }
   modal(c.label,...nodes);
@@ -208,7 +210,7 @@ function showSide() {
   const {tab,overview:o,info}=state;
   for(const btn of document.querySelectorAll('[data-tab]'))btn.setAttribute('aria-pressed',btn.dataset.tab===tab);
   $('side-title').textContent={chats:'会话',contacts:'联系人',devices:'设备',tasks:'任务'}[tab];
-  $('new').hidden=!o.paired||tab==='tasks'||(tab==='devices'&&!info.hosting);
+  $('new').hidden=lanHost.dedicated()||!o.paired||tab==='tasks'||(tab==='devices'&&!info.hosting);
   $('new').textContent=tab==='devices'?'＋ 邀请':'＋ 新建群聊';
   $('new').onclick=guarded(()=>tab==='devices'?invite():createDialog());
   const list=$('side-content');
@@ -218,14 +220,14 @@ function showSide() {
   if(tab==='chats'){
     for(const r of o.rooms){
       const flag=[r.stats.preferences.pinned?'置顶':'',r.stats.preferences.muted?'静音':'',r.stats.failed?'发送异常':'',r.stats.pending?r.stats.pending+' 条待发':''].filter(Boolean).join(' · ');
-      const hint=r.direct?(other(r)?.online?'对方在线':'连接未知'):r.members.length+' 位成员';
-      const row=person(titleOf(r),flag||hint,r.direct,()=>openRoom(r.id),r.stats.unread);
+      const hint=r.direct?(other(r)?.role==='agent'?lanHost.status(byDevice(other(r).device)):other(r)?.online?'对方在线':'连接未知'):r.members.length+' 位成员';
+      const row=person(titleOf(r),flag||hint,r.direct&&other(r)?.role!=='agent',()=>openRoom(r.id),r.stats.unread);
       row.dataset.room=r.id;row.setAttribute('aria-current',r.id===state.room);nodes.push(row);
     }
-    if(!nodes.length)nodes.push(el('p','small',o.paired?'从联系人发起私聊，或新建群聊。':'配对后会话将出现在这里。'));
+    if(!nodes.length)nodes.push(el('p','small',o.paired?(lanHost.dedicated()?'由真人邀请加入会话。请在任务页启动 AI。':'从联系人发起私聊，或新建群聊。'):'配对后会话将出现在这里。'));
   }else if(tab==='contacts'){
     for(const c of o.contacts.filter(c=>c.device!==info.device)){
-      nodes.push(person(c.label,'人 · '+c.device.slice(0,10),true,()=>deviceOptions(c)));
+      nodes.push(person(c.label,lanHost.status(c)+' · '+c.device.slice(0,10),!c.is_agent,()=>deviceOptions(c)));
     }
     if(!nodes.length)nodes.push(el('p','small','还没有其他已配对的联系人。'));
     if(info.hosting)nodes.push(button('邀请设备',invite));
@@ -236,14 +238,15 @@ function showSide() {
       for(const c of state.candidates||[])nodes.push(button(c.label?'核对 · '+c.label:'未使用的邀请 · '+c.ticket.slice(0,6),()=>review(c)));
       if(!state.candidates?.length)nodes.push(el('p','small','暂无配对申请'));
     }else if(!o.paired&&o.status!=='revoked')nodes.push(button('使用新的配对码',reapply));
-    nodes.push(el('h3','','已配对设备'));
-    for(const c of o.contacts)nodes.push(person(c.label,c.device===info.device?'本机':c.device.slice(0,12),true,()=>deviceOptions(c)));
+    nodes.push(...lanHost.nodes(),el('h3','','已配对设备'));
+    for(const c of o.contacts)nodes.push(person(c.label,lanHost.status(c)+' · '+(c.device===info.device?'本机':c.device.slice(0,12)),!c.is_agent,()=>deviceOptions(c)));
     nodes.push(el('p','small','Hub 可读取消息。退出后保留本机身份和历史。'),button('退出本机服务',()=>confirmAction('退出本机服务',info.hosting?'其他设备将暂停同步，未发消息留在各自本机。':'本机将暂停收发消息。',stopPanel,'退出'),'danger'));
-  }else nodes.push(el('p','small','任务接纳已关闭。普通聊天不会执行本机操作。'));
+  }else if(lanHost.dedicated())nodes.push(...lanHost.nodes());
+  else nodes.push(el('p','small','普通聊天不会执行本机操作。'));
   list.replaceChildren(...nodes);
   if(idx>=0)list.children[idx]?.focus({preventScroll:true});
   const self=byDevice(info.device);
-  $('profile').replaceChildren(person(self?.label||'本机',info.hosting?'人 · Hub 管理员':'人 · '+info.device.slice(0,8),true,()=>tabTo('devices')));
+  $('profile').replaceChildren(person(self?.label||'本机',info.hosting?'人 · Hub 管理员':lanHost.status(self)+' · '+info.device.slice(0,8),!self?.is_agent,()=>tabTo('devices')));
 }
 function tabTo(tab) {
   state.tab=tab;
@@ -261,13 +264,13 @@ function details(r){
   const owner=me(r)?.role==='owner';
   const nodes=[el('h3','','成员 · '+r.members.length)];
   for(const m of r.members){
-    const note=(m.role==='owner'?'群主 · ':'')+(m.role==='agent'?'AI':'人')+' · '+(m.online?'在线':'连接未知');
+    const note=m.role==='agent'?lanHost.status(byDevice(m.device)):(m.role==='owner'?'群主 · ':'')+'人 · '+(m.online?'在线':'连接未知');
     const row=person(m.label,note,m.role!=='agent',()=>{
       const tools=[finger(m.device)];
       if(!r.direct&&owner&&m.device!==state.info.device)tools.push(button('移除成员',()=>change(r,m,false),'danger'));
       modal(m.label,...tools);
     });
-    if(m.online)row.lastChild.lastChild.classList.add('online');
+    if(m.role==='agent'?byDevice(m.device)?.host?.online:m.online)row.lastChild.lastChild.classList.add('online');
     nodes.push(row);
   }
   if(!r.direct&&owner)nodes.push(button('添加成员',()=>membersDialog(r)));
@@ -279,7 +282,7 @@ function details(r){
     }));
   }
   nodes.push(el('p','small','发送时按成员快照统计回执。未分享已读进度的设备只显示已送达。'));
-  if(!owner||r.direct)nodes.push(button('退出会话',()=>confirmAction('退出会话',r.direct?'双方将停止收发这段私聊。':'退出后将无法继续收发本群消息。',async()=>{
+  if(!lanHost.dedicated()&&(!owner||r.direct))nodes.push(button('退出会话',()=>confirmAction('退出会话',r.direct?'双方将停止收发这段私聊。':'退出后将无法继续收发本群消息。',async()=>{
     state.overview=await invoke('leave',{data:{room:r.id,epoch:r.epoch}});
     $('shell').classList.remove('chat-open');
   }),'danger'));
@@ -310,7 +313,7 @@ function postView(r,item,all) {
   const date=new Date(e.created_ms);
   const time=el('time','',date.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false}));
   time.title=date.toLocaleString();
-  meta.append(el('strong','',name),el('span','chip',sender?.role==='agent'?'AI':'人'),time);
+  meta.append(el('strong','',name),el('span','chip',sender?.role==='agent'||e.kind==='answer'?'AI':'人'),time);
   if(e.kind==='notice')meta.append(el('span','chip','公告'));
   if(item.edited)meta.append(el('span','','已编辑'));
   const bubble=el('div','bubble');
@@ -322,7 +325,7 @@ function postView(r,item,all) {
   else richText(bubble,e.text);
   const foot=el('div','meta');
   if(mine)foot.append(el('span','',receipt(r,item)));
-  if(item.position>0&&!item.retracted){
+  if(item.position>0&&!item.retracted&&!lanHost.dedicated()){
     foot.append(button('回复',()=>quote(item,false)));
     if(mine&&['normal','mention','ask_group','notice'].includes(e.kind)){
       foot.append(button('编辑',()=>quote(item,true)),button('撤回',()=>confirmAction('撤回消息','会话视图将隐藏这条消息，已同步的原始记录仍可能存在。',async()=>{
@@ -542,11 +545,16 @@ function renderShell(){
     const prompt=o.status==='revoked'?'本机授权已撤销':o.paired?'从会话开始':'等待管理端确认';
     const detail=o.status==='revoked'?'无法继续收发消息。':o.paired?'选择已有会话，或从联系人发起私聊。':'请让管理端核对本机指纹。若无法连接，检查地址、防火墙、网络隔离与配对码有效期。';
     const nodes=[el('h2','',prompt),el('p','',detail)];
-    if(o.paired)nodes.push(button('新建群聊',()=>createDialog(),'primary'));
+    if(o.paired&&lanHost.dedicated()){
+      nodes[0].textContent=state.service?.active?'本机 AI 已启动':'本机是专用 AI 设备';
+      nodes[1].textContent='由真人邀请入群。启动与逐次审批在本机任务页完成。';
+      nodes.push(button('管理本机 AI',()=>tabTo('tasks'),'primary'));
+    }else if(o.paired)nodes.push(button('新建群聊',()=>createDialog(),'primary'));
     else nodes.push(finger(state.info.device));
     $('empty').replaceChildren(...nodes);
   }else{
     $('kind').querySelector('[value=notice]').disabled=me(r)?.role!=='owner'||r.direct;
+    document.querySelector('.composer').hidden=lanHost.dedicated();
     details(r);valid();
   }
   showSide();
@@ -559,6 +567,7 @@ async function refresh() {
     const previous=state.overview;
     const o=await invoke('sync');
     state.overview=o;
+    await lanHost.refreshLocal();
     if(state.info.hosting)state.candidates=await post({op:'candidates'});
     const joining=state.candidates?.filter(c=>c.device).length;
     const newPending=joining>0&&joining!==state.pendingCount;

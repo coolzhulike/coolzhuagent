@@ -1,4 +1,5 @@
 //! Windows 独立本机窗口。局域网证书和管理能力不交给浏览器。
+mod agent;
 mod panel;
 mod vault;
 use crate::{
@@ -52,6 +53,7 @@ struct App {
     directory: Directory,
     active: Mutex<Option<Arc<Active>>>,
     preview: Mutex<Option<Preview>>,
+    service: Mutex<Option<agent::Service>>,
     stop: tokio::sync::Notify,
 }
 #[derive(Deserialize)]
@@ -82,6 +84,25 @@ enum Action {
     Decide {
         ticket: String,
         approve: Option<String>,
+    },
+    PairAgent {
+        ticket: String,
+        device: String,
+        config: crate::dispatch::HostConfig,
+    },
+    Fence {
+        device: String,
+        generation: i64,
+        active: bool,
+    },
+    StartAgent {
+        config: crate::host::Config,
+        confirmed: bool,
+    },
+    StopAgent {},
+    AgentState {},
+    DecideTask {
+        data: crate::dispatch::Approval,
     },
     Revoke {
         device: String,
@@ -125,6 +146,7 @@ impl App {
             directory,
             active: Mutex::new(active),
             preview: Mutex::new(None),
+            service: Mutex::new(None),
             stop: Default::default(),
         })
     }
@@ -267,6 +289,39 @@ impl App {
             Action::Decide { ticket, approve } => {
                 let (hub, admin) = required()?.admin()?;
                 hub.decide(admin, &ticket, approve.as_deref())?;
+                Ok(Value::Null)
+            }
+            Action::PairAgent {
+                ticket,
+                device,
+                config,
+            } => {
+                let (hub, admin) = required()?.admin()?;
+                hub.pair_agent(admin, &ticket, &device, &config)?;
+                Ok(Value::Null)
+            }
+            Action::Fence {
+                device,
+                generation,
+                active,
+            } => {
+                let (hub, admin) = required()?.admin()?;
+                hub.fence(admin, &device, generation, active)?;
+                Ok(Value::Null)
+            }
+            Action::StartAgent { config, confirmed } => {
+                let instance = required()?;
+                anyhow::ensure!(
+                    confirmed && instance.hosting.is_none(),
+                    crate::protocol::Error::Denied
+                );
+                self.start_agent(&instance.vault.profile, config).await?;
+                Ok(Value::Null)
+            }
+            Action::AgentState {} => self.agent_state().await,
+            Action::StopAgent {} => Ok(json!({"released":self.stop_agent().await})),
+            Action::DecideTask { data } => {
+                self.decide_task(data).await?;
                 Ok(Value::Null)
             }
             Action::Revoke { device } => {

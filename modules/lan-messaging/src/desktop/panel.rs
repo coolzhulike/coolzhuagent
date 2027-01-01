@@ -114,6 +114,15 @@ pub(super) async fn serve_panel(app: Arc<App>, print: bool) -> anyhow::Result<()
             }),
         )
         .route(
+            "/host.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../../web/host.js"),
+                )
+            }),
+        )
+        .route(
             "/lan.js",
             get(|| async {
                 (
@@ -133,6 +142,7 @@ pub(super) async fn serve_panel(app: Arc<App>, print: bool) -> anyhow::Result<()
     }
     let stop = async move {
         tokio::select! {_=app.stop.notified()=>{},_=tokio::signal::ctrl_c()=>{}}
+        app.stop_agent().await;
     };
     axum::serve(socket, routes)
         .with_graceful_shutdown(stop)

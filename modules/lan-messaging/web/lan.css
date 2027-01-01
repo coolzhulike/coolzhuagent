@@ -122,3 +122,9 @@ dialog::backdrop{background:var(--veil)}
 }
 @media(max-width:420px){.bar strong{display:none}.thread-title button{padding-inline:8px}}
 @media(max-height:555px){.composer #message{height:46px;min-height:36px}.bar{height:46px}.composer{gap:4px;margin-bottom:6px}.thread-title{padding-block:7px}}
+
+.plain,.review-item,.stack>*{min-width:0;overflow-wrap:anywhere}
+.plain{white-space:pre-wrap;line-height:1.65;max-height:24vh;overflow:auto;background:var(--bg);padding:10px;border-radius:10px}
+.review-item{display:grid;text-align:left;gap:4px;padding:10px}
+.review-item strong{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.review-item small{color:var(--muted)}

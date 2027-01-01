@@ -68,7 +68,7 @@ impl Hub {
         }
         if db.execute(
             "UPDATE agent_hosts SET until_ms=?4,accepts_tasks=(tasks AND ?5)
-            WHERE device=?1 AND workspace=?2 AND generation=?3 AND active=1",
+            WHERE device=?1 AND workspace=?2 AND generation=?3 AND active=1 AND (NOT ?5 OR tasks=1)",
             params![
                 who.device,
                 pulse.workspace,
