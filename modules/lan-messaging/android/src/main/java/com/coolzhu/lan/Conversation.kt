@@ -83,6 +83,11 @@ private fun Message(m: ChatModel, room: JSONObject, msg: JSONObject) {
         dismissButton={TextButton(onClick={confirm=false}){Text("取消")}})
 }
 
+internal fun readRowVisible(offset:Int,size:Int,top:Int,bottom:Int):Boolean {
+    // 仅限实际出现在视口内的消息，不能仅凭列表包含该 key 或预取完成判定。
+    return size>0 && minOf(offset+size,bottom)-maxOf(offset,top)>=minOf(size,48)
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun Conversation(m: ChatModel) {
@@ -133,10 +138,26 @@ internal fun Conversation(m: ChatModel) {
             if (!search && !m.dedicated) Composer(m)
         }
     }
-    val visible=list.firstVisibleItemIndex==0&&list.firstVisibleItemScrollOffset<16&&LocalWindowInfo.current.isWindowFocused&&!search&&!details&&m.selectedRun==null
-    val pos=m.messages.maxOfOrNull { it.optLong("position") } ?: 0L
-    LaunchedEffect(visible,pos,m.selected){
-        if(visible&&pos>0L)m.markRead(pos)
+    val latestSaved=m.messages.lastOrNull{it.optLong("position")>0L}
+    val key=latestSaved?.getJSONObject("event")?.txt("event_id")
+    val focus=LocalWindowInfo.current.isWindowFocused
+    val blocked=search||details||m.selectedRun!=null||m.error.isNotEmpty()||!focus
+    val seen by remember(key,blocked,list){
+        derivedStateOf {
+            val layout=list.layoutInfo
+            val row=layout.visibleItemsInfo.firstOrNull{it.key==key}
+            !blocked && !list.isScrollInProgress && list.firstVisibleItemIndex==0 &&
+                list.firstVisibleItemScrollOffset<16 && row!=null &&
+                readRowVisible(row.offset,row.size,layout.viewportStartOffset,layout.viewportEndOffset)
+        }
+    }
+    val position=latestSaved?.optLong("position")?:0L
+    LaunchedEffect(seen,position,m.selected){
+        if(seen&&position>0L){
+            val id=m.selected
+            kotlinx.coroutines.delay(250)
+            m.markRead(id,position)
+        }
     }
     if(details)ModalBottomSheet(onDismissRequest={details=false}){Members(m,room){details=false}}
 }

@@ -205,7 +205,8 @@ internal class ChatModel(private val app: Application) : AndroidViewModel(app) {
         execute { history(false) }
     }
     fun more() = execute { history(true) }
-    fun markRead(position: Long) = execute {
+    fun markRead(roomId:String,position: Long) = execute {
+        if(roomId!=selected || selectedRun!=null || error.isNotEmpty())return@execute
         val r = room ?: return@execute
         val stats = r.getJSONObject("stats")
         if (query.isEmpty() && position > stats.getLong("seen") && position <= stats.getLong("cursor"))

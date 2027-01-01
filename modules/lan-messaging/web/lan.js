@@ -312,7 +312,7 @@ function postView(r,item,all) {
   const sender=r.members.find(m=>m.device===e.device);
   const name=sender?.label||e.author;
   const row=el('article','post'+(mine?' self':''));
-  row.dataset.event=e.event_id;
+  row.dataset.event=e.event_id;row.dataset.position=String(item.position);
   const content=el('div','body'),meta=el('div','meta');
   const date=new Date(e.created_ms);
   const time=el('time','',date.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false}));
@@ -356,12 +356,24 @@ function atBottom(){
   const f=$('feed');
   return f.scrollHeight-f.clientHeight-f.scrollTop<28;
 }
+function showJump(){
+  $('jump').hidden=!$('search-bar').hidden||atBottom()||!current();
+}
+$('jump').onclick=guarded(async()=>{
+  $('feed').scrollTop=$('feed').scrollHeight;
+  $('feed').focus({preventScroll:true});
+  showJump();await markRead();
+});
 async function markRead(){
   const r=current();
-  if(!r||document.hidden||!document.hasFocus()||$('dialog').open||!$('search-bar').hidden||
+  if(!r||state.tab!=='chats'||document.hidden||!document.hasFocus()||$('dialog').open||!$('search-bar').hidden||
     !$('feed').getClientRects().length||!atBottom()||!state.page||state.page.room!==r.id)return;
   const position=state.page.latest;
   if(!position||position<=r.stats.seen||position>r.stats.cursor||reading===r.id+':'+position)return;
+  const row=$('feed').querySelector('[data-position="'+position+'"] .bubble');
+  if(!row)return;
+  const box=row.getBoundingClientRect(),view=$('feed').getBoundingClientRect();
+  if(Math.min(view.bottom,box.bottom)-Math.max(view.top,box.top)<Math.min(box.height,18))return;
   reading=r.id+':'+position;
   try{await invoke('read',{room:r.id,position});r.stats.seen=position;}
   finally{reading=null;}
@@ -400,8 +412,8 @@ async function showHistory(reset=false,older=false) {
     if(state.quote.title!==title){state.quote.title=title;renderQuote();}
   }
   const next=state.older.length?state.more:page.before;
-  const hasPosition=page.items.some(m=>m.position>0);
-  state.page={room:room.id,before:next,latest:hasPosition?Math.min(room.stats.cursor,room.latest):0};
+  const latest=query?0:page.items.reduce((n,m)=>Math.max(n,m.position),0);
+  state.page={room:room.id,before:next,latest};
   const signature=JSON.stringify([room.id,items,next,query,room.receipts,room.members.map(m=>m.label),room.decisions,lanTasks.snapshot(room),room.epoch]);
   if(signature!==lastRender||reset){
     lastRender=signature;
@@ -414,21 +426,26 @@ async function showHistory(reset=false,older=false) {
       if(stamp!==day){nodes.push(el('span','small',stamp));day=stamp;}
       nodes.push(postView(room,m,items));
     }
+    const top=feed.getBoundingClientRect().top;
+    const anchor=follow||reset?null:[...feed.querySelectorAll('[data-event]')].find(el=>el.getBoundingClientRect().bottom>top);
+    const offset=anchor?.getBoundingClientRect().top;
     feed.replaceChildren(...nodes);
-    feed.scrollTop=older?scroll+feed.scrollHeight-height:follow?feed.scrollHeight:scroll;
+    const nextAnchor=anchor&&nodes.find(n=>n.dataset.event===anchor.dataset.event);
+    if(nextAnchor)feed.scrollTop+=nextAnchor.getBoundingClientRect().top-offset;
+    else feed.scrollTop=older?scroll+feed.scrollHeight-height:follow?feed.scrollHeight:scroll;
   }
-  await markRead();
+  showJump();await markRead();
 }
-$('feed').onscroll=guarded(markRead);
+$('feed').onscroll=guarded(async()=>{showJump();await markRead()});
 window.addEventListener('focus',guarded(markRead));
 $('search').onclick=()=>{
   if(!$('search-bar').hidden)return $('clear').click();
-  $('search-bar').hidden=false;$('search').setAttribute('aria-expanded','true');$('query').focus();
+  $('search-bar').hidden=false;showJump();$('search').setAttribute('aria-expanded','true');$('query').focus();
 };
 let searchTimer;
 $('query').oninput=()=>{clearTimeout(searchTimer);searchTimer=setTimeout(guarded(()=>showHistory(true)),170);};
 $('clear').onclick=guarded(async()=>{
-  $('query').value='';$('search-bar').hidden=true;$('search').setAttribute('aria-expanded','false');
+  clearTimeout(searchTimer);$('query').value='';$('search-bar').hidden=true;$('search').setAttribute('aria-expanded','false');
   await showHistory(true);
 });
 

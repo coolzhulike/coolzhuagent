@@ -152,3 +152,6 @@ input[type=radio]{accent-color:var(--blue);inline-size:18px;block-size:18px;marg
   .composer{max-height:51dvh;overflow:auto}
   dialog{padding:18px}
 }
+
+.jump-wrap{position:relative;height:0;flex:none;z-index:1}
+#jump{position:absolute;right:16px;bottom:8px;border-radius:20px;background:var(--pane);color:var(--blue);box-shadow:0 3px 15px #0002}

@@ -128,9 +128,14 @@ class Device:
         # 避免低速模拟器在连续虚拟按键中丢字符，点击确认前先逐字核对。
         for offset in range(0, len(value), 48):
             self.run("shell", script="input text '" + value[offset:offset+48] + "'\n")
-        typed = [n["text"] for n in self.elements() if n["class"].endswith("EditText")]
-        if value not in typed:
-            raise RuntimeError(f"未完整输入测试数据，期望长度 {len(value)}，实际长度 {list(map(len, typed))}")
+        # 键盘切换时无障碍树可能短时不可用。只读回，不补按键，避免重复写入邀请或草稿。
+        deadline = time.monotonic() + 8
+        while True:
+            typed = [n["text"] for n in self.elements() if n["class"].endswith("EditText")]
+            if value in typed:
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"未完整输入测试数据，期望长度 {len(value)}，实际长度 {list(map(len, typed))}")
         if re.search(r"(?:mInputShown|isInputViewShown)=true", self.run("shell", "dumpsys", "input_method")):
             self.run("shell", "input", "keyevent", "KEYCODE_BACK")
 

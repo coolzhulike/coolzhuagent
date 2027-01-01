@@ -62,6 +62,7 @@ run(async browser=>{
       if(!await q.locator('#conversation').isVisible())await q.locator('[data-room]').first().click();
       await inspect(q,'chat-'+width);
     }
+    await verifySeenThrough(p,q);
     await q.setViewportSize({width:1100,height:810});
     await q.locator('#message').fill('跨重启草稿');
     await q.getByText('草稿已保存',{exact:true}).waitFor();
@@ -98,3 +99,40 @@ run(async browser=>{
     await stop(d);
     console.log('双实例审批、收发、搜索、窄屏与身份恢复通过');
 });
+
+async function verifySeenThrough(p,q){
+  await q.setViewportSize({width:1440,height:800});
+  await q.getByLabel('分享已读进度').check();
+  const send=async text=>{
+    await p.locator('#message').fill(text);
+    await p.locator('#send').click();
+    await p.waitForFunction(()=>!document.querySelector('#message').value);
+  };
+  // 足够长的上一条消息，把新消息和当前阅读位置隔开。
+  await send('旧页开头'+('\n长文本 · 阅读进度').repeat(39));
+  await q.locator('.bubble').filter({hasText:'旧页开头'}).waitFor();
+  await q.locator('#feed').evaluate(f=>f.scrollTop=0);
+  await q.locator('#jump').waitFor();
+  const receipt=text=>p.locator('.post').filter({hasText:text});
+  const assertUnread=async text=>{
+    await q.bringToFront();await q.locator('#sync').click();
+    await receipt(text).getByText(/已送达 1\/1/).waitFor({timeout:15000});
+    await q.locator('#sync').click();
+    await p.locator('#sync').click();
+    assert.ok(!(await receipt(text).textContent()).includes('已读'));
+  };
+  await send('底部尚不可见');
+  await q.locator('.bubble').filter({hasText:'底部尚不可见'}).waitFor();
+  await assertUnread('底部尚不可见');
+  await q.locator('#jump').click();
+  await receipt('底部尚不可见').getByText(/已读 1/).waitFor({timeout:15000});
+  await q.locator('#search').click();
+  await q.locator('#query').fill('旧页开头');
+  await q.waitForFunction(()=>document.querySelectorAll('.bubble').length===1);
+  await send('搜索期间的消息');
+  await assertUnread('搜索期间的消息');
+  await q.locator('#clear').click();
+  await q.locator('#feed').focus();
+  await receipt('搜索期间的消息').getByText(/已读 1/).waitFor({timeout:15000});
+  console.log('阅读历史与搜索没有提前回读，返回底部后收到已读依据');
+}

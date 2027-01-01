@@ -104,6 +104,22 @@ def exercise(host, phone, device, exe, root, receipt_fault=False):
         assert len(items) == 7 and "内部字段" not in str(items)
         assert items[-1]["event"]["author"] == ids[1][1]
         print("模拟器群询问确认和一次汇总通过，模型出口共 4 次", flush=True)
+        device.tap("成员")
+        for _ in range(3):
+            if device.find("label:分享已读进度") and device.find("完成"):
+                break
+            device.scroll()
+        share = until(lambda: device.find("label:分享已读进度"), "选择分享已读进度")
+        if share["checked"] != "true":
+            device.tap("label:分享已读进度")
+        until(lambda: (device.find("label:分享已读进度") or {}).get("checked") == "true", "保存已读分享偏好")
+        device.tap("完成")
+
+        def receipt():
+            group = next(r for r in host.call("sync")["rooms"] if r["id"] == room)
+            return next(m for m in group["members"] if m["device"] == phone)
+
+        until(lambda: receipt()["read"] >= items[-1]["position"], "当前可见消息已读")
         # 底部应跟随汇总。用户向上查看历史后，新消息不能抢走原来的位置。
         size = device.run("shell", "wm", "size").splitlines()[-1].split()[-1]
         width, height = map(int, size.split("x"))
@@ -113,12 +129,15 @@ def exercise(host, phone, device, exe, root, receipt_fault=False):
         host.call("send", room=room, epoch=4, event_id="check-scroll-anchor",
                   draft={"kind": "normal", "text": "历史翻阅期间的新消息"})
         host.call("sync")
-        time.sleep(4)
+        last = host.call("history", room=room)["items"][-1]["position"]
+        until(lambda: receipt()["durable"] >= last, "阅读历史期间新消息已入库")
+        assert receipt()["read"] < last
         assert device.find("回到最新消息") and not device.find("历史翻阅期间的新消息")
         device.tap("回到最新消息")
         until(lambda: device.find("历史翻阅期间的新消息"), "主动返回最新消息")
         assert len(requests) == 4
-        print("底部跟随、翻阅历史不跳位和主动返回通过", flush=True)
+        until(lambda: receipt()["read"] == last, "返回底部才分享已读水位")
+        print("底部跟随、翻阅历史不跳位且只报入库、返回后已读通过", flush=True)
         device.tap("回复")
         device.tap("点名或询问")
         device.tap("青竹")

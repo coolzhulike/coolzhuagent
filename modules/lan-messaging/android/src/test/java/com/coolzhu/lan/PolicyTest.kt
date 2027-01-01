@@ -4,6 +4,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PolicyTest {
+    @Test fun prefetchedOrCoveredRowsAreNotRead(){
+        assertFalse(readRowVisible(100,60,0,100))
+        assertFalse(readRowVisible(-60,60,0,100))
+        assertFalse(readRowVisible(80,80,0,100))
+        assertFalse(readRowVisible(0,0,0,100))
+        assertTrue(readRowVisible(-80,200,0,100))
+        assertTrue(readRowVisible(40,10,0,100))
+    }
     @Test fun targetsAreTypedAndLimited(){
         assertTrue(maySend("normal","@A 看看",emptyList(),""))
         assertFalse(maySend("normal","@A 看看",listOf("a"),""))
